@@ -1,0 +1,532 @@
+/**
+ * Morning briefing — pure, deterministic model.
+ *
+ * Built from plain records (the private Google Drive backup on the server, or
+ * the same rows in a test) plus today's calendar events, always evaluated
+ * against the recipient's local day in their time zone — never the day the
+ * data was last saved. No browser or server APIs are used here.
+ *
+ * Secrets never enter the model: only titles, dates, amounts and statuses are
+ * copied out of records (website passwords, credentials, notes bodies are not).
+ */
+
+export const BRIEFING_RECIPIENT = "papalexios@gmail.com";
+export const BRIEFING_DEFAULT_HOUR = 7;
+export const BRIEFING_DEFAULT_TIMEZONE = "Europe/Athens";
+export const BRIEFING_APP_URL = "https://mission-control-21072026.pages.dev";
+/** Retry window: a missed or failed 07:00 send is retried until this many hours later. */
+export const BRIEFING_RETRY_HOURS = 5;
+export const BRIEFING_MAX_ATTEMPTS_PER_DAY = 6;
+
+type Rec = Record<string, unknown>;
+
+export interface BriefingSource {
+  tasks: Rec[];
+  payments: Rec[];
+  reminders: Rec[];
+  habits: Rec[];
+  decisions: Rec[];
+  validations: Rec[];
+  websites: Rec[];
+  seoIssues: Rec[];
+  streamItems: Rec[];
+}
+
+export interface BriefingCalendarEvent {
+  id: string;
+  title: string;
+  /** HH:MM local, absent for all-day events. */
+  start?: string;
+  end?: string;
+  allDay: boolean;
+  calendar?: string;
+  location?: string;
+  link?: string;
+}
+
+export interface BriefTask {
+  title: string;
+  priority: string;
+  dueDate?: string;
+  dueLabel?: string;
+  reason?: string;
+  estimateMin?: number;
+  time?: string;
+  area?: string;
+  daysLate?: number;
+}
+
+export interface AgendaItem {
+  start: string;
+  end?: string;
+  title: string;
+  kind: "event" | "task" | "block" | "reminder";
+  detail?: string;
+}
+
+export interface BriefBill {
+  title: string;
+  amount: string;
+  dueDate?: string;
+  dueLabel: string;
+  late: boolean;
+  direction: "pay" | "collect";
+}
+
+export interface MorningBriefing {
+  date: string;
+  dateLabel: string;
+  shortDateLabel: string;
+  timeZone: string;
+  greeting: string;
+  headline: string;
+  stats: { meetings: number; dueToday: number; overdue: number; bills: number; focusMinutes: number; openTotal: number };
+  startHere: BriefTask[];
+  allDayEvents: string[];
+  agenda: AgendaItem[];
+  focusWindow?: { start: string; end: string; minutes: number };
+  overdue: BriefTask[];
+  overdueMore: number;
+  dueToday: BriefTask[];
+  plannedToday: BriefTask[];
+  tomorrow: BriefTask[];
+  week: BriefTask[];
+  weekMore: number;
+  inboxCount: number;
+  inboxSample: string[];
+  blockedCount: number;
+  bills: BriefBill[];
+  billTotals: string[];
+  reminders: { time: string; title: string; late: boolean }[];
+  habits: { name: string; icon: string; streak: number; atRisk: boolean }[];
+  decisions: { title: string; severity: string; recommendation?: string }[];
+  watch: { label: string; detail?: string; tone: "red" | "amber" | "blue" }[];
+  news: { title: string; source: string; url: string }[];
+  momentum: { doneYesterday: number; doneWeek: number; donePrevWeek: number; yesterdayTitles: string[] };
+  calendarConnected: boolean;
+}
+
+// ─── Time-zone helpers ───────────────────────────────────────────────────────
+
+export function zonedParts(date: Date, timeZone: string) {
+  let tz = timeZone;
+  try { new Intl.DateTimeFormat("en-CA", { timeZone: tz }); } catch { tz = "UTC"; }
+  const f = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  });
+  const p = Object.fromEntries(f.formatToParts(date).map((x) => [x.type, x.value]));
+  return { date: `${p.year}-${p.month}-${p.day}`, hour: Number(p.hour) % 24, minute: Number(p.minute), timeZone: tz };
+}
+
+export function addDaysISO(iso: string, days: number): string {
+  const [y, m, d] = iso.split("-").map(Number);
+  const t = new Date(Date.UTC(y!, (m || 1) - 1, d || 1) + days * 86_400_000);
+  return t.toISOString().slice(0, 10);
+}
+
+/** UTC instant of local midnight for `isoDate` in `timeZone` (DST-safe). */
+export function zonedMidnightUtc(isoDate: string, timeZone: string): Date {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const target = Date.UTC(y!, (m || 1) - 1, d || 1);
+  let guess = target;
+  for (let i = 0; i < 3; i++) {
+    const p = zonedParts(new Date(guess), timeZone);
+    const [py, pm, pd] = p.date.split("-").map(Number);
+    const seen = Date.UTC(py!, (pm || 1) - 1, pd || 1, p.hour, p.minute);
+    guess += target - seen;
+  }
+  return new Date(guess);
+}
+
+const daysBetween = (from: string, to: string) =>
+  Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
+
+export function longDate(iso: string) {
+  const d = new Date(`${iso}T12:00:00Z`);
+  return d.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" });
+}
+export function shortDate(iso: string) {
+  const d = new Date(`${iso}T12:00:00Z`);
+  return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" });
+}
+
+export function formatMinutes(value?: number) {
+  const minutes = Math.max(0, Math.round(value || 0));
+  if (!minutes) return "";
+  if (minutes < 60) return `${minutes}m`;
+  const h = Math.floor(minutes / 60), m = minutes % 60;
+  return m ? `${h}h ${m}m` : `${h}h`;
+}
+
+// ─── Schedule decision ───────────────────────────────────────────────────────
+
+export interface BriefingDeliveryState {
+  lastSentDate?: string;
+  attemptsDate?: string;
+  attempts?: number;
+}
+
+/**
+ * Whether the scheduler should send now. Sends once per local day, from the
+ * chosen hour, retrying a missed/failed send for a few hours, never twice.
+ */
+export function briefingDue(
+  now: Date,
+  cfg: { enabled: boolean; sendHour: number; timeZone: string },
+  state: BriefingDeliveryState,
+): { due: boolean; localDate: string; reason: string } {
+  const local = zonedParts(now, cfg.timeZone);
+  if (!cfg.enabled) return { due: false, localDate: local.date, reason: "disabled" };
+  if (state.lastSentDate === local.date) return { due: false, localDate: local.date, reason: "already-sent" };
+  if (local.hour < cfg.sendHour) return { due: false, localDate: local.date, reason: "too-early" };
+  if (local.hour >= cfg.sendHour + BRIEFING_RETRY_HOURS) return { due: false, localDate: local.date, reason: "window-closed" };
+  if (state.attemptsDate === local.date && (state.attempts || 0) >= BRIEFING_MAX_ATTEMPTS_PER_DAY)
+    return { due: false, localDate: local.date, reason: "too-many-attempts" };
+  return { due: true, localDate: local.date, reason: "due" };
+}
+
+// ─── Backup → source ─────────────────────────────────────────────────────────
+
+const TABLES: (keyof BriefingSource)[] = [
+  "tasks", "payments", "reminders", "habits", "decisions", "validations", "websites", "seoIssues", "streamItems",
+];
+
+/** Turn merged Drive backup records (`table::id` → record) into briefing rows. */
+export function sourceFromBackupRecords(
+  records: Record<string, { data: Rec | null; deleted: boolean }>,
+): BriefingSource {
+  const source = Object.fromEntries(TABLES.map((t) => [t, [] as Rec[]])) as unknown as BriefingSource;
+  for (const [key, record] of Object.entries(records)) {
+    if (!record || record.deleted || !record.data) continue;
+    const table = key.slice(0, key.indexOf("::")) as keyof BriefingSource;
+    if (TABLES.includes(table)) source[table].push(record.data);
+  }
+  return source;
+}
+
+// ─── Model ───────────────────────────────────────────────────────────────────
+
+const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+const PRIORITY_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+const PRIORITY_WEIGHT: Record<string, number> = { critical: 40, high: 25, medium: 10, low: 0 };
+const SEVERITY_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+
+const isoDay = (v: unknown) => {
+  const s = str(v);
+  return /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10) : "";
+};
+const hhmm = (v: unknown) => {
+  const s = str(v);
+  return /^\d{1,2}:\d{2}$/.test(s) ? s.padStart(5, "0") : "";
+};
+const toMin = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+const fromMin = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+const safeUrl = (v: unknown) => {
+  const s = str(v);
+  return /^https?:\/\//i.test(s) ? s : "";
+};
+
+function formatMoney(amount: number, currency: string) {
+  const code = (currency || "EUR").toUpperCase();
+  try {
+    return new Intl.NumberFormat("en-GB", { style: "currency", currency: code, maximumFractionDigits: 2 }).format(amount);
+  } catch {
+    return `${amount.toFixed(2)} ${code}`;
+  }
+}
+
+function relativeDue(due: string, today: string) {
+  const d = daysBetween(today, due);
+  if (d < -1) return `${-d} days late`;
+  if (d === -1) return "1 day late";
+  if (d === 0) return "today";
+  if (d === 1) return "tomorrow";
+  if (d < 7) return shortDate(due).split(" ")[0]!;
+  return shortDate(due);
+}
+
+export function buildMorningBriefing(
+  source: BriefingSource,
+  opts: { now: Date; timeZone: string; calendar?: BriefingCalendarEvent[] | null },
+): MorningBriefing {
+  const local = zonedParts(opts.now, opts.timeZone);
+  const tz = local.timeZone;
+  const today = local.date;
+  const tomorrow = addDaysISO(today, 1);
+  const weekEnd = addDaysISO(today, 7);
+  const yesterday = addDaysISO(today, -1);
+  const weekAgo = addDaysISO(today, -7);
+  const twoWeeksAgo = addDaysISO(today, -14);
+  const localDayOf = (iso: unknown) => {
+    const s = str(iso);
+    if (!s) return "";
+    const t = Date.parse(s);
+    return Number.isFinite(t) ? zonedParts(new Date(t), tz).date : isoDay(s);
+  };
+
+  const tasks = source.tasks.filter((t) => str(t.title) && !t.deletedAt);
+  const open = tasks.filter((t) => t.status !== "done" && !t.archived);
+  const planned = (t: Rec) =>
+    t.committedOn === today || t.scheduledAt === today ||
+    (Array.isArray(t.blocks) && t.blocks.some((b: any) => b && b.date === today && !b.done));
+  const sortTasks = (a: Rec, b: Rec) =>
+    (PRIORITY_RANK[str(a.priority)] ?? 9) - (PRIORITY_RANK[str(b.priority)] ?? 9) ||
+    (isoDay(a.dueDate) || "9999").localeCompare(isoDay(b.dueDate) || "9999") ||
+    str(a.title).localeCompare(str(b.title));
+
+  const view = (t: Rec, reason?: string): BriefTask => {
+    const due = isoDay(t.dueDate);
+    const late = due && due < today ? daysBetween(due, today) : undefined;
+    return {
+      title: str(t.title).slice(0, 160),
+      priority: str(t.priority) || "medium",
+      dueDate: due || undefined,
+      dueLabel: due ? relativeDue(due, today) : undefined,
+      reason,
+      estimateMin: num(t.estimateMin),
+      time: hhmm(t.startTime) || undefined,
+      area: str(t.area) || undefined,
+      daysLate: late,
+    };
+  };
+
+  const overdueRaw = open.filter((t) => isoDay(t.dueDate) && isoDay(t.dueDate) < today).sort((a, b) =>
+    isoDay(a.dueDate).localeCompare(isoDay(b.dueDate)) || sortTasks(a, b));
+  const dueTodayRaw = open.filter((t) => isoDay(t.dueDate) === today).sort(sortTasks);
+  const plannedRaw = open.filter((t) => planned(t) && !(isoDay(t.dueDate) && isoDay(t.dueDate) <= today)).sort(sortTasks);
+  const tomorrowRaw = open.filter((t) => isoDay(t.dueDate) === tomorrow).sort(sortTasks);
+  const weekRaw = open.filter((t) => isoDay(t.dueDate) > tomorrow && isoDay(t.dueDate) <= weekEnd)
+    .sort((a, b) => isoDay(a.dueDate).localeCompare(isoDay(b.dueDate)) || sortTasks(a, b));
+  const inboxRaw = open.filter((t) => t.inbox === true);
+  const blocked = open.filter((t) => t.status === "blocked");
+
+  // Start here: the three things that matter most today, with the reason.
+  const startHere = open
+    .filter((t) => !(str(t.notBefore) && str(t.notBefore) > today && !(isoDay(t.dueDate) && isoDay(t.dueDate) <= today)))
+    .map((t) => {
+      const due = isoDay(t.dueDate);
+      let score = -1, reason = "";
+      if (due && due < today) { const d = daysBetween(due, today); score = 100 + Math.min(d, 14) * 2; reason = d === 1 ? "1 day late" : `${d} days late`; }
+      else if (due === today) { score = 85; reason = "due today"; }
+      else if (t.committedOn === today) { score = 75; reason = "committed for today"; }
+      else if (planned(t)) { score = 65; reason = "planned for today"; }
+      else if (due === tomorrow) { score = 45; reason = "due tomorrow"; }
+      if (score < 0) return null;
+      score += PRIORITY_WEIGHT[str(t.priority)] ?? 0;
+      if (t.important === true) score += 15;
+      if (t.status === "in-progress") score += 8;
+      if (t.status === "blocked") score -= 30;
+      return { t, score, reason };
+    })
+    .filter((x): x is { t: Rec; score: number; reason: string } => !!x)
+    .sort((a, b) => b.score - a.score || sortTasks(a.t, b.t))
+    .slice(0, 3)
+    .map(({ t, reason }) => view(t, reason));
+
+  // Calendar + timed work → one agenda.
+  const mirroredIds = new Set(tasks.map((t) => str(t.gcalEventId)).filter(Boolean));
+  const events = (opts.calendar || []).filter((e) => !mirroredIds.has(e.id));
+  const agenda: AgendaItem[] = [];
+  const allDayEvents: string[] = [];
+  for (const e of events) {
+    if (e.allDay || !e.start) { allDayEvents.push(e.title); continue; }
+    agenda.push({ start: e.start, end: e.end, title: e.title, kind: "event", detail: [e.location, e.calendar].filter(Boolean).join(" · ") || undefined });
+  }
+  for (const t of open) {
+    const blocks = Array.isArray(t.blocks) ? (t.blocks as any[]).filter((b) => b && b.date === today && !b.done && hhmm(b.start)) : [];
+    for (const b of blocks) agenda.push({ start: hhmm(b.start), end: hhmm(b.end) || undefined, title: str(t.title), kind: "block", detail: "work block" });
+    if (!blocks.length && hhmm(t.startTime) && (isoDay(t.dueDate) === today || t.scheduledAt === today))
+      agenda.push({ start: hhmm(t.startTime), end: hhmm(t.endTime) || undefined, title: str(t.title), kind: "task", detail: "task" });
+  }
+  const remindersToday: MorningBriefing["reminders"] = [];
+  for (const r of source.reminders) {
+    if (!["pending", "snoozed"].includes(str(r.status)) || !str(r.title)) continue;
+    const t = Date.parse(str(r.remindAt));
+    if (!Number.isFinite(t)) continue;
+    const p = zonedParts(new Date(t), tz);
+    if (p.date > today) continue;
+    const time = fromMin(p.hour * 60 + p.minute);
+    const late = p.date < today;
+    remindersToday.push({ time: late ? shortDate(p.date) : time, title: str(r.title).slice(0, 140), late });
+    if (!late) agenda.push({ start: time, title: str(r.title), kind: "reminder", detail: "reminder" });
+  }
+  remindersToday.sort((a, b) => Number(b.late) - Number(a.late) || a.time.localeCompare(b.time));
+  agenda.sort((a, b) => a.start.localeCompare(b.start) || a.title.localeCompare(b.title));
+
+  // Longest free stretch between 08:00 and 20:00 (after "now" if later).
+  let focusWindow: MorningBriefing["focusWindow"];
+  {
+    const dayStart = Math.max(8 * 60, local.hour * 60 + local.minute), dayEnd = 20 * 60;
+    const busy = agenda.filter((a) => a.kind !== "reminder").map((a) => {
+      const s = toMin(a.start); const e = a.end ? toMin(a.end) : s + 30;
+      return [s, Math.max(e, s + 15)] as const;
+    }).sort((a, b) => a[0] - b[0]);
+    let cursor = dayStart, best: [number, number] | null = null;
+    for (const [s, e] of busy) {
+      if (s > cursor && (!best || s - cursor > best[1] - best[0])) best = [cursor, Math.min(s, dayEnd)];
+      cursor = Math.max(cursor, e);
+      if (cursor >= dayEnd) break;
+    }
+    if (cursor < dayEnd && (!best || dayEnd - cursor > best[1] - best[0])) best = [cursor, dayEnd];
+    if (best && best[1] - best[0] >= 45) {
+      const start = Math.ceil(best[0] / 15) * 15;
+      if (best[1] - start >= 45) focusWindow = { start: fromMin(start), end: fromMin(best[1]), minutes: best[1] - start };
+    }
+  }
+
+  // Money.
+  const bills: BriefBill[] = [];
+  const totals = new Map<string, number>();
+  for (const p of source.payments) {
+    const status = str(p.status);
+    if (status === "paid" || status === "cancelled" || !str(p.title)) continue;
+    const due = isoDay(p.dueDate);
+    const late = status === "overdue" || (!!due && due < today);
+    if (!late && !(due && due <= weekEnd)) continue;
+    const amount = num(p.amount) ?? 0;
+    const currency = str(p.currency) || "EUR";
+    const direction = ["income", "invoice"].includes(str(p.type)) ? "collect" : "pay";
+    bills.push({ title: str(p.title).slice(0, 120), amount: amount ? formatMoney(amount, currency) : "", dueDate: due || undefined,
+      dueLabel: due ? relativeDue(due, today) : "overdue", late, direction });
+    if (direction === "pay" && amount) totals.set(currency.toUpperCase(), (totals.get(currency.toUpperCase()) || 0) + amount);
+  }
+  bills.sort((a, b) => Number(b.late) - Number(a.late) || (a.dueDate || "").localeCompare(b.dueDate || ""));
+  const billTotals = [...totals.entries()].map(([c, a]) => formatMoney(a, c));
+
+  // Habits: daily habits, streak through yesterday, at risk if yesterday missed.
+  const habits = source.habits
+    .filter((h) => str(h.name) && (str(h.frequency) || "daily") === "daily")
+    .map((h) => {
+      const done = new Set((Array.isArray(h.completions) ? h.completions : []).map((c) => isoDay(c)).filter(Boolean));
+      let streak = 0, day = done.has(today) ? today : yesterday;
+      while (done.has(day) && streak < 3650) { streak++; day = addDaysISO(day, -1); }
+      return { name: str(h.name).slice(0, 60), icon: str(h.icon).slice(0, 4), streak, atRisk: !done.has(yesterday) && !done.has(today) };
+    })
+    .sort((a, b) => b.streak - a.streak)
+    .slice(0, 8);
+
+  const decisions = source.decisions
+    .filter((d) => str(d.title) && (d.status === "open" || (d.status === "later" && isoDay(d.deferUntil) && isoDay(d.deferUntil) <= today)))
+    .sort((a, b) => (SEVERITY_RANK[str(a.severity)] ?? 9) - (SEVERITY_RANK[str(b.severity)] ?? 9))
+    .slice(0, 4)
+    .map((d) => ({ title: str(d.title).slice(0, 140), severity: str(d.severity) || "medium", recommendation: str(d.recommendation).slice(0, 220) || undefined }));
+
+  const watch: MorningBriefing["watch"] = [];
+  for (const w of source.websites) {
+    if (w.status === "down") watch.push({ label: `${str(w.name)} is down`, detail: safeUrl(w.url) || undefined, tone: "red" });
+    else if (w.status === "maintenance") watch.push({ label: `${str(w.name)} in maintenance`, tone: "amber" });
+  }
+  const seriousSeo = source.seoIssues.filter((i) =>
+    ["critical", "high"].includes(str(i.severity)) && !["resolved", "fixed", "ignored", "closed", "done", "wont-fix"].includes(str(i.status)));
+  if (seriousSeo.length) watch.push({ label: `${seriousSeo.length} serious SEO issue${seriousSeo.length === 1 ? "" : "s"} open`,
+    detail: seriousSeo.slice(0, 2).map((i) => str(i.title)).join(" · ").slice(0, 200), tone: "amber" });
+  const validationsDue = source.validations.filter((v) => v.status === "failed" ||
+    (isoDay(v.reviewAt) && isoDay(v.reviewAt) <= today && !["passed", "failed"].includes(str(v.status))));
+  if (validationsDue.length) watch.push({ label: `${validationsDue.length} change${validationsDue.length === 1 ? "" : "s"} to verify`,
+    detail: validationsDue.slice(0, 2).map((v) => str(v.title)).join(" · ").slice(0, 200), tone: "blue" });
+  if (blocked.length) watch.push({ label: `${blocked.length} task${blocked.length === 1 ? "" : "s"} blocked`,
+    detail: blocked.slice(0, 2).map((t) => str(t.title)).join(" · ").slice(0, 200), tone: "amber" });
+
+  const freshCutoff = opts.now.getTime() - 36 * 3_600_000;
+  const news = source.streamItems
+    .filter((n) => !n.read && str(n.title) && safeUrl(n.url) && (num(n.score) ?? 0) >= 60 &&
+      Date.parse(str(n.publishedAt) || str(n.discoveredAt)) >= freshCutoff && str(n.status) !== "dismissed")
+    .sort((a, b) => (num(b.score) ?? 0) - (num(a.score) ?? 0))
+    .slice(0, 3)
+    .map((n) => ({ title: str(n.title).slice(0, 160), source: str(n.source).slice(0, 60), url: safeUrl(n.url) }));
+
+  const doneDays = tasks.filter((t) => t.status === "done" && str(t.completedAt)).map((t) => ({ t, day: localDayOf(t.completedAt) }));
+  const doneYesterday = doneDays.filter((x) => x.day === yesterday);
+  const momentum = {
+    doneYesterday: doneYesterday.length,
+    doneWeek: doneDays.filter((x) => x.day >= weekAgo && x.day < today).length,
+    donePrevWeek: doneDays.filter((x) => x.day >= twoWeeksAgo && x.day < weekAgo).length,
+    yesterdayTitles: doneYesterday.slice(0, 5).map((x) => str(x.t.title).slice(0, 100)),
+  };
+
+  const meetings = agenda.filter((a) => a.kind === "event").length + allDayEvents.length;
+  const focusMinutes = [...overdueRaw, ...dueTodayRaw, ...plannedRaw].reduce((s, t) => s + (num(t.estimateMin) || 0), 0);
+  const billsDue = bills.filter((b) => b.direction === "pay" && (b.late || b.dueDate === today || b.dueDate === tomorrow)).length;
+
+  const greeting = local.hour < 12 ? "Good morning" : local.hour < 18 ? "Good afternoon" : "Good evening";
+  const parts: string[] = [];
+  if (meetings) parts.push(`${meetings} calendar event${meetings === 1 ? "" : "s"}`);
+  if (dueTodayRaw.length) parts.push(`${dueTodayRaw.length} deadline${dueTodayRaw.length === 1 ? "" : "s"}`);
+  if (overdueRaw.length) parts.push(`${overdueRaw.length} overdue`);
+  if (billsDue) parts.push(`${billsDue} bill${billsDue === 1 ? "" : "s"} due`);
+  const first = startHere[0]?.title;
+  let headline: string;
+  if (!parts.length && !first) headline = "A clear runway today — nothing is due and nothing is late. Protect the time for deep work.";
+  else if (!parts.length) headline = `Nothing is due or late today. Best use of the morning: “${first}”.`;
+  else {
+    const list = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0]!;
+    headline = `Today: ${list}.${first ? ` Start with “${first}”.` : ""}`;
+  }
+
+  return {
+    date: today,
+    dateLabel: longDate(today),
+    shortDateLabel: shortDate(today),
+    timeZone: tz,
+    greeting,
+    headline,
+    stats: { meetings, dueToday: dueTodayRaw.length, overdue: overdueRaw.length, bills: billsDue, focusMinutes, openTotal: open.length },
+    startHere,
+    allDayEvents: allDayEvents.slice(0, 6),
+    agenda: agenda.slice(0, 14),
+    focusWindow,
+    overdue: overdueRaw.slice(0, 8).map((t) => view(t)),
+    overdueMore: Math.max(0, overdueRaw.length - 8),
+    dueToday: dueTodayRaw.slice(0, 8).map((t) => view(t)),
+    plannedToday: plannedRaw.slice(0, 6).map((t) => view(t)),
+    tomorrow: tomorrowRaw.slice(0, 6).map((t) => view(t)),
+    week: weekRaw.slice(0, 8).map((t) => view(t)),
+    weekMore: Math.max(0, weekRaw.length - 8),
+    inboxCount: inboxRaw.length,
+    inboxSample: inboxRaw.slice(0, 3).map((t) => str(t.title).slice(0, 100)),
+    blockedCount: blocked.length,
+    bills: bills.slice(0, 8),
+    billTotals,
+    reminders: remindersToday.slice(0, 8),
+    habits,
+    decisions,
+    watch: watch.slice(0, 6),
+    news,
+    momentum,
+    calendarConnected: Array.isArray(opts.calendar),
+  };
+}
+
+export function briefingSubject(b: MorningBriefing): string {
+  const bits: string[] = [];
+  if (b.stats.overdue) bits.push(`${b.stats.overdue} overdue`);
+  if (b.stats.dueToday) bits.push(`${b.stats.dueToday} due`);
+  if (b.stats.meetings) bits.push(`${b.stats.meetings} on calendar`);
+  if (b.stats.bills) bits.push(`${b.stats.bills} bill${b.stats.bills === 1 ? "" : "s"}`);
+  const first = b.startHere[0]?.title;
+  const lead = first && first.length <= 48 ? ` · start with ${first}` : "";
+  return `☀️ ${b.shortDateLabel} — ${bits.length ? bits.join(" · ") : "clear day"}${lead}`;
+}
+
+export function briefingPlainText(b: MorningBriefing): string {
+  const L: string[] = [`${b.greeting} — ${b.dateLabel}`, b.headline, ""];
+  const list = (title: string, rows: string[]) => { if (rows.length) L.push(title.toUpperCase(), ...rows.map((r) => `• ${r}`), ""); };
+  list("Start here", b.startHere.map((t, i) => `${i + 1}. ${t.title}${t.reason ? ` (${t.reason})` : ""}`));
+  list("Schedule", [...b.allDayEvents.map((e) => `All day · ${e}`), ...b.agenda.map((a) => `${a.start}${a.end ? `–${a.end}` : ""} · ${a.title}`)]);
+  if (b.focusWindow) L.push(`Best focus window: ${b.focusWindow.start}–${b.focusWindow.end} (${formatMinutes(b.focusWindow.minutes)})`, "");
+  list("Overdue", b.overdue.map((t) => `${t.title} — ${t.dueLabel}`));
+  list("Due today", b.dueToday.map((t) => t.title));
+  list("Planned today", b.plannedToday.map((t) => t.title));
+  list("Money", b.bills.map((x) => `${x.title}${x.amount ? ` · ${x.amount}` : ""} · ${x.dueLabel}`));
+  list("Reminders", b.reminders.map((r) => `${r.time} · ${r.title}`));
+  list("Habits", b.habits.map((h) => `${h.name} · ${h.streak}-day streak${h.atRisk ? " (restart today)" : ""}`));
+  list("Tomorrow", b.tomorrow.map((t) => t.title));
+  list("This week", b.week.map((t) => `${t.title} — ${t.dueLabel}`));
+  list("Decisions waiting", b.decisions.map((d) => d.title));
+  list("Watch", b.watch.map((w) => w.label));
+  list("Worth reading", b.news.map((n) => `${n.title} — ${n.url}`));
+  L.push(`Done yesterday: ${b.momentum.doneYesterday} · last 7 days: ${b.momentum.doneWeek}`, "", `Open Mission Control: ${BRIEFING_APP_URL}/`);
+  return L.join("\n");
+}

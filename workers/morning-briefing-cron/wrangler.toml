@@ -1,0 +1,11 @@
+name = "mission-control-morning-briefing"
+main = "index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+SITE_URL = "https://mission-control-21072026.pages.dev"
+
+# Minute 2 of every hour; the site sends only once its owner's send hour arrives.
+# DIGEST_CRON_SECRET is set as a Worker secret (same value as on the Pages project).
+[triggers]
+crons = ["2 * * * *"]

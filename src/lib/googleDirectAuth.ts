@@ -325,3 +325,44 @@ export async function fetchGoogleEmail(token: string): Promise<string | null> {
     return null;
   }
 }
+
+/**
+ * One-time Google authorization code (offline access) for server-side jobs
+ * such as the morning email. Uses Google's popup code flow, so no redirect
+ * address needs registering — only this site's authorized origin.
+ */
+export async function requestGoogleOfflineCode(opts: { scope: string; loginHint?: string }): Promise<{ code: string; clientId: string }> {
+  const ready = (window as any).google?.accounts?.oauth2;
+  const knownId = validGoogleClientId(getGoogleClientId());
+  const clientId = ready && knownId ? knownId : await ensureGoogleClientId();
+  if (!clientId) throw new Error("No Google app is configured for this site yet.");
+  if (!ready) await loadGis();
+  const w = window as any;
+  if (!w.google?.accounts?.oauth2?.initCodeClient) throw new Error("Google sign-in is unavailable in this browser.");
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const client = w.google.accounts.oauth2.initCodeClient({
+      client_id: clientId,
+      scope: opts.scope,
+      ux_mode: "popup",
+      include_granted_scopes: true,
+      select_account: !opts.loginHint,
+      ...(opts.loginHint ? { login_hint: opts.loginHint } : {}),
+      callback: (resp: any) => {
+        settled = true;
+        if (resp?.error) return reject(new Error(formatAuthError(resp.error, resp.error_description)));
+        if (!resp?.code) return reject(new Error("Google did not return an authorization code."));
+        resolve({ code: resp.code, clientId });
+      },
+      error_callback: (err: any) => {
+        if (settled) return;
+        settled = true;
+        const type = err?.type || "";
+        reject(new Error(type === "popup_closed" || type === "popup_failed_to_open"
+          ? "Google sign-in was cancelled or the popup was blocked. Allow popups and try again."
+          : formatAuthError(type, err?.message)));
+      },
+    });
+    client.requestCode();
+  });
+}

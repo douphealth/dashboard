@@ -125,6 +125,16 @@ export default function DashboardLayout() {
   useEffect(() => {
     applyA11y();
   }, [applyA11y]);
+  // Links from the morning email open a section directly (?section=tasks).
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const requested = url.searchParams.get("section");
+    if (!requested) return;
+    if (requested in sectionMap) useNavigationStore.getState().setActiveSection(requested);
+    url.searchParams.delete("section");
+    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+  }, []);
 
   if (!dashboard) {
     return (

@@ -36,6 +36,9 @@ const KEYS = [
   "GITHUB_DELETE_TOKEN_PAPALEXIOS01",
   "CLOUDFLARE_DELETE_TOKENS_JSON",
   "CLOUDFLARE_BUILDS_API_TOKEN",
+  // Morning briefing email: scheduler secret and the Google app secret for offline access.
+  "DIGEST_CRON_SECRET",
+  "GOOGLE_OAUTH_CLIENT_SECRET",
 ] as const;
 type CloudflareRuntimeEnv = Record<string, string | undefined>;
 

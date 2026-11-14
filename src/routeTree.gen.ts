@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as PortfolioAtlasRouteImport } from './routes/portfolio-atlas'
 import { Route as ApiPublicDigestRouteImport } from './routes/api/public/digest'
+import { Route as ApiPublicMorningBriefingRouteImport } from './routes/api/public/morning-briefing'
 import { Route as ApiVoiceTranscribeRouteImport } from './routes/api/voice/transcribe'
 
 const IndexRoute = IndexRouteImport.update({
@@ -29,6 +30,12 @@ const ApiPublicDigestRoute = ApiPublicDigestRouteImport.update({
   path: '/api/public/digest',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiPublicMorningBriefingRoute =
+  ApiPublicMorningBriefingRouteImport.update({
+    id: '/api/public/morning-briefing',
+    path: '/api/public/morning-briefing',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiVoiceTranscribeRoute = ApiVoiceTranscribeRouteImport.update({
   id: '/api/voice/transcribe',
   path: '/api/voice/transcribe',
@@ -39,12 +46,14 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/portfolio-atlas': typeof PortfolioAtlasRoute
   '/api/public/digest': typeof ApiPublicDigestRoute
+  '/api/public/morning-briefing': typeof ApiPublicMorningBriefingRoute
   '/api/voice/transcribe': typeof ApiVoiceTranscribeRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/portfolio-atlas': typeof PortfolioAtlasRoute
   '/api/public/digest': typeof ApiPublicDigestRoute
+  '/api/public/morning-briefing': typeof ApiPublicMorningBriefingRoute
   '/api/voice/transcribe': typeof ApiVoiceTranscribeRoute
 }
 export interface FileRoutesById {
@@ -52,19 +61,30 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/portfolio-atlas': typeof PortfolioAtlasRoute
   '/api/public/digest': typeof ApiPublicDigestRoute
+  '/api/public/morning-briefing': typeof ApiPublicMorningBriefingRoute
   '/api/voice/transcribe': typeof ApiVoiceTranscribeRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
-    '/' | '/portfolio-atlas' | '/api/public/digest' | '/api/voice/transcribe'
+    | '/'
+    | '/portfolio-atlas'
+    | '/api/public/digest'
+    | '/api/public/morning-briefing'
+    | '/api/voice/transcribe'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/portfolio-atlas' | '/api/public/digest' | '/api/voice/transcribe'
+  to:
+    | '/'
+    | '/portfolio-atlas'
+    | '/api/public/digest'
+    | '/api/public/morning-briefing'
+    | '/api/voice/transcribe'
   id:
     | '__root__'
     | '/'
     | '/portfolio-atlas'
     | '/api/public/digest'
+    | '/api/public/morning-briefing'
     | '/api/voice/transcribe'
   fileRoutesById: FileRoutesById
 }
@@ -72,6 +92,7 @@ export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   PortfolioAtlasRoute: typeof PortfolioAtlasRoute
   ApiPublicDigestRoute: typeof ApiPublicDigestRoute
+  ApiPublicMorningBriefingRoute: typeof ApiPublicMorningBriefingRoute
   ApiVoiceTranscribeRoute: typeof ApiVoiceTranscribeRoute
 }
 
@@ -98,6 +119,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiPublicDigestRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/public/morning-briefing': {
+      id: '/api/public/morning-briefing'
+      path: '/api/public/morning-briefing'
+      fullPath: '/api/public/morning-briefing'
+      preLoaderRoute: typeof ApiPublicMorningBriefingRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/voice/transcribe': {
       id: '/api/voice/transcribe'
       path: '/api/voice/transcribe'
@@ -112,6 +140,7 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   PortfolioAtlasRoute: PortfolioAtlasRoute,
   ApiPublicDigestRoute: ApiPublicDigestRoute,
+  ApiPublicMorningBriefingRoute: ApiPublicMorningBriefingRoute,
   ApiVoiceTranscribeRoute: ApiVoiceTranscribeRoute,
 }
 export const routeTree = rootRouteImport

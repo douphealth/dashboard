@@ -41,10 +41,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { hhmmNow } from "@/lib/timeline";
 import { usePlanStore } from "@/stores/planStore";
 import { useNavigationStore } from "@/stores/navigationStore";
-import {
-  isGmailDeliverySetupError,
-  syncDailyDigestSnapshot,
-} from "@/lib/dailyDigestSync";
+import { sendMorningBriefingNow } from "@/lib/morningBriefingClient";
 import { toast } from "sonner";
 
 const InsightsPanel = lazy(() => import("@/components/dashboard/InsightsPanel"));
@@ -100,25 +97,16 @@ export default function DashboardHome() {
     if (sendingBriefing) return;
     setSendingBriefing(true);
     try {
-      const result = await syncDailyDigestSnapshot({ sendNow: true });
-      if (!result.ok) throw new Error(result.error || "Could not send the executive briefing.");
-      toast.success("Executive briefing sent", {
-        description: result.email ? `Delivered to ${result.email}` : "Email delivered.",
-      });
+      const result = await sendMorningBriefingNow();
+      if (!result.sent) throw new Error(result.reason || "Could not send the morning briefing.");
+      toast.success("Morning briefing sent", { description: "Delivered to papalexios@gmail.com" });
     } catch (error) {
-      if (isGmailDeliverySetupError(error)) {
-        toast.error("Gmail needs one Google-side permission", {
-          description: error.message,
-          action: {
-            label: "Enable Gmail API",
-            onClick: () => window.open(error.setupUrl, "_blank", "noopener,noreferrer"),
-          },
-        });
-      } else {
-        toast.error("Executive email was not sent", {
-          description: error instanceof Error ? error.message : String(error),
-        });
-      }
+      const message = error instanceof Error ? error.message : String(error);
+      const gmailOff = /Gmail API is switched off/i.test(message);
+      toast.error("Morning email was not sent", {
+        description: message,
+        ...(gmailOff ? { action: { label: "Turn on Gmail API", onClick: () => window.open("https://console.cloud.google.com/apis/library/gmail.googleapis.com", "_blank", "noopener,noreferrer") } } : {}),
+      });
     } finally {
       setSendingBriefing(false);
     }

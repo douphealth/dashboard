@@ -431,7 +431,7 @@ async function syncCycle(): Promise<SyncResult> {
     clearRetry(); retryAttempt = 0; localSeedChecked = true;
     setStatus(Object.keys(current).length ? 'syncing' : 'synced');
     if (Object.keys(current).length) queueCloudPush(250);
-    if (typeof window !== 'undefined') void import('@/lib/dailyDigestSync').then(({ syncDailyDigestSnapshot }) => syncDailyDigestSnapshot({ silent: true })).catch(() => undefined);
+    // The morning email reads the private Drive backup directly on the server.
     return { ok: true, restored, remoteRows: Object.keys(merged).length, repairedQueueEntries: repairedQueueEntries.size };
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Synchronization failed';
