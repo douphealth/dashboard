@@ -41,6 +41,9 @@ export interface BriefingEnv {
   clientId: string;
   clientSecret: string;
   adminEmails: string[];
+  lovableKey: string;
+  gmailKey: string;
+  calendarKey: string;
 }
 
 export interface OwnerConfig {
@@ -80,6 +83,7 @@ export async function readBriefingEnv(): Promise<BriefingEnv> {
     const binding = native?.env?.MC_BRIEFING_KV;
     if (binding && typeof binding.get === "function" && typeof binding.put === "function") kv = binding as KVLike;
   } catch { /* not on Cloudflare (local dev / tests) */ }
+  if (!kv && typeof process !== "undefined" && process.env?.SUPABASE_SERVICE_ROLE_KEY) kv = await databaseKv();
   const admins = (env.MC_ADMIN_EMAILS || "").split(/[\s,;]+/).map((e) => e.trim().toLowerCase()).filter(Boolean);
   return {
     kv,
@@ -87,7 +91,30 @@ export async function readBriefingEnv(): Promise<BriefingEnv> {
     clientId: (env.GOOGLE_OAUTH_CLIENT_ID || env.VITE_GOOGLE_CLIENT_ID || env.GOOGLE_CLIENT_ID || "").trim(),
     clientSecret: (env.GOOGLE_OAUTH_CLIENT_SECRET || "").trim(),
     adminEmails: [...new Set([BRIEFING_RECIPIENT, ...admins])],
+    lovableKey: (env.LOVABLE_API_KEY || "").trim(),
+    gmailKey: (env.GOOGLE_MAIL_API_KEY || "").trim(),
+    calendarKey: (env.GOOGLE_CALENDAR_API_KEY || "").trim(),
   };
+}
+
+/** Same small key/value contract, backed by the private briefing_kv table (server-only access). */
+async function databaseKv(): Promise<KVLike | null> {
+  try {
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const db = supabaseAdmin as any;
+    return {
+      async get(key) {
+        const { data, error } = await db.from("briefing_kv").select("value").eq("key", key).maybeSingle();
+        if (error) throw new BriefingError("Couldn't read the daily email storage.", "storage", 503);
+        return data?.value ?? null;
+      },
+      async put(key, value) {
+        const { error } = await db.from("briefing_kv").upsert({ key, value, updated_at: new Date().toISOString() });
+        if (error) throw new BriefingError("Couldn't save to the daily email storage.", "storage", 503);
+      },
+      async delete(key) { await db.from("briefing_kv").delete().eq("key", key); },
+    };
+  } catch { return null; }
 }
 
 export function isAllowedOwner(env: Pick<BriefingEnv, "adminEmails">, email: string) {
@@ -141,8 +168,20 @@ async function saveState(env: BriefingEnv, state: DeliveryState) {
 
 // ─── Google ──────────────────────────────────────────────────────────────────
 
-async function googleJson<T>(url: string, token: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(url, { ...init, headers: { Authorization: `Bearer ${token}`, ...(init.headers || {}) } });
+/** Connected-account token: calls go through the connected Gmail / Calendar accounts instead of a user sign-in. */
+const GW = "gw\u0000";
+export const gatewayToken = (lovableKey: string, connKey: string) => `${GW}${lovableKey}\u0000${connKey}`;
+function routeGoogle(url: string, token: string): { url: string; headers: Record<string, string> } {
+  if (!token.startsWith(GW)) return { url, headers: { Authorization: `Bearer ${token}` } };
+  const [, lovable, conn] = token.split("\u0000");
+  const u = new URL(url);
+  const connector = u.hostname === "gmail.googleapis.com" || u.pathname.startsWith("/gmail/") ? "google_mail" : "google_calendar";
+  return { url: `https://connector-gateway.lovable.dev/${connector}${u.pathname}${u.search}`, headers: { Authorization: `Bearer ${lovable}`, "X-Connection-Api-Key": conn } };
+}
+
+async function googleJson<T>(rawUrl: string, token: string, init: RequestInit = {}): Promise<T> {
+  const { url, headers } = routeGoogle(rawUrl, token);
+  const res = await fetch(url, { ...init, headers: { ...headers, ...(init.headers || {}) } });
   if (!res.ok) {
     const body = (await res.text().catch(() => "")).slice(0, 600);
     const lower = body.toLowerCase();
@@ -423,6 +462,109 @@ export async function deliverStored(env: BriefingEnv, opts: { force?: boolean; n
     await saveState(env, { ...base, lastError: message, needsReconnect: e instanceof BriefingError && (e.code === "reconnect" || e.code === "scope_missing") });
     throw e;
   }
+}
+
+// ─── Connected-account mode (no Google app secret needed) ───────────────────
+// Sends from the connected Gmail account and reads the connected Calendar.
+// Mission Control data comes from an encrypted snapshot the owner's browser
+// refreshes whenever the app is open.
+
+const SNAPSHOT_KEY = "records-snapshot:v1";
+const SCHEDULE_KEY = "connector-schedule:v1";
+export interface ConnectorSchedule { enabled: boolean; sendHour: number; timeZone: string }
+
+export const connectorReady = (env: BriefingEnv) => !!env.kv && !!env.cronSecret && !!env.lovableKey && !!env.gmailKey;
+
+async function sealJson(value: unknown, secret: string) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await vaultKey(secret), enc.encode(JSON.stringify(value))));
+  return `v1.${b64(iv)}.${b64(data)}`;
+}
+async function openJson<T>(sealed: string, secret: string): Promise<T> {
+  const [, iv, data] = sealed.split(".");
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(iv) }, await vaultKey(secret), unb64(data));
+  return JSON.parse(dec.decode(plain)) as T;
+}
+
+export async function loadSchedule(env: BriefingEnv): Promise<ConnectorSchedule> {
+  const fallback = { enabled: true, sendHour: BRIEFING_DEFAULT_HOUR, timeZone: BRIEFING_DEFAULT_TIMEZONE };
+  if (!env.kv) return fallback;
+  try { return { ...fallback, ...(JSON.parse((await env.kv.get(SCHEDULE_KEY)) || "{}") as Partial<ConnectorSchedule>) }; } catch { return fallback; }
+}
+export async function saveSchedule(env: BriefingEnv, changes: Partial<ConnectorSchedule>) {
+  const cur = await loadSchedule(env);
+  const next: ConnectorSchedule = {
+    enabled: typeof changes.enabled === "boolean" ? changes.enabled : cur.enabled,
+    sendHour: validHour(changes.sendHour) ?? cur.sendHour,
+    timeZone: validTimeZone(changes.timeZone) || cur.timeZone,
+  };
+  if (env.kv) await env.kv.put(SCHEDULE_KEY, JSON.stringify(next));
+  return next;
+}
+
+/** Owner's browser token → read the private Drive backup → keep an encrypted copy for the morning run. */
+export async function storeSnapshot(env: BriefingEnv, accessToken: string) {
+  if (!env.kv) throw new BriefingError("Automatic sending is only available on the live site.", "no_storage", 503);
+  const records = await readDriveRecords(accessToken);
+  await env.kv.put(SNAPSHOT_KEY, await sealJson({ at: new Date().toISOString(), records }, env.cronSecret));
+  return { ok: true, recordCount: Object.keys(records).length };
+}
+
+async function loadSnapshot(env: BriefingEnv): Promise<{ at: string; records: RemoteRecords } | null> {
+  if (!env.kv) return null;
+  const raw = await env.kv.get(SNAPSHOT_KEY);
+  if (!raw) return null;
+  try { return await openJson(raw, env.cronSecret); } catch { return null; }
+}
+
+export async function connectorStatus(env: BriefingEnv, now = new Date()) {
+  const sched = await loadSchedule(env);
+  const state = await loadState(env);
+  const snap = env.kv ? await env.kv.get(SNAPSHOT_KEY) : null;
+  const local = zonedParts(now, sched.timeZone);
+  const nextDate = state.lastSentDate === local.date || local.hour >= sched.sendHour ? addDaysISO(local.date, 1) : local.date;
+  return {
+    ok: true, automaticAvailable: !!env.kv, serverReady: connectorReady(env), missing: [] as string[],
+    connected: connectorReady(env), connectedEmail: BRIEFING_RECIPIENT, recipient: BRIEFING_RECIPIENT,
+    enabled: sched.enabled, sendHour: sched.sendHour, timeZone: sched.timeZone,
+    nextSend: sched.enabled ? `${nextDate} ${String(sched.sendHour).padStart(2, "0")}:00` : null,
+    lastSentAt: state.lastSentAt || null, lastSubject: state.lastSubject || null,
+    lastError: state.lastError || (snap ? null : "Open Mission Control once while signed in to Google so the email has your data."),
+    needsReconnect: false,
+  };
+}
+
+export async function deliverViaConnector(env: BriefingEnv, opts: { force?: boolean; now?: Date } = {}) {
+  const now = opts.now || new Date();
+  const sched = await loadSchedule(env);
+  const state = await loadState(env);
+  const due = briefingDue(now, sched, state);
+  if (!opts.force && !due.due) return { sent: false, reason: due.reason };
+  const attempts = state.attemptsDate === due.localDate ? (state.attempts || 0) + 1 : 1;
+  const base: DeliveryState = { ...state, lastAttemptAt: now.toISOString(), attemptsDate: due.localDate, attempts };
+  await saveState(env, base);
+  try {
+    const snap = await loadSnapshot(env);
+    const calToken = env.calendarKey ? gatewayToken(env.lovableKey, env.calendarKey) : "";
+    const calendar = calToken ? await readTodayCalendar(calToken, sched.timeZone, now) : null;
+    const briefing = buildMorningBriefing(sourceFromBackupRecords(snap?.records || {}), { now, timeZone: sched.timeZone, calendar });
+    const html = await render(React.createElement(MorningBriefingEmail, { briefing }));
+    const composed = { subject: briefingSubject(briefing), text: briefingPlainText(briefing), html };
+    await sendBriefing(gatewayToken(env.lovableKey, env.gmailKey), BRIEFING_RECIPIENT, composed);
+    await saveState(env, { ...base, lastSentDate: due.localDate, lastSentAt: new Date().toISOString(), lastSubject: composed.subject, lastError: undefined, needsReconnect: false });
+    return { sent: true, reason: "sent", subject: composed.subject, dataAsOf: snap?.at || null };
+  } catch (e) {
+    await saveState(env, { ...base, lastError: e instanceof Error ? e.message : String(e) });
+    throw e;
+  }
+}
+
+/** Saved Google grant wins; otherwise use the connected accounts. */
+export async function deliverAuto(env: BriefingEnv, opts: { force?: boolean; now?: Date } = {}) {
+  const cfg = await loadConfig(env).catch(() => null);
+  if (cfg?.refreshToken && env.clientSecret) return deliverStored(env, opts);
+  if (connectorReady(env)) return deliverViaConnector(env, opts);
+  return { sent: false, reason: "not-connected" };
 }
 
 export type { MorningBriefing };

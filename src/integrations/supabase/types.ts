@@ -14,6 +14,24 @@ export type Database = {
   }
   public: {
     Tables: {
+      briefing_kv: {
+        Row: {
+          key: string
+          updated_at: string
+          value: string
+        }
+        Insert: {
+          key: string
+          updated_at?: string
+          value: string
+        }
+        Update: {
+          key?: string
+          updated_at?: string
+          value?: string
+        }
+        Relationships: []
+      }
       mc_cron_tokens: {
         Row: {
           created_at: string

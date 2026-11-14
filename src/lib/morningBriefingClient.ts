@@ -21,7 +21,10 @@ export interface MorningBriefingStatus {
   needsReconnect: boolean;
 }
 
-const ENDPOINT = "/api/public/morning-briefing";
+// The Cloudflare copy sits behind Cloudflare Access, so the 07:00 sender lives on the Lovable-hosted copy.
+const ENDPOINT = typeof window !== "undefined" && window.location.hostname.endsWith(".pages.dev")
+  ? "https://mission-control-001.lovable.app/api/public/morning-briefing"
+  : "/api/public/morning-briefing";
 const OFFLINE_SCOPES = [
   "openid", "email",
   GMAIL_SEND_SCOPE, GDRIVE_APPDATA_SCOPE, "https://www.googleapis.com/auth/calendar.readonly",
@@ -84,4 +87,14 @@ export async function sendMorningBriefingNow(): Promise<{ sent: boolean; subject
     }
     throw error;
   }
+}
+
+/** Keeps the server's encrypted copy of your data fresh for the 07:00 email (at most every 20 min). */
+export async function refreshBriefingSnapshot(): Promise<void> {
+  if (typeof window === "undefined" || !hasBrowserGoogleSession()) return;
+  const KEY = "mc-briefing-snapshot-at";
+  const last = Number(localStorage.getItem(KEY) || 0);
+  if (Date.now() - last < 20 * 60_000) return;
+  localStorage.setItem(KEY, String(Date.now()));
+  try { await call({ action: "snapshot" }); } catch { localStorage.removeItem(KEY); }
 }

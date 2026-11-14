@@ -39,6 +39,10 @@ const KEYS = [
   // Morning briefing email: scheduler secret and the Google app secret for offline access.
   "DIGEST_CRON_SECRET",
   "GOOGLE_OAUTH_CLIENT_SECRET",
+  // Connected Gmail / Calendar accounts used by the morning email.
+  "LOVABLE_API_KEY",
+  "GOOGLE_MAIL_API_KEY",
+  "GOOGLE_CALENDAR_API_KEY",
 ] as const;
 type CloudflareRuntimeEnv = Record<string, string | undefined>;
 
