@@ -26,8 +26,16 @@ const KEYS = [
   "METRICOOL_API_TOKEN",
   "GSC_SERVICE_ACCOUNT_JSON",
   "PUBLER_API_KEY",
+  // Permanent deletes: admin allowlist, optional second factor, delete-only keys.
+  "MC_ADMIN_EMAILS",
+  "MC_ADMIN_PASSCODE",
+  "GITHUB_DELETE_TOKENS_JSON",
+  "CLOUDFLARE_DELETE_TOKENS_JSON",
+  "CLOUDFLARE_BUILDS_API_TOKEN",
 ] as const;
 type CloudflareRuntimeEnv = Record<string, string | undefined>;
+
+export const CLOUDFLARE_RUNTIME_KEYS: readonly string[] = KEYS;
 
 export async function readCloudflareRuntimeEnv(): Promise<CloudflareRuntimeEnv> {
   const result: CloudflareRuntimeEnv = {};
