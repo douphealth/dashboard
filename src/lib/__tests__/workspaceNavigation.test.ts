@@ -69,6 +69,7 @@ describe("section links and saved layout", () => {
     expect(sanitizeNavigation({ density: "invalid", setDensity: "overwritten" })).toEqual({
       activeSection: "dashboard",
       recentSections: [],
+      sectionVisits: {},
       sidebarCollapsed: false,
       density: "comfortable",
       pinnedSections: ["dashboard", "tasks", "industry", "review", "github", "cloudflare"],

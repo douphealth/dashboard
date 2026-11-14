@@ -1,6 +1,7 @@
 /** Pins are a favorites list; generous but bounded so menus stay usable. */
 export const MAX_PINNED_SECTIONS = 24;
 import { sanitizeSidebarLayout } from "./sidebarLayout";
+import { sanitizeVisits } from "./navigationSmart";
 
 const validSection = (value: unknown): value is string =>
   typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
@@ -30,6 +31,7 @@ export function sanitizeNavigation(value: unknown) {
     sidebarCollapsed: input.sidebarCollapsed === true,
     density: input.density === "compact" ? ("compact" as const) : ("comfortable" as const),
     recentSections: [...new Set(recent)].slice(0, 8),
+    sectionVisits: sanitizeVisits(input.sectionVisits),
     pinnedSections: Array.isArray(input.pinnedSections)
       ? [...new Set(input.pinnedSections.filter(validSection))].slice(0, MAX_PINNED_SECTIONS)
       : DEFAULT_PINNED_SECTIONS,

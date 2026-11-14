@@ -8,6 +8,7 @@ import {
   sanitizeNavigation,
   upgradeLegacyPins,
 } from "@/lib/navigationPreferences";
+import { recordVisit, type SectionVisits } from "@/lib/navigationSmart";
 export { sanitizeNavigation } from "@/lib/navigationPreferences";
 
 interface NavigationState {
@@ -25,6 +26,9 @@ interface NavigationState {
   setDensity: (density: "comfortable" | "compact") => void;
   toggleSidebar: () => void;
   recentSections: string[];
+  /** Device-only usage counts that power navigation suggestions. */
+  sectionVisits: SectionVisits;
+  clearSectionVisits: () => void;
   pinnedSections: string[];
   togglePinnedSection: (section: string) => void;
   closedGroups: string[];
@@ -53,6 +57,7 @@ export const useNavigationStore = create<NavigationState>()(
         if (!validSection(section)) return;
         set((state) => ({
           activeSection: section,
+          sectionVisits: state.activeSection === section ? state.sectionVisits : recordVisit(state.sectionVisits, section),
           recentSections: [section, ...state.recentSections.filter((s) => s !== section)].slice(
             0,
             8,
@@ -67,6 +72,8 @@ export const useNavigationStore = create<NavigationState>()(
       setDensity: (density) => set({ density }),
       toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
       recentSections: [],
+      sectionVisits: {},
+      clearSectionVisits: () => set({ sectionVisits: {} }),
       pinnedSections: DEFAULT_PINNED_SECTIONS,
       togglePinnedSection: (section) => {
         if (!validSection(section)) return;
@@ -101,7 +108,7 @@ export const useNavigationStore = create<NavigationState>()(
     {
       name: "mc-navigation-v1",
       storage: createJSONStorage(() => resilientWebStorage),
-      version: 5,
+      version: 6,
       migrate: (persisted, version) => {
         const clean = sanitizeNavigation(persisted);
         // v4: GitHub and Cloudflare join the default pins (only for untouched defaults).
@@ -114,6 +121,7 @@ export const useNavigationStore = create<NavigationState>()(
         sidebarLayout: state.sidebarLayout,
         activeSection: state.activeSection,
         recentSections: state.recentSections,
+        sectionVisits: state.sectionVisits,
         sidebarCollapsed: state.sidebarCollapsed,
         density: state.density,
         pinnedSections: state.pinnedSections,
