@@ -11,7 +11,16 @@ Object.assign(process.env, serverEnv);
 
 async function nitroPlugin() {
   const { nitro } = await import("nitro/vite");
-  return nitro({ preset: process.env.NITRO_PRESET || "cloudflare-pages" });
+  return nitro({
+    preset: process.env.NITRO_PRESET || "cloudflare-pages",
+    // Cloudflare reads bindings from the generated wrangler.json, so they live here (in the repo), not in the dashboard.
+    cloudflare: {
+      wrangler: {
+        // Morning email: settings + encrypted data snapshot, shared with workers/morning-briefing-cron.
+        kv_namespaces: [{ binding: "MC_BRIEFING_KV", id: "b1ab1f285e494e43a7fcad1ec1b616a5" }],
+      },
+    },
+  } as Parameters<typeof nitro>[0]);
 }
 
 // node_modules may be a symlink to a directory outside the project (sandbox

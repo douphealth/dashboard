@@ -19,12 +19,11 @@ export interface MorningBriefingStatus {
   lastSubject: string | null;
   lastError: string | null;
   needsReconnect: boolean;
+  mode?: "google" | "app-password";
+  snapshotAt?: string | null;
 }
 
-// The Cloudflare copy sits behind Cloudflare Access, so the 07:00 sender lives on the Lovable-hosted copy.
-const ENDPOINT = typeof window !== "undefined" && window.location.hostname.endsWith(".pages.dev")
-  ? "https://mission-control-001.lovable.app/api/public/morning-briefing"
-  : "/api/public/morning-briefing";
+const ENDPOINT = "/api/public/morning-briefing";
 const OFFLINE_SCOPES = [
   "openid", "email",
   GMAIL_SEND_SCOPE, GDRIVE_APPDATA_SCOPE, "https://www.googleapis.com/auth/calendar.readonly",
@@ -96,5 +95,9 @@ export async function refreshBriefingSnapshot(): Promise<void> {
   const last = Number(localStorage.getItem(KEY) || 0);
   if (Date.now() - last < 20 * 60_000) return;
   localStorage.setItem(KEY, String(Date.now()));
-  try { await call({ action: "snapshot" }); } catch { localStorage.removeItem(KEY); }
+  try { await call({ action: "snapshot", timeZone: browserTimeZone() }); } catch { localStorage.removeItem(KEY); }
 }
+
+/** Saves a Gmail app password (checked with Gmail first) and turns the daily email on. */
+export const saveGmailAppPassword = (password: string, sendHour: number) =>
+  call<MorningBriefingStatus>({ action: "app-password", password, sendHour, timeZone: browserTimeZone() });

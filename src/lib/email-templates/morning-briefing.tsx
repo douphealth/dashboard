@@ -5,7 +5,7 @@ import {
 
 import type { TemplateEntry } from "./registry";
 import {
-  BRIEFING_APP_URL, formatMinutes, type BriefTask, type MorningBriefing,
+  BRIEFING_APP_URL, capacityLine, formatMinutes, type BriefTask, type MorningBriefing,
 } from "@/lib/morningBriefing/model";
 
 const INK = "#0b1220";
@@ -85,12 +85,51 @@ const Stat = ({ value, label, tone }: { value: string | number; label: string; t
   </td>
 );
 
+const SHAPE_COLOR = { busy: "#3b82f6", free: "#1f2b45", focus: "#10b981", past: "#141c2e" } as const;
+
+const DayShape = ({ b }: { b: MorningBriefing }) => (
+  <Section style={{ marginTop: "18px" }}>
+    <Text style={{ ...eyebrow, color: "#9fb0c8", letterSpacing: "1.2px" }}>YOUR DAY AT A GLANCE · 08:00–20:00</Text>
+    <table width="100%" cellPadding={0} cellSpacing={0} role="presentation" style={{ marginTop: "8px", tableLayout: "fixed" }}>
+      <tbody>
+        <tr>
+          {b.dayShape.map((cell, i) => (
+            <td key={i} style={{ padding: "0 1px" }}>
+              <div style={{ height: "18px", borderRadius: i === 0 ? "6px 2px 2px 6px" : i === b.dayShape.length - 1 ? "2px 6px 6px 2px" : "2px", backgroundColor: SHAPE_COLOR[cell] }} />
+            </td>
+          ))}
+        </tr>
+        <tr>
+          {b.dayShape.map((_, i) => (
+            <td key={`l${i}`} style={{ fontSize: "10px", lineHeight: "16px", color: "#6b7a93", paddingTop: "4px" }}>{i % 8 === 0 ? `${String(8 + i / 2).padStart(2, "0")}` : ""}</td>
+          ))}
+        </tr>
+      </tbody>
+    </table>
+    <Text style={{ margin: "6px 0 0", fontSize: "12px", lineHeight: "18px", color: "#9fb0c8" }}>
+      <span style={{ color: "#60a5fa" }}>■</span> booked {formatMinutes(b.capacity.bookedMinutes) || "0m"}
+      {"  ·  "}<span style={{ color: "#34d399" }}>■</span> best focus{b.focusWindow ? ` ${b.focusWindow.start}–${b.focusWindow.end}` : " —"}
+      {"  ·  "}free {formatMinutes(b.capacity.freeMinutes) || "0m"}
+    </Text>
+  </Section>
+);
+
+const CAPACITY_TONE = {
+  over: { fg: "#c2410c", bg: "#fff1ea", icon: "🚦", title: "Today doesn't fit" },
+  tight: { fg: "#a16207", bg: "#fef7e0", icon: "⚖️", title: "Tight day" },
+  fits: { fg: "#0f9d76", bg: "#e7f7f1", icon: "✨", title: "Today fits" },
+  unknown: { fg: "#334155", bg: "#f6f8fb", icon: "⏳", title: "Your time today" },
+} as const;
+
 export const MorningBriefingEmail = ({ briefing: b }: { briefing: MorningBriefing }) => {
   const agendaEmpty = !b.agenda.length && !b.allDayEvents.length;
   const trend = b.momentum.doneWeek - b.momentum.donePrevWeek;
   return (
     <Html lang="en" dir="ltr">
-      <Head />
+      <Head>
+        <meta name="color-scheme" content="light only" />
+        <meta name="supported-color-schemes" content="light" />
+      </Head>
       <Preview>{b.headline}</Preview>
       <Body style={main}>
         <Container style={container}>
@@ -110,6 +149,8 @@ export const MorningBriefingEmail = ({ briefing: b }: { briefing: MorningBriefin
                 </tr>
               </tbody>
             </table>
+            <DayShape b={b} />
+            <div style={{ height: "18px" }} />
           </Section>
 
           {/* ─── Start here ─── */}
@@ -135,6 +176,22 @@ export const MorningBriefingEmail = ({ briefing: b }: { briefing: MorningBriefin
               ))}
             </Card>
           ) : null}
+
+          {/* ─── Capacity ─── */}
+          {(() => {
+            const tone = CAPACITY_TONE[b.capacity.verdict];
+            return (
+              <Section style={{ ...card, backgroundColor: tone.bg, borderColor: tone.bg }}>
+                <Text style={{ ...sectionTitle, color: tone.fg }}><span style={{ marginRight: "8px" }}>{tone.icon}</span>{tone.title}</Text>
+                <Text style={{ ...emptyText, marginTop: "6px" }}>{capacityLine(b)}</Text>
+                {b.deferSuggestions.length ? (
+                  <Text style={{ ...taskMeta, marginTop: "8px", color: BODY }}>
+                    Easiest to move: {b.deferSuggestions.map((t, i) => <span key={i}><strong style={{ color: INK }}>{t}</strong>{i < b.deferSuggestions.length - 1 ? " · " : ""}</span>)}
+                  </Text>
+                ) : null}
+              </Section>
+            );
+          })()}
 
           {/* ─── Schedule ─── */}
           <Card>
@@ -196,6 +253,15 @@ export const MorningBriefingEmail = ({ briefing: b }: { briefing: MorningBriefin
             </Card>
           ) : null}
 
+          {/* ─── Quick wins ─── */}
+          {b.quickWins.length ? (
+            <Card>
+              <SectionTitle icon="⚡" title="Quick wins · 15 min or less" action="Tasks" href={link("tasks")} />
+              <Text style={hint}>Perfect for the gaps between meetings — each one done is one less open loop.</Text>
+              <TaskList tasks={b.quickWins} />
+            </Card>
+          ) : null}
+
           {/* ─── Money ─── */}
           {b.bills.length ? (
             <Card>
@@ -250,10 +316,13 @@ export const MorningBriefingEmail = ({ briefing: b }: { briefing: MorningBriefin
           ) : null}
 
           {/* ─── Coming up ─── */}
-          {b.tomorrow.length || b.week.length ? (
+          {b.tomorrow.length || b.week.length || b.tomorrowEvents.length ? (
             <Card>
               <SectionTitle icon="🔭" title="Coming up" action="Plan the week" href={link("tasks")} />
-              {b.tomorrow.length ? <Text style={subLabel}>Tomorrow</Text> : null}
+              {b.tomorrow.length || b.tomorrowEvents.length ? <Text style={subLabel}>Tomorrow</Text> : null}
+              {b.tomorrowEvents.map((e, i) => (
+                <Text key={`te-${i}`} style={{ ...lineItem, margin: "6px 0", color: BLUE, fontWeight: 600 }}>🗓️ {e}</Text>
+              ))}
               <TaskList tasks={b.tomorrow} />
               {b.week.length ? <Text style={{ ...subLabel, marginTop: b.tomorrow.length ? "12px" : 0 }}>Next 7 days</Text> : null}
               <TaskList tasks={b.week} more={b.weekMore} />
@@ -322,6 +391,7 @@ export const MorningBriefingEmail = ({ briefing: b }: { briefing: MorningBriefin
           <Hr style={{ borderColor: LINE, margin: "22px 0 12px" }} />
           <Text style={footer}>
             Sent every morning at your chosen time from your own Gmail account. Times shown in {b.timeZone}.<br />
+            {b.dataAsOfLabel ? <>Built from your Mission Control data as of {b.dataAsOfLabel}.<br /></> : null}
             Change the time or turn it off in Mission Control → Settings → Daily email.
           </Text>
         </Container>

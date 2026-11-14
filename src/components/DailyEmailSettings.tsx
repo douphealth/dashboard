@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Clock3, Eye, Mail, Plug, RefreshCw, Send, TriangleAlert, Unplug } from "lucide-react";
+import { CheckCircle2, Clock3, ExternalLink, Eye, KeyRound, Mail, Plug, RefreshCw, Send, TriangleAlert, Unplug } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import {
   browserTimeZone, connectMorningBriefing, disconnectMorningBriefing, fetchMorningBriefingStatus,
-  getServerReadiness, hasBrowserGoogleSession, previewMorningBriefing, sendMorningBriefingNow,
+  getServerReadiness, hasBrowserGoogleSession, previewMorningBriefing, saveGmailAppPassword, sendMorningBriefingNow,
   updateMorningBriefing, type MorningBriefingStatus,
 } from "@/lib/morningBriefingClient";
 
@@ -24,13 +25,16 @@ function formatNext(next: string | null, tz: string) {
   return `${day} at ${time} (${tz})`;
 }
 
-type Busy = null | "connect" | "status" | "send" | "preview" | "settings" | "disconnect";
+type Busy = null | "connect" | "status" | "send" | "preview" | "settings" | "disconnect" | "password";
+const APP_PASSWORDS_URL = "https://myaccount.google.com/apppasswords";
+const TWO_STEP_URL = "https://myaccount.google.com/signinoptions/twosv";
 
 export default function DailyEmailSettings() {
   const [status, setStatus] = useState<MorningBriefingStatus | null>(null);
   const [readiness, setReadiness] = useState<{ automaticAvailable: boolean; serverReady: boolean } | null>(null);
   const [busy, setBusy] = useState<Busy>(null);
   const [preview, setPreview] = useState<{ subject: string; html: string } | null>(null);
+  const [password, setPassword] = useState("");
 
   const run = useCallback(async <T,>(kind: Exclude<Busy, null>, fn: () => Promise<T>, success?: (v: T) => string | null) => {
     setBusy(kind);
@@ -61,6 +65,13 @@ export default function DailyEmailSettings() {
   const connect = () => run("connect", () => connectMorningBriefing(hour), (s) => {
     setStatus(s);
     return "Daily email is on. You'll get it every morning.";
+  });
+  const googleMode = status?.mode === "google";
+  const needsPassword = automatic && serverReady && !googleMode && (!connected || !!status?.needsReconnect);
+  const savePassword = () => run("password", () => saveGmailAppPassword(password, hour), (s) => {
+    setStatus(s);
+    setPassword("");
+    return `Daily email is on — every day at ${hourLabel(s.sendHour)}.`;
   });
 
   return (
@@ -102,6 +113,11 @@ export default function DailyEmailSettings() {
               <p className="mt-0.5 text-muted-foreground">
                 Sending from {status!.connectedEmail}.{status!.lastSentAt ? ` Last sent ${new Date(status!.lastSentAt).toLocaleString()}.` : ""}
               </p>
+              {status!.snapshotAt ? (
+                <p className="mt-0.5 text-muted-foreground">Your data was last copied for the email {new Date(status!.snapshotAt).toLocaleString()} — it refreshes whenever Mission Control is open.</p>
+              ) : status!.mode === "app-password" ? (
+                <p className="mt-0.5 text-muted-foreground">Open Mission Control while signed in to Google so tomorrow's email includes your tasks and calendar.</p>
+              ) : null}
               {status!.lastError ? <p className="mt-1 text-destructive">Last attempt: {status!.lastError}</p> : null}
             </div>
           </div>
@@ -109,8 +125,8 @@ export default function DailyEmailSettings() {
           <div className="flex items-start gap-3 rounded-2xl border border-destructive/30 bg-destructive/[0.06] p-4">
             <TriangleAlert className="mt-0.5 h-5 w-5 shrink-0 text-destructive" />
             <div className="text-sm">
-              <p className="font-semibold">The morning email stopped — Google access needs renewing.</p>
-              <p className="mt-0.5 text-muted-foreground">{status.lastError || "Reconnect below; it takes one click."}</p>
+              <p className="font-semibold">{googleMode ? "The morning email stopped — Google access needs renewing." : "The morning email stopped — Gmail refused the saved app password."}</p>
+              <p className="mt-0.5 text-muted-foreground">{status.lastError || "Fix it below; it takes a minute."}</p>
             </div>
           </div>
         ) : connected ? (
@@ -136,20 +152,61 @@ export default function DailyEmailSettings() {
           </div>
         ) : (
           <div className="rounded-2xl border border-border/60 bg-muted/40 p-4 text-sm">
-            <p className="font-semibold">Not turned on yet.</p>
+            <p className="font-semibold">Not turned on yet — two steps, about a minute.</p>
             <p className="mt-0.5 text-muted-foreground">
-              Click “Turn on daily email” and approve Google once (Gmail sending, your Mission Control data, and reading your calendar).
-              Use the same Google account you sync Mission Control with.
+              The email is sent from your own Gmail using a Google “app password”. No Google Cloud setup and no outside service.
             </p>
           </div>
         )}
 
+        {needsPassword ? (
+          <div className="space-y-3 rounded-2xl border border-primary/25 p-4">
+            <div className="flex items-start gap-3">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground">1</span>
+              <div className="min-w-0 text-sm">
+                <p className="font-semibold">Create an app password for Mission Control</p>
+                <p className="mt-0.5 text-muted-foreground">
+                  Sign in as {RECIPIENT}, type “Mission Control” as the name and click Create. If Google says app passwords aren't available,
+                  turn on <a className="font-semibold text-primary underline-offset-2 hover:underline" href={TWO_STEP_URL} target="_blank" rel="noreferrer">2-Step Verification</a> first.
+                </p>
+                <Button asChild variant="outline" size="sm" className="mt-2">
+                  <a href={APP_PASSWORDS_URL} target="_blank" rel="noreferrer"><ExternalLink /> Open Google app passwords</a>
+                </Button>
+              </div>
+            </div>
+            <div className="flex items-start gap-3">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground">2</span>
+              <form
+                className="min-w-0 flex-1 text-sm"
+                onSubmit={(e) => { e.preventDefault(); void savePassword(); }}
+              >
+                <label htmlFor="gmail-app-password" className="font-semibold">Paste the 16-letter password here</label>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <Input
+                    id="gmail-app-password"
+                    type="password"
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder="abcd efgh ijkl mnop"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="max-w-xs font-mono"
+                  />
+                  <Button type="submit" disabled={busy !== null || password.replace(/\s/g, "").length < 16}>
+                    {busy === "password" ? <RefreshCw className="animate-spin" /> : <KeyRound />} Turn on daily email
+                  </Button>
+                </div>
+                <p className="mt-1.5 text-xs text-muted-foreground">Checked with Gmail first, then stored encrypted on your server. Nothing is sent until {hourLabel(hour)}.</p>
+              </form>
+            </div>
+          </div>
+        ) : null}
+
         {/* Controls */}
         <div className="flex flex-wrap items-center gap-2">
-          {automatic && (!connected || status?.needsReconnect) ? (
+          {automatic && googleMode && status?.needsReconnect ? (
             <Button onClick={() => void connect()} disabled={busy !== null || !serverReady}>
-              {busy === "connect" ? <RefreshCw className="animate-spin" /> : <Plug />}
-              {status?.needsReconnect ? "Reconnect Google" : "Turn on daily email"}
+              {busy === "connect" ? <RefreshCw className="animate-spin" /> : <Plug />} Reconnect Google
             </Button>
           ) : null}
           <Button variant="outline" disabled={busy !== null} onClick={() => void run("preview", previewMorningBriefing, (p) => { setPreview(p); return null; })}>
@@ -188,7 +245,7 @@ export default function DailyEmailSettings() {
               size="sm"
               className="ml-auto text-muted-foreground"
               disabled={busy !== null}
-              onClick={() => { if (window.confirm("Stop the morning email and remove its Google access?")) void run("disconnect", disconnectMorningBriefing, (s) => { setStatus(s); return "Morning email disconnected"; }); }}
+              onClick={() => { if (window.confirm(googleMode ? "Stop the morning email and remove its Google access?" : "Stop the morning email and delete the saved app password?")) void run("disconnect", disconnectMorningBriefing, (s) => { setStatus(s); return "Morning email disconnected"; }); }}
             >
               <Unplug /> Disconnect
             </Button>

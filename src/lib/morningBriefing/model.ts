@@ -104,6 +104,18 @@ export interface MorningBriefing {
   news: { title: string; source: string; url: string }[];
   momentum: { doneYesterday: number; doneWeek: number; donePrevWeek: number; yesterdayTitles: string[] };
   calendarConnected: boolean;
+  /** Free time 08:00–20:00 vs. the work you've committed to today. */
+  capacity: { freeMinutes: number; bookedMinutes: number; plannedMinutes: number; verdict: "fits" | "tight" | "over" | "unknown"; overBy: number };
+  /** 24 half-hour cells from 08:00 to 20:00 for the "day at a glance" bar. */
+  dayShape: ("busy" | "free" | "focus" | "past")[];
+  /** Small tasks (≤ 15 min) you can clear between meetings. */
+  quickWins: BriefTask[];
+  /** What to move if today doesn't fit. */
+  deferSuggestions: string[];
+  /** Tomorrow's first calendar items, "09:30 · Standup". */
+  tomorrowEvents: string[];
+  /** When the data in this email was last saved, e.g. "Fri 13 Nov, 18:40". */
+  dataAsOfLabel?: string;
 }
 
 // ─── Time-zone helpers ───────────────────────────────────────────────────────
@@ -249,7 +261,7 @@ function relativeDue(due: string, today: string) {
 
 export function buildMorningBriefing(
   source: BriefingSource,
-  opts: { now: Date; timeZone: string; calendar?: BriefingCalendarEvent[] | null },
+  opts: { now: Date; timeZone: string; calendar?: BriefingCalendarEvent[] | null; calendarTomorrow?: BriefingCalendarEvent[] | null; dataAsOf?: string },
 ): MorningBriefing {
   const local = zonedParts(opts.now, opts.timeZone);
   const tz = local.timeZone;
@@ -357,12 +369,13 @@ export function buildMorningBriefing(
 
   // Longest free stretch between 08:00 and 20:00 (after "now" if later).
   let focusWindow: MorningBriefing["focusWindow"];
+  const nowMin = local.hour * 60 + local.minute;
+  const busy = agenda.filter((a) => a.kind !== "reminder").map((a) => {
+    const s = toMin(a.start); const e = a.end ? toMin(a.end) : s + 30;
+    return [s, Math.max(e, s + 15)] as const;
+  }).sort((a, b) => a[0] - b[0]);
   {
-    const dayStart = Math.max(8 * 60, local.hour * 60 + local.minute), dayEnd = 20 * 60;
-    const busy = agenda.filter((a) => a.kind !== "reminder").map((a) => {
-      const s = toMin(a.start); const e = a.end ? toMin(a.end) : s + 30;
-      return [s, Math.max(e, s + 15)] as const;
-    }).sort((a, b) => a[0] - b[0]);
+    const dayStart = Math.max(8 * 60, nowMin), dayEnd = 20 * 60;
     let cursor = dayStart, best: [number, number] | null = null;
     for (const [s, e] of busy) {
       if (s > cursor && (!best || s - cursor > best[1] - best[0])) best = [cursor, Math.min(s, dayEnd)];
@@ -448,6 +461,49 @@ export function buildMorningBriefing(
 
   const meetings = agenda.filter((a) => a.kind === "event").length + allDayEvents.length;
   const focusMinutes = [...overdueRaw, ...dueTodayRaw, ...plannedRaw].reduce((s, t) => s + (num(t.estimateMin) || 0), 0);
+
+  // Day at a glance + capacity (08:00–20:00, from now if the email is late).
+  const DAY_START = 8 * 60, DAY_END = 20 * 60;
+  const isBusy = (m: number) => busy.some(([s, e]) => m < e && m + 30 > s);
+  const focusRange = focusWindow ? [toMin(focusWindow.start), toMin(focusWindow.end)] as const : null;
+  const dayShape: MorningBriefing["dayShape"] = [];
+  let freeMinutes = 0, bookedMinutes = 0;
+  for (let m = DAY_START; m < DAY_END; m += 30) {
+    if (m + 30 <= nowMin) { dayShape.push("past"); continue; }
+    if (isBusy(m)) { dayShape.push("busy"); bookedMinutes += 30; continue; }
+    freeMinutes += 30;
+    dayShape.push(focusRange && m >= focusRange[0] && m + 30 <= focusRange[1] ? "focus" : "free");
+  }
+  const blockedMin = new Set(open.flatMap((t) => (Array.isArray(t.blocks) ? (t.blocks as any[]) : []).filter((b) => b && b.date === today && hhmm(b.start)).map(() => str(t.id) || str(t.title))));
+  const plannedMinutes = [...overdueRaw, ...dueTodayRaw, ...plannedRaw]
+    .filter((t) => !blockedMin.has(str(t.id) || str(t.title)))
+    .reduce((s, t) => s + (num(t.estimateMin) || 0), 0);
+  const usable = Math.round(freeMinutes * 0.75); // leave room for breaks, email and the unexpected
+  const verdict: MorningBriefing["capacity"]["verdict"] = !plannedMinutes ? "unknown" : plannedMinutes <= usable * 0.8 ? "fits" : plannedMinutes <= usable ? "tight" : "over";
+  const overBy = Math.max(0, plannedMinutes - usable);
+  const deferSuggestions = verdict === "over"
+    ? [...plannedRaw, ...dueTodayRaw].filter((t) => !["critical", "high"].includes(str(t.priority)) && t.important !== true)
+      .sort((a, b) => (PRIORITY_RANK[str(b.priority)] ?? 9) - (PRIORITY_RANK[str(a.priority)] ?? 9) || (num(b.estimateMin) || 0) - (num(a.estimateMin) || 0))
+      .slice(0, 3).map((t) => str(t.title).slice(0, 100))
+    : [];
+
+  const startTitles = new Set(startHere.map((t) => t.title));
+  const quickWins = open
+    .filter((t) => (num(t.estimateMin) || 99) <= 15 && !startTitles.has(str(t.title).slice(0, 160)) && t.status !== "blocked" && t.inbox !== true &&
+      !(str(t.notBefore) && str(t.notBefore) > today))
+    .sort(sortTasks).slice(0, 4).map((t) => view(t));
+
+  const tomorrowEvents = (opts.calendarTomorrow || [])
+    .filter((e) => !mirroredIds.has(e.id))
+    .sort((a, b) => (a.start || "00:00").localeCompare(b.start || "00:00"))
+    .slice(0, 4).map((e) => `${e.allDay || !e.start ? "All day" : e.start} · ${e.title}`);
+
+  let dataAsOfLabel: string | undefined;
+  const asOf = opts.dataAsOf ? Date.parse(opts.dataAsOf) : NaN;
+  if (Number.isFinite(asOf)) {
+    const p = zonedParts(new Date(asOf), tz);
+    dataAsOfLabel = `${shortDate(p.date)}, ${fromMin(p.hour * 60 + p.minute)}`;
+  }
   const billsDue = bills.filter((b) => b.direction === "pay" && (b.late || b.dueDate === today || b.dueDate === tomorrow)).length;
 
   const greeting = local.hour < 12 ? "Good morning" : local.hour < 18 ? "Good afternoon" : "Good evening";
@@ -496,6 +552,12 @@ export function buildMorningBriefing(
     news,
     momentum,
     calendarConnected: Array.isArray(opts.calendar),
+    capacity: { freeMinutes, bookedMinutes, plannedMinutes, verdict, overBy },
+    dayShape,
+    quickWins,
+    deferSuggestions,
+    tomorrowEvents,
+    dataAsOfLabel,
   };
 }
 
@@ -516,17 +578,31 @@ export function briefingPlainText(b: MorningBriefing): string {
   list("Start here", b.startHere.map((t, i) => `${i + 1}. ${t.title}${t.reason ? ` (${t.reason})` : ""}`));
   list("Schedule", [...b.allDayEvents.map((e) => `All day · ${e}`), ...b.agenda.map((a) => `${a.start}${a.end ? `–${a.end}` : ""} · ${a.title}`)]);
   if (b.focusWindow) L.push(`Best focus window: ${b.focusWindow.start}–${b.focusWindow.end} (${formatMinutes(b.focusWindow.minutes)})`, "");
+  if (b.capacity.verdict !== "unknown") L.push(capacityLine(b), "");
+  list("Move to another day", b.deferSuggestions);
+  list("Quick wins (15 min or less)", b.quickWins.map((t) => t.title));
   list("Overdue", b.overdue.map((t) => `${t.title} — ${t.dueLabel}`));
   list("Due today", b.dueToday.map((t) => t.title));
   list("Planned today", b.plannedToday.map((t) => t.title));
   list("Money", b.bills.map((x) => `${x.title}${x.amount ? ` · ${x.amount}` : ""} · ${x.dueLabel}`));
   list("Reminders", b.reminders.map((r) => `${r.time} · ${r.title}`));
   list("Habits", b.habits.map((h) => `${h.name} · ${h.streak}-day streak${h.atRisk ? " (restart today)" : ""}`));
-  list("Tomorrow", b.tomorrow.map((t) => t.title));
+  list("Tomorrow", [...b.tomorrowEvents, ...b.tomorrow.map((t) => t.title)]);
   list("This week", b.week.map((t) => `${t.title} — ${t.dueLabel}`));
   list("Decisions waiting", b.decisions.map((d) => d.title));
   list("Watch", b.watch.map((w) => w.label));
   list("Worth reading", b.news.map((n) => `${n.title} — ${n.url}`));
   L.push(`Done yesterday: ${b.momentum.doneYesterday} · last 7 days: ${b.momentum.doneWeek}`, "", `Open Mission Control: ${BRIEFING_APP_URL}/`);
+  if (b.dataAsOfLabel) L.push(`Data as of ${b.dataAsOfLabel}`);
   return L.join("\n");
+}
+
+/** One honest sentence about whether today's committed work fits the free time. */
+export function capacityLine(b: MorningBriefing): string {
+  const { verdict, plannedMinutes, freeMinutes, overBy } = b.capacity;
+  const planned = formatMinutes(plannedMinutes), free = formatMinutes(freeMinutes) || "no time";
+  if (verdict === "over") return `Today is overbooked: ${planned} of work for ${free} free — about ${formatMinutes(overBy)} too much. Move something before you start.`;
+  if (verdict === "tight") return `Tight but doable: ${planned} of work in ${free} free. Protect the focus window.`;
+  if (verdict === "fits") return `${planned} of work with ${free} free — room to breathe.`;
+  return freeMinutes ? `${free} free between 08:00 and 20:00.` : "Your calendar is full between 08:00 and 20:00.";
 }
