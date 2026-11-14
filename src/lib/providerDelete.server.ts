@@ -99,13 +99,22 @@ export function cloudflareDeleteTokenFor(
   return kind === "pages" ? deployTokenFor(accountId, env) : null;
 }
 
-/** Write key for deleting repositories of one connected owner (`GITHUB_DELETE_TOKENS_JSON`). */
+/** Per-account delete key setting, e.g. `GITHUB_DELETE_TOKEN_PAPALEXIOS001_WQ`. */
+export const githubDeleteTokenEnvName = (owner: string) =>
+  "GITHUB_DELETE_TOKEN_" + owner.toUpperCase().replace(/[^A-Z0-9]/g, "_");
+
+/**
+ * Write key for deleting repositories of one connected owner: the per-account
+ * `GITHUB_DELETE_TOKEN_<OWNER>` setting wins, then `GITHUB_DELETE_TOKENS_JSON`.
+ */
 export function githubDeleteTokenFor(
   owner: string,
   env: Env,
 ): { owner: ManagedGitHubAccount; token: string } | null {
   const match = MANAGED_GITHUB_ACCOUNTS.find((o) => o.toLowerCase() === owner.toLowerCase());
   if (!match) return null;
+  const dedicated = secret(env[githubDeleteTokenEnvName(match)]);
+  if (dedicated) return { owner: match, token: dedicated };
   const record = parseObject(env["GITHUB_DELETE_TOKENS_JSON"]);
   const key = Object.keys(record).find((k) => k.toLowerCase() === match.toLowerCase());
   const token = key ? secret(record[key]) : null;
