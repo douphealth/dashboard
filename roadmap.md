@@ -1,6 +1,6 @@
 ## Safe provider deletes (PR, not merged)
 - [x] Row Delete buttons + one shared confirmation; server admin gate, dedicated delete keys, provider-confirmed success only, separate Pages cleanup, cross-device marks; 39 mocked-provider tests
-- [ ] Set MC_ADMIN_PASSCODE or MC_ADMIN_EMAILS and delete keys (CLOUDFLARE_DELETE_TOKENS_JSON, GITHUB_DELETE_TOKENS_JSON) on the live host — needs the owner's keys
+- [x] Admin email allowlist and delete keys set on the server (GitHub keys still need the delete_repo permission — owner action on GitHub)
 - [ ] Merge and deploy the PR — waits on owner approval
 
 ## Speed and capture reliability

@@ -463,6 +463,40 @@ describe("GitHub delete", () => {
     expect(p.deletes()).toHaveLength(0);
   });
 
+  it("finds the delete key when it is labelled by email instead of username", async () => {
+    const byEmail = {
+      ...env,
+      GITHUB_DELETE_TOKENS_JSON: JSON.stringify({
+        "papalexios@gmail.com": "gh-delete-papalexios-1234",
+        "douphealth@gmail.com": "gh-delete-douphealth-1234",
+      }),
+    };
+    let deleted = false;
+    const q = provider((method, url) => {
+      if (url !== repoUrl) return undefined;
+      if (method === "DELETE") {
+        deleted = true;
+        return new Response(null, { status: 204 });
+      }
+      return deleted ? json(404, { message: "Not Found" }) : repo();
+    });
+    const calls: Call[] = [];
+    const f: FetchLike = async (url, init) => {
+      const auth = new Headers(init?.headers).get("authorization") || "";
+      calls.push({ method: init?.method || "GET", url, auth });
+      if (url === GH + "/user")
+        return json(200, {
+          login: auth.endsWith("douphealth-1234") ? "douphealth" : "Papalexios",
+        });
+      return q.f(url, init);
+    };
+    const out = await deleteGitHubRepository({ owner: "douphealth", repo: "old-app" }, byEmail, f);
+    expect(out).toMatchObject({ ok: true, code: "deleted" });
+    const deletes = calls.filter((c) => c.method === "DELETE");
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0]!.auth).toBe("Bearer gh-delete-douphealth-1234");
+  });
+
   it("refuses accounts that are not connected, and never uses read keys", async () => {
     const p = provider(() => new Response(null, { status: 204 }));
     expect(

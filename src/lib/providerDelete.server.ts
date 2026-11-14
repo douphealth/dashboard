@@ -112,6 +112,33 @@ export function githubDeleteTokenFor(
   return token ? { owner: match, token } : null;
 }
 
+/**
+ * Delete keys may be labelled by something other than the GitHub username
+ * (e.g. the account's email). For those entries, ask GitHub which login each
+ * key belongs to (read-only `GET /user`) and use the one matching `owner`.
+ * Entries already keyed by a connected username are never re-assigned.
+ */
+export async function resolveGitHubDeleteTokenByLogin(
+  owner: string,
+  env: Env,
+  f: FetchLike = fetch,
+): Promise<{ owner: ManagedGitHubAccount; token: string } | null> {
+  const match = MANAGED_GITHUB_ACCOUNTS.find((o) => o.toLowerCase() === owner.toLowerCase());
+  if (!match) return null;
+  const managed = new Set(MANAGED_GITHUB_ACCOUNTS.map((o) => o.toLowerCase()));
+  const candidates = Object.entries(parseObject(env["GITHUB_DELETE_TOKENS_JSON"]))
+    .filter(([label]) => !managed.has(label.toLowerCase()))
+    .map(([, value]) => secret(value))
+    .filter((t): t is string => Boolean(t))
+    .slice(0, 8);
+  for (const token of candidates) {
+    const who = await send(f, "GET", GH_API + "/user", ghHeaders(token));
+    if (who.status === 200 && String(who.body?.login || "").toLowerCase() === match.toLowerCase())
+      return { owner: match, token };
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------- transport
 type Reply = {
   status: number; // 0 = no answer (network / timeout)
@@ -547,7 +574,8 @@ export async function deleteGitHubRepository(
     !MANAGED_GITHUB_ACCOUNTS.some((o) => o.toLowerCase() === input.owner.toLowerCase())
   )
     return fail("invalid", "This repository is not in one of your connected GitHub accounts.");
-  const account = githubDeleteTokenFor(input.owner, env);
+  const account =
+    githubDeleteTokenFor(input.owner, env) ?? (await resolveGitHubDeleteTokenByLogin(input.owner, env, f));
   if (!account)
     return fail(
       "not_configured",
