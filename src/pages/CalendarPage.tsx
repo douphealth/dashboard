@@ -1087,7 +1087,7 @@ export default function CalendarPage() {
             </button>
           </div>
 
-          <h2 className="text-lg sm:text-xl font-bold text-foreground flex-1 truncate">
+          <h2 className="order-first basis-full whitespace-nowrap text-xl font-bold text-foreground sm:order-none sm:basis-auto sm:flex-1 sm:truncate">
             {headerLabel}
           </h2>
 
@@ -1099,7 +1099,7 @@ export default function CalendarPage() {
                 onClick={() => setView(v)}
                 className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold transition-all capitalize touch-manipulation ${view === v ? "bg-primary text-primary-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
               >
-                {v === "month" && isMobile ? "Mo" : v === "agenda" && isMobile ? "Ag" : v}
+                {v}
               </button>
             ))}
           </div>
