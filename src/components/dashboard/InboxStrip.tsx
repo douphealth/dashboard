@@ -51,7 +51,7 @@ export default function InboxStrip({ tasks, today }: { tasks: Task[]; today: str
             key={t.id}
             className="group flex items-center gap-2 rounded-xl px-2 py-2 transition hover:bg-secondary/40"
           >
-            <span className="min-w-0 flex-1 truncate text-[13px] text-foreground">{t.title}</span>
+            <span className="min-w-0 flex-1 line-clamp-2 text-[13px] leading-snug text-foreground">{t.title}</span>
             <div className="flex shrink-0 items-center gap-0.5 opacity-50 transition group-hover:opacity-100">
               <button
                 onClick={() => pin(t)}
