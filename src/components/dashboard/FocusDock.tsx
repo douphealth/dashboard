@@ -63,7 +63,7 @@ export default function FocusDock({
 
   return (
     <div className="relative overflow-hidden rounded-[24px] border border-white/15 bg-white/[0.08] p-4 backdrop-blur-xl sm:p-5">
-      <div className="flex items-center gap-4">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
         <div className="relative shrink-0">
           <svg width="44" height="44" viewBox="0 0 36 36" className="-rotate-90">
             <circle
@@ -91,11 +91,11 @@ export default function FocusDock({
             {mm}:{ss}
           </span>
         </div>
-        <div className="min-w-0 flex-1">
-          <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 px-2.5 py-1 text-[10px] font-bold uppercase tracking-widest text-emerald-300">
+        <div className="min-w-0 flex-[1_1_170px]">
+          <div className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full bg-emerald-500/20 px-2.5 py-1 text-[10px] font-bold uppercase tracking-widest text-emerald-300">
             <Timer size={10} /> Focus session
           </div>
-          <div className="mt-1 truncate text-[14px] font-bold text-white">{item.title}</div>
+          <div className="mt-1 line-clamp-2 text-[14px] font-bold leading-snug text-white">{item.title}</div>
           <div className="mt-0.5 text-[11px] text-white/60">
             {running
               ? "Running — one thing, no tabs"
@@ -104,7 +104,7 @@ export default function FocusDock({
                 : "Paused"}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
           <button
             onClick={() => setRunning((r) => !r)}
             className="flex h-10 w-10 items-center justify-center rounded-2xl border border-white/15 bg-white/10 text-white transition active:scale-95"
