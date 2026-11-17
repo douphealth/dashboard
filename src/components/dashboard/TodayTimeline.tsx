@@ -88,7 +88,7 @@ function EntryRow({
     <div className={`se-tl-row group ${isNow ? "se-tl-row-now" : ""}`}>
       <span className="se-time">{entry.time ?? <Zap size={12} className="text-primary" />}</span>
 
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0 flex-[1_1_180px]">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className={`se-pill ${ks.badge}`}>{ks.label}</span>
           {isNow && <span className="living-badge">Now</span>}
@@ -105,7 +105,7 @@ function EntryRow({
           <span className="block text-[13px] font-semibold leading-snug text-foreground">
             {entry.title}
           </span>
-          <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
+          <span className="mt-0.5 block line-clamp-2 text-[11px] text-muted-foreground">
             {entry.reasons.join(" · ")}
           </span>
         </button>
@@ -196,7 +196,7 @@ export default function TodayTimeline({
                   <span className="absolute h-[10px] w-[10px] animate-ping rounded-full bg-primary/60" />
                   <span className="relative h-[8px] w-[8px] rounded-full bg-primary" />
                 </span>
-                <span className="font-display text-[11px] font-extrabold uppercase tracking-[0.2em] text-primary">
+                <span className="ml-6 font-display text-[11px] font-extrabold uppercase tracking-[0.2em] text-primary sm:ml-7">
                   Now
                 </span>
                 <span className="h-px flex-1 bg-primary/20" />
@@ -220,7 +220,7 @@ export default function TodayTimeline({
               <span className="absolute h-[10px] w-[10px] animate-ping rounded-full bg-primary/60" />
               <span className="relative h-[8px] w-[8px] rounded-full bg-primary" />
             </span>
-            <span className="font-display text-[11px] font-extrabold uppercase tracking-[0.2em] text-primary">
+            <span className="ml-6 font-display text-[11px] font-extrabold uppercase tracking-[0.2em] text-primary sm:ml-7">
               Now
             </span>
             <span className="h-px flex-1 bg-primary/20" />
