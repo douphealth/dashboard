@@ -3191,3 +3191,16 @@ select:focus-visible {
   color: hsl(var(--foreground)); font-size: 14px; font-weight: 600;
 }
 .mcn-recent-chip svg { color: hsl(var(--primary)); }
+
+/* Phone polish: no accidental text-selection popups on controls; readable card rhythm. */
+@media screen and (max-width: 1023px) {
+  .mc-mobile-nav, .mc-mobile-nav *, .mc-topbar button, .mc-capture-sheet button {
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+  }
+  .mc-mobile-nav button, .mc-capture-sheet button { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+  .mc21-timeline-card .se-tl-row > div:last-child { margin-left: auto; }
+}
+@media screen and (max-width: 1023px) {
+  /* Pop-up messages sit above the bottom bar instead of covering it. */
+  [data-sonner-toaster][data-y-position="bottom"] { bottom: calc(92px + env(safe-area-inset-bottom)) !important; }
+}
