@@ -265,10 +265,10 @@ export default function DashboardLayout() {
       <MobileBottomNav />
       <WorkspaceDirectory />
       {/* Instant photo/file/voice capture → AI import. User can hide this dock in Settings. */}
-      {floatingCaptureDockVisible && <div className="hidden lg:contents"><SnapCapture /></div>}
-      {/* Voice capture — lazy-loaded floating mic */}
+      {/* On phones the dock stays hidden; the bottom bar's Add button opens the same tools. */}
+      <SnapCapture showDock={floatingCaptureDockVisible} />
       <Suspense fallback={null}>
-        <div className="hidden lg:contents"><VoiceCapture /></div>
+        <VoiceCapture />
       </Suspense>
     </div>
   );

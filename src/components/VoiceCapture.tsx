@@ -794,7 +794,13 @@ export default function VoiceCapture() {
 
   // Open from the unified Capture Hub or keyboard shortcut.
   useEffect(() => {
-    const openVoice = () => {
+    const openVoice = (event?: Event) => {
+      // A caller may ask for a specific record type (the phone "Speak a task" button does).
+      const wanted = (event as CustomEvent<{ type?: CaptureType }> | undefined)?.detail?.type;
+      if (wanted && TYPE_OPTIONS.some((o) => o.id === wanted)) {
+        setType(wanted);
+        setTypeAuto(false);
+      }
       setOpen(true);
       if (supported && phase === "idle") void startRecording();
     };

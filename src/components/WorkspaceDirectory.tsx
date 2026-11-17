@@ -13,7 +13,7 @@ import { filterWorkspaces, type WorkspaceSection } from "@/lib/workspaceCatalog"
 
 /** One searchable directory for mobile and desktop; favorites reuse the existing pins. */
 export default function WorkspaceDirectory() {
-  const { sidebarOpen: open, setSidebarOpen, activeSection, setActiveSection, pinnedSections, togglePinnedSection } = useNavigationStore();
+  const { sidebarOpen: open, setSidebarOpen, activeSection, setActiveSection, pinnedSections, togglePinnedSection, recentSections } = useNavigationStore();
   const { area, setArea } = usePlanStore();
   const { all, layout, visible } = useWorkspaceLayout();
   const [customizing, setCustomizing] = useState(false);
@@ -45,6 +45,7 @@ export default function WorkspaceDirectory() {
   };
 
   const showTiles = !query && group === "all" && favorites.length > 0;
+  const recent = !query && group === "all" ? recentSections.filter(id => id !== activeSection).map(id => visible.find(item => item.id === id)).filter((item): item is WorkspaceSection => !!item).slice(0, 4) : [];
   return <><SidebarCustomizer open={customizing} onOpenChange={setCustomizing} /><Dialog open={open && !customizing} onOpenChange={close}><DialogContent className="mcn-sheet" onOpenAutoFocus={event => { opener.current = document.activeElement as HTMLElement | null; navigated.current = false; event.preventDefault(); }} onCloseAutoFocus={event => { event.preventDefault(); if (!navigated.current && opener.current?.isConnected) opener.current.focus({ preventScroll: true }); else document.getElementById("main-content")?.focus({ preventScroll: true }); }}>
     <header className="mcn-head">
       <div className="mcn-title-row"><DialogTitle className="mcn-title">Menu</DialogTitle><DialogDescription className="sr-only">Choose a section or manage your favorites.</DialogDescription>
@@ -58,6 +59,7 @@ export default function WorkspaceDirectory() {
       </div>
     </header>
     <div className="mcn-scroll">
+      {recent.length > 0 && <section className="mcn-group mcn-recent"><h3>Recently opened</h3><div className="mcn-recent-row">{recent.map(item => <button type="button" key={item.id} className="mcn-recent-chip" onClick={() => navigate(item)}><item.icon size={16} /><span>{item.label}</span></button>)}</div></section>}
       {showTiles && <section className="mcn-group"><h3>Favorites</h3><div className="mcn-tiles">{favorites.map(item => <button type="button" key={item.id} className="mcn-tile" data-group={item.group} aria-current={activeSection === item.id ? "page" : undefined} onClick={() => navigate(item)}><span className="mcn-icon"><item.icon size={20} /></span><span>{item.label}</span></button>)}</div></section>}
       {group === "favorites" && <section className="mcn-group"><h3>Favorites<span>{favorites.length}</span></h3>{favorites.length ? <ul>{favorites.map(row)}</ul> : <p className="mcn-empty-note">Tap the star next to any section to add it here.</p>}</section>}
       {group !== "favorites" && layout.categories.filter(c => group === "all" || group === c.id).map(c => { const items = results.filter(item => sectionCategory(item, layout) === c.id); return items.length > 0 && <section key={c.id} aria-label={`${c.id} workspaces`} className="mcn-group"><h3>{c.label}<span>{items.length}</span></h3><ul>{items.map(row)}</ul></section>; })}

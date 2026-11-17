@@ -33,7 +33,7 @@ import { deduplicateItems } from "@/lib/dedup";
 import { useBulkAddItems } from "@/hooks/useTableData";
 import { TARGET_META, type ImportTarget } from "@/lib/importEngine";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { VOICE_CAPTURE_OPEN_EVENT } from "@/lib/captureEvents";
+import { SNAP_CAPTURE_OPEN_EVENT, VOICE_CAPTURE_OPEN_EVENT, type SnapCaptureMode } from "@/lib/captureEvents";
 import { useSettingsStore } from "@/stores/settingsStore";
 
 type SnapPhase = "idle" | "processing" | "review" | "saving" | "done";
@@ -49,7 +49,7 @@ interface SnapResult {
   skippedDupes: number;
 }
 
-export default function SnapCapture() {
+export default function SnapCapture({ showDock = true }: { showDock?: boolean } = {}) {
   const [phase, setPhase] = useState<SnapPhase>("idle");
   const [result, setResult] = useState<SnapResult | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
@@ -299,6 +299,19 @@ export default function SnapCapture() {
     toast.error("Could not read the clipboard. Use Ctrl/Cmd+V or upload a file instead.");
   }, [processFiles, processImportResult]);
 
+  // Opened from the phone Capture sheet, which has its own buttons instead of the dock.
+  useEffect(() => {
+    const onOpen = (event: Event) => {
+      const mode = (event as CustomEvent<{ mode?: SnapCaptureMode }>).detail?.mode;
+      if (mode === "camera") cameraRef.current?.click();
+      else if (mode === "gallery") galleryRef.current?.click();
+      else if (mode === "file") fileRef.current?.click();
+      else if (mode === "paste") void pasteFromClipboard();
+    };
+    window.addEventListener(SNAP_CAPTURE_OPEN_EVENT, onOpen);
+    return () => window.removeEventListener(SNAP_CAPTURE_OPEN_EVENT, onOpen);
+  }, [pasteFromClipboard]);
+
   // Global paste (Ctrl+V an image or text anywhere)
   useEffect(() => {
     const handlePaste = (e: ClipboardEvent) => {
@@ -362,7 +375,8 @@ export default function SnapCapture() {
 
   return (
     <>
-      {phase === "idle" && (
+      {phase === "idle" && showDock && (
+        <div className="hidden lg:contents">
         <DraggableFloatingDock
           storageKey="mc-floating-snap-position-v2"
           defaultClassName="fixed bottom-[calc(env(safe-area-inset-bottom)+92px)] left-3 z-[90] lg:bottom-8 lg:left-auto lg:right-[104px]"
@@ -502,6 +516,7 @@ export default function SnapCapture() {
             </Popover>
           </div>
         </DraggableFloatingDock>
+        </div>
       )}
 
       {(phase === "processing" || phase === "saving") && (

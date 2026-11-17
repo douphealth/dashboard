@@ -9,6 +9,7 @@ import {
   Moon,
   MoreHorizontal,
   Plus,
+  Printer,
   Search,
   Sparkles,
   Sun,
@@ -20,6 +21,7 @@ import { toast } from "sonner";
 import ReadingControls from "@/components/ReadingControls";
 import { Button } from "@/components/ui/button";
 import { ListChecks } from "lucide-react";
+import { QUICK_CAPTURE_OPEN_EVENT } from "@/lib/captureEvents";
 import { useTasks, useExportAllData } from "@/hooks/useTableData";
 import { useNavigationStore } from "@/stores/navigationStore";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -77,6 +79,11 @@ const TopBar = forwardRef<HTMLElement>(function TopBar(_props, ref) {
     )
     .sort((a, b) => (a.dueDate || "").localeCompare(b.dueDate || ""));
 
+  useEffect(() => {
+    const openCapture = () => setCaptureOpen(true);
+    window.addEventListener(QUICK_CAPTURE_OPEN_EVENT, openCapture);
+    return () => window.removeEventListener(QUICK_CAPTURE_OPEN_EVENT, openCapture);
+  }, []);
   useEffect(() => {
     const interval = window.setInterval(() => setToday(todayISO()), 30_000);
     return () => window.clearInterval(interval);
@@ -167,13 +174,13 @@ const TopBar = forwardRef<HTMLElement>(function TopBar(_props, ref) {
         </button>
         <div className="mc-topbar-actions">
           <ReadingControls />
-          <Button variant="ghost" size="icon" className="mc-icon-button" aria-label="Household checklist" title="Household checklist" onClick={() => setHouseholdOpen(true)}><ListChecks size={18} /></Button>
-          <button type="button" className="mc-icon-button" onClick={() => setSmartFindOpen(true)} aria-label="Smart find notes and tasks" title="Smart find (AI)">
+          <Button variant="ghost" size="icon" className="mc-icon-button mc-topbar-wide-only" aria-label="Household checklist" title="Household checklist" onClick={() => setHouseholdOpen(true)}><ListChecks size={18} /></Button>
+          <button type="button" className="mc-icon-button mc-topbar-wide-only" onClick={() => setSmartFindOpen(true)} aria-label="Smart find notes and tasks" title="Smart find (AI)">
             <Sparkles size={18} />
           </button>
           <button
             type="button"
-            className="mc-icon-button"
+            className="mc-icon-button mc-topbar-wide-only"
             onClick={toggleDayNight}
             aria-label={resolvedTheme === "dark" ? "Switch to day mode" : "Switch to night mode"}
             title={resolvedTheme === "dark" ? "Day mode" : "Night mode"}
@@ -244,6 +251,23 @@ const TopBar = forwardRef<HTMLElement>(function TopBar(_props, ref) {
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-56">
               <DropdownMenuLabel>Workspace actions</DropdownMenuLabel>
+              <DropdownMenuItem className="mc-topbar-narrow-only" onSelect={() => setSmartFindOpen(true)}>
+                <Sparkles size={16} />
+                Smart find (AI)
+              </DropdownMenuItem>
+              <DropdownMenuItem className="mc-topbar-narrow-only" onSelect={() => setHouseholdOpen(true)}>
+                <ListChecks size={16} />
+                Household checklist
+              </DropdownMenuItem>
+              <DropdownMenuItem className="mc-topbar-narrow-only" onSelect={toggleDayNight}>
+                {resolvedTheme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+                {resolvedTheme === "dark" ? "Day mode" : "Night mode"}
+              </DropdownMenuItem>
+              <DropdownMenuItem className="mc-topbar-narrow-only" onSelect={() => window.setTimeout(() => window.print(), 120)}>
+                <Printer size={16} />
+                Print / Save PDF
+              </DropdownMenuItem>
+              <DropdownMenuSeparator className="mc-topbar-narrow-only" />
               <DropdownMenuItem onSelect={() => setSidebarOpen(true)}>
                 <LayoutGrid size={16} />
                 All workspaces
@@ -271,7 +295,7 @@ const TopBar = forwardRef<HTMLElement>(function TopBar(_props, ref) {
           </DropdownMenu>
           <button
             type="button"
-            className="mc-capture-button"
+            className="mc-capture-button mc-topbar-wide-only"
             aria-label="Quick capture"
             onClick={() => setCaptureOpen(true)}
           >
