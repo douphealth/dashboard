@@ -60,7 +60,7 @@ export default function FamilySyncStatus({ schedules, loading }: { schedules: Sa
       : "Some records are still pending or could not be verified. The copy on this device has not been deleted.";
   return <section className="rounded-2xl border border-primary/20 bg-card p-4 sm:p-5 fs-no-print" aria-label="Family schedule synchronization" data-testid="family-cloud-status">
     <div className="flex flex-wrap items-center justify-between gap-3">
-      <div className="flex min-w-0 flex-1 items-start gap-3">
+      <div className="flex min-w-0 flex-[1_1_260px] items-start gap-3">
         <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary">
           {needsConnection ? <CloudOff size={19} /> : confirmed ? <ShieldCheck size={19} /> : sync.state === "error" ? <AlertTriangle size={19} /> : <Cloud size={19} />}
         </span>
@@ -72,7 +72,7 @@ export default function FamilySyncStatus({ schedules, loading }: { schedules: Sa
           {sync.error && sync.state === "error" && <p role="alert" className="mt-2 break-words text-xs text-destructive">{sync.error}</p>}
         </div>
       </div>
-      <button type="button" className={button} disabled={busy || sync.state === "connecting" || loading} onClick={() => void action()}>
+      <button type="button" className={`${button} w-full sm:w-auto`} disabled={busy || sync.state === "connecting" || loading} onClick={() => void action()}>
         <RefreshCw size={15} className={busy ? "animate-spin" : ""} />
         {busy ? "Synchronizing..." : needsConnection ? "Connect Google" : "Sync schedules now"}
       </button>
