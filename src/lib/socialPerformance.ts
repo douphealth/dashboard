@@ -5,20 +5,90 @@ export type SocialBrand = { id: string; label: string; url: string | null; pictu
 export type PublerAccount = {
   id: string; workspace: string; provider: string; type: string; name: string; picture: string | null;
   locked: boolean; lastSync: string | null; scheduled: number; nextPost: string | null;
+  /** Published in the selected period, as Publer reports it; null = insights unavailable for this account. */
+  stats?: { posts: number; reach: number | null; engagement: number | null; views: number | null } | null;
 };
-export type SocialPerformance = { generatedAt: string; days: number; brands: SocialBrand[]; publerAccounts: PublerAccount[]; errors: string[] };
+/** One measured value with the equal-length previous period (null = Publer did not report it). */
+export type PeriodValue = { current: number | null; previous: number | null };
+export type PublerWorkspaceInsight = {
+  workspace: string; followers: PeriodValue; reach: PeriodValue; engagement: PeriodValue; videoViews: PeriodValue; linkClicks: PeriodValue;
+};
+export type TopPost = {
+  id: string; workspace: string; accountId: string; accountName: string; provider: string; link: string | null; text: string;
+  publishedAt: string; type: string; reach: number | null; engagement: number | null; likes: number | null; comments: number | null;
+  shares: number | null; views: number | null; clicks: number | null;
+};
+export type SocialPerformance = {
+  generatedAt: string; days: number; brands: SocialBrand[]; publerAccounts: PublerAccount[]; errors: string[];
+  publerInsights?: PublerWorkspaceInsight[]; topPosts?: TopPost[];
+};
+
+type Metric = { value?: number | null } | undefined;
+const mv = (m: Metric) => (typeof m?.value === "number" && Number.isFinite(m.value) ? m.value : null);
+/** Engagement as Publer defines it: reactions + comments + shares + post clicks (+ saves where reported). */
+export function postMetrics(a: Record<string, Metric> | undefined) {
+  const likes = mv(a?.likes ?? a?.reactions), comments = mv(a?.comments), shares = mv(a?.shares ?? a?.reposts);
+  const saves = mv(a?.saves ?? a?.saved), clicks = mv(a?.post_clicks);
+  const parts = [likes, comments, shares, saves, clicks].filter((x): x is number => x !== null);
+  return {
+    reach: mv(a?.reach ?? a?.impressions), views: mv(a?.video_views ?? a?.views), likes, comments, shares,
+    clicks: mv(a?.link_clicks), engagement: parts.length ? parts.reduce((x, y) => x + y, 0) : null,
+  };
+}
+
+/** Sum a chart series' values, or take the last reading for cumulative charts (followers). Null when nothing was reported. */
+export function seriesTotal(points: { value?: number | null; last_value?: number | null }[] | undefined, cumulative = false): number | null {
+  if (!Array.isArray(points) || !points.length) return null;
+  if (cumulative) {
+    for (let i = points.length - 1; i >= 0; i--) { const v = points[i]?.last_value ?? points[i]?.value; if (typeof v === "number") return v; }
+    return null;
+  }
+  const vals = points.map((p) => p?.value).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  return vals.length ? vals.reduce((a, b) => a + b, 0) : null;
+}
+
+export function pctChange(v: PeriodValue): number | null {
+  if (v.current === null || v.previous === null || v.previous <= 0) return null;
+  return ((v.current - v.previous) / v.previous) * 100;
+}
+
+export function sumPeriod(list: PeriodValue[]): PeriodValue {
+  const measured = list.filter((x) => x.current !== null);
+  if (!measured.length) return { current: null, previous: null };
+  const current = measured.reduce((a, x) => a + (x.current as number), 0);
+  // A previous total is only comparable when every measured workspace reported one.
+  const previous = measured.every((x) => x.previous !== null) ? measured.reduce((a, x) => a + (x.previous as number), 0) : null;
+  return { current, previous };
+}
 
 /** First and last real reading, and the change between them. */
 export function growth(series: SeriesPoint[]) {
-  if (!series.length) return { latest: null as number | null, change: null as number | null, pct: null as number | null };
-  const first = series[0].value, latest = series[series.length - 1].value;
-  return { latest, change: latest - first, pct: first ? ((latest - first) / first) * 100 : null };
+  // Valid, dated, non-negative readings in date order; one reading per date.
+  const byDate = new Map<string, number>();
+  const limit = Date.now() + 86_400_000;
+  for (const p of series) {
+    const t = Date.parse(p.date);
+    if (!Number.isFinite(t) || t > limit || typeof p.value !== "number" || !Number.isFinite(p.value) || p.value < 0) continue;
+    byDate.set(p.date, p.value);
+  }
+  const points = [...byDate].sort(([a], [b]) => Date.parse(a) - Date.parse(b));
+  const latest = points.length ? points[points.length - 1][1] : null;
+  // A change needs two different days; one reading is not "no change".
+  if (latest === null || points.length < 2)
+    return { latest, change: null as number | null, pct: null as number | null };
+  const first = points[0][1];
+  const change = latest - first;
+  return { latest, change, pct: first > 0 ? (change / first) * 100 : null };
 }
 
 export function totalAudience(brands: SocialBrand[]) {
-  let latest = 0, change = 0;
-  for (const b of brands) for (const c of b.channels) { const g = growth(c.followers); latest += g.latest ?? 0; change += g.change ?? 0; }
-  return { latest, change };
+  let latest = 0, change = 0, measured = 0;
+  for (const b of brands) for (const c of b.channels) {
+    const g = growth(c.followers);
+    latest += g.latest ?? 0;
+    if (g.change !== null) { change += g.change; measured++; }
+  }
+  return { latest, change, measured };
 }
 
 /** Sum all followers per day (carrying forward each channel's last value so gaps don't dip the line). */

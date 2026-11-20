@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   cleanupPagesDeployments,
+  detachPagesCustomDomains,
   deleteCloudflareResource,
   deleteGitHubRepository,
   type FetchLike,
@@ -10,6 +11,7 @@ import {
   gatedCloudflareDelete,
   gatedGitHubDelete,
   gatedPagesCleanup,
+  gatedPagesDomainRemoval,
 } from "@/lib/providerDeleteGate.server";
 import { ADMIN_GOOGLE_TOKEN_HEADER } from "@/lib/providerDeleteNames";
 
@@ -915,5 +917,50 @@ describe("delete authorization (verified admin identity)", () => {
     const { MC_ADMIN_EMAILS: _e, ...noList } = gateEnv;
     void _e;
     expect(await deleteAdminStatus(req(), noList, g.f)).toMatchObject({ configured: false });
+  });
+});
+
+describe("Pages custom domains", () => {
+  const withDomains = (name: string, domains: string[]): Route => (method, url) => {
+    if (url === CF + pagesPath(name) && method === "GET")
+      return cfOk({ name, domains: [name + ".pages.dev", ...domains] });
+  };
+
+  it("refuses to send a delete while custom domains are attached and names them", async () => {
+    const p = provider(cfKeyActive, withDomains("shop", ["shop.example.com", "www.shop.example.com"]));
+    const out = await deleteCloudflareResource({ accountId: ACCOUNT, kind: "pages", name: "shop" }, env, p.f);
+    expect(out).toMatchObject({ ok: false, code: "needs_domains" });
+    expect(out.message).toContain("shop.example.com, www.shop.example.com");
+    expect(p.deletes()).toHaveLength(0);
+  });
+
+  it("maps Cloudflare code 8000028 to the custom-domain step", async () => {
+    const p = provider(
+      cfKeyActive,
+      resource(pagesPath("late"), "", () => cfErr(400, 8000028, "has custom domains")),
+    );
+    const out = await deleteCloudflareResource({ accountId: ACCOUNT, kind: "pages", name: "late" }, env, p.f);
+    expect(out).toMatchObject({ ok: false, code: "needs_domains" });
+  });
+
+  it("detaches only custom domains, never the project or its pages.dev name", async () => {
+    const p = provider(cfKeyActive, withDomains("shop", ["shop.example.com"]), (method, url) =>
+      method === "DELETE" && url.includes("/domains/") ? cfOk() : undefined,
+    );
+    const out = await detachPagesCustomDomains({ accountId: ACCOUNT, name: "shop" }, env, p.f);
+    expect(out).toMatchObject({ ok: true, removed: 1, failed: 0, more: false });
+    expect(p.deletes().map((c) => c.url)).toEqual([CF + pagesPath("shop") + "/domains/shop.example.com"]);
+  });
+
+  it("requires the explicit acknowledgement before detaching", async () => {
+    const p = provider(cfKeyActive, withDomains("shop", ["shop.example.com"]));
+    const out = await gatedPagesDomainRemoval(
+      undefined,
+      env,
+      { accountId: ACCOUNT, name: "shop", confirm: "shop", acknowledge: false },
+      p.f,
+    );
+    expect(out.ok).toBe(false);
+    expect(p.deletes()).toHaveLength(0);
   });
 });

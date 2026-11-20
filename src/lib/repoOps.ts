@@ -5,6 +5,7 @@ import type { OwnedRepoSnapshot } from "@/lib/githubPrivateInventory.server";
 import type { CloudflareDeploymentRow } from "@/lib/cloudflareInventory.server";
 import { getGitHubRepoKey, getGitHubRepoOwner } from "@/lib/unifiedGitHubCatalog";
 import { healthOf } from "@/lib/cloudflareWorkspace";
+import { repoPurpose } from "@/lib/repoPurpose";
 
 /**
  * One operational row per repository. GitHub/Cloudflare observations are
@@ -47,7 +48,8 @@ export type RepoQuick =
   | "private"
   | "archived"
   | "forks"
-  | "unplanned";
+  | "unplanned"
+  | "cleanup";
 export type RepoSort = "pushed" | "name" | "priority" | "issues" | "stars";
 const DAY = 86_400_000;
 const PRIORITY_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
@@ -296,6 +298,8 @@ export function matchesRepoQuick(row: RepoOpsRow, quick: RepoQuick, now = Date.n
       return row.fork;
     case "unplanned":
       return !row.saved;
+    case "cleanup":
+      return repoPurpose(row, true, now).cleanupCandidate;
   }
 }
 export function repoQuickCounts(rows: RepoOpsRow[], now = Date.now()): Record<RepoQuick, number> {
@@ -312,6 +316,7 @@ export function repoQuickCounts(rows: RepoOpsRow[], now = Date.now()): Record<Re
     "archived",
     "forks",
     "unplanned",
+    "cleanup",
   ];
   return Object.fromEntries(
     keys.map((k) => [k, rows.filter((r) => matchesRepoQuick(r, k, now)).length]),

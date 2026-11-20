@@ -318,9 +318,10 @@ export async function fetchUsers(url: string, c: { username: string; appPassword
 async function fetchTotalCount(
   url: string,
   c: { username: string; appPassword: string },
-  route: "posts" | "pages" | "comments",
+  route: "posts" | "pages" | "comments" | "users",
+  query = "",
 ) {
-  const res = await fetch(`${normalizeUrl(url)}/wp-json/wp/v2/${route}?per_page=1&context=edit`, {
+  const res = await fetch(`${normalizeUrl(url)}/wp-json/wp/v2/${route}?per_page=1&context=edit${query}`, {
     headers: {
       Accept: "application/json",
       Authorization: authHeader(c),
@@ -340,7 +341,7 @@ async function fetchTotalCount(
   const raw = res.headers.get("x-wp-total");
   if (raw === null) throw new Error(`${route}: WordPress did not return X-WP-Total`);
   const total = Number(raw);
-  if (!Number.isFinite(total)) throw new Error(`${route}: invalid X-WP-Total`);
+  if (!Number.isInteger(total) || total < 0) throw new Error(`${route}: invalid X-WP-Total`);
   return total;
 }
 
@@ -350,6 +351,63 @@ export const fetchPagesCount = (url: string, c: { username: string; appPassword:
   fetchTotalCount(url, c, "pages");
 export const fetchCommentsCount = (url: string, c: { username: string; appPassword: string }) =>
   fetchTotalCount(url, c, "comments");
+
+/** Counts WordPress itself reports via X-WP-Total (never inferred from a page of results). */
+export const fetchDraftCount = (url: string, c: { username: string; appPassword: string }) =>
+  fetchTotalCount(url, c, "posts", "&status=draft");
+export const fetchPendingPostCount = (url: string, c: { username: string; appPassword: string }) =>
+  fetchTotalCount(url, c, "posts", "&status=pending");
+export const fetchPendingCommentCount = (url: string, c: { username: string; appPassword: string }) =>
+  fetchTotalCount(url, c, "comments", "&status=hold");
+export const fetchUserCount = (url: string, c: { username: string; appPassword: string }) =>
+  fetchTotalCount(url, c, "users");
+
+/** Publish date of the newest published post; null when the site has no published posts. */
+export async function fetchLatestPostDate(
+  url: string,
+  c: { username: string; appPassword: string },
+): Promise<string | null> {
+  const rows = await wpFetch<Array<{ date_gmt?: string; date?: string }>>(
+    url,
+    "/wp/v2/posts?per_page=1&orderby=date&order=desc&status=publish&_fields=date,date_gmt",
+    c,
+  );
+  const first = Array.isArray(rows) ? rows[0] : null;
+  if (!first) return null;
+  const raw = first.date_gmt ? first.date_gmt + "Z" : first.date;
+  return raw && Number.isFinite(Date.parse(raw)) ? new Date(raw).toISOString() : null;
+}
+
+export type WpPendingComment = {
+  id: number;
+  author_name: string;
+  date_gmt: string;
+  link: string;
+  post: number;
+  content: { rendered: string };
+};
+/** Up to 20 comments waiting for moderation, newest first. */
+export function fetchPendingComments(url: string, c: { username: string; appPassword: string }) {
+  return wpFetch<WpPendingComment[]>(
+    url,
+    "/wp/v2/comments?status=hold&per_page=20&context=edit&orderby=date_gmt&order=desc&_fields=id,author_name,date_gmt,link,post,content",
+    c,
+  );
+}
+/** Approve or mark a pending comment as spam; resolves with the status WordPress confirms. */
+export async function moderateComment(
+  url: string,
+  c: { username: string; appPassword: string },
+  id: number,
+  status: "approved" | "spam",
+): Promise<string> {
+  const updated = await wpFetch<{ status?: string }>(url, `/wp/v2/comments/${id}`, c, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status }),
+  });
+  return String(updated?.status || "");
+}
 
 // Toggle plugin active/inactive
 export async function setPluginStatus(

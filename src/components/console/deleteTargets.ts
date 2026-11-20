@@ -6,6 +6,7 @@ import { ADMIN_GOOGLE_TOKEN_HEADER } from "@/lib/providerDeleteNames";
 import {
   cleanupCloudflarePagesDeployments,
   deleteCloudflareProject,
+  detachCloudflarePagesDomains,
   deleteGitHubRepo,
 } from "@/lib/providerDelete.functions";
 
@@ -40,7 +41,9 @@ export function cloudflareDeleteTarget(
         ? "All deployments and the pages.dev address are removed."
         : "The Worker's code, routes and workers.dev address are removed. Cloudflare refuses if other Workers still depend on it.",
       row.domains.length
-        ? "Its custom domains (" + row.domains.join(", ") + ") stop serving it."
+        ? pages
+          ? "Cloudflare requires its custom domains to be detached first; they then stop serving this site."
+          : "Its custom domains (" + row.domains.join(", ") + ") stop serving it."
         : "Anything linking to its address will stop working.",
       "The GitHub repository and your saved plans in this app are not touched.",
     ],
@@ -55,6 +58,20 @@ export function cloudflareDeleteTarget(
         },
         headers: adminHeaders(auth),
       }),
+    customDomains: pages ? row.domains : undefined,
+    detachDomains: pages
+      ? (auth) =>
+          detachCloudflarePagesDomains({
+            data: {
+              accountId: row.accountId,
+              name: row.name,
+              confirm: row.name,
+              acknowledge: true,
+              ...optional(auth),
+            },
+            headers: adminHeaders(auth),
+          })
+      : undefined,
     cleanup: pages
       ? (auth) =>
           cleanupCloudflarePagesDeployments({

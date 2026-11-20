@@ -10,6 +10,7 @@ import {
   gatedCloudflareDelete,
   gatedGitHubDelete,
   gatedPagesCleanup,
+  gatedPagesDomainRemoval,
 } from "@/lib/providerDeleteGate.server";
 export type { CleanupOutcome, DeleteOutcome } from "@/lib/providerDelete.server";
 export type { DeleteAdminStatus } from "@/lib/providerDeleteGate.server";
@@ -69,6 +70,31 @@ export const cleanupCloudflarePagesDeployments = createServerFn({ method: "POST"
         ...unknownFailure,
         message:
           "The server hit an error while removing old deployments. Refresh before trying again.",
+      };
+    }
+  });
+
+/** Separate explicit step: detaches a Pages project's custom domains (DNS and the project are kept). */
+export const detachCloudflarePagesDomains = createServerFn({ method: "POST" })
+  .inputValidator((data) =>
+    z
+      .object({
+        accountId: z.string().regex(/^[a-f0-9]{32}$/i),
+        name: z.string().regex(CF_NAME),
+        confirm: z.string().max(200),
+        acknowledge: z.boolean(),
+        adminPasscode,
+      })
+      .parse(data),
+  )
+  .handler(async ({ data }): Promise<CleanupOutcome> => {
+    try {
+      return await gatedPagesDomainRemoval(getRequest(), await serverEnv(), data);
+    } catch {
+      return {
+        ...unknownFailure,
+        message:
+          "The server hit an error while detaching custom domains. Refresh before trying again.",
       };
     }
   });

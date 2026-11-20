@@ -24,6 +24,7 @@ import {
 import {
   type DeleteFailureCode,
   cleanupPagesDeployments,
+  detachPagesCustomDomains,
   deleteCloudflareResource,
   deleteGitHubRepository,
   type CleanupOutcome,
@@ -280,6 +281,25 @@ export async function gatedPagesCleanup(
       message: "Tick the box to confirm removing old deployments. Nothing was removed.",
     };
   return cleanupPagesDeployments({ accountId: data.accountId, name: data.name }, env, f);
+}
+
+export async function gatedPagesDomainRemoval(
+  request: Request | undefined,
+  env: Env,
+  data: { accountId: string; name: string; confirm: string; acknowledge: boolean; adminPasscode?: string },
+  f?: FetchLike,
+  googleFetch?: FetchLike,
+): Promise<CleanupOutcome> {
+  const gate = await authorizeDestructive(request, env, data.adminPasscode, googleFetch);
+  if (!gate.ok) return gate;
+  if (data.confirm !== data.name) return mismatch;
+  if (data.acknowledge !== true)
+    return {
+      ok: false,
+      code: "invalid",
+      message: "Tick the box to confirm detaching the custom domains. Nothing was changed.",
+    };
+  return detachPagesCustomDomains({ accountId: data.accountId, name: data.name }, env, f);
 }
 
 export async function gatedGitHubDelete(

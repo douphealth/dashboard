@@ -2,6 +2,14 @@ import "@/components/websites/portfolio-aurora.css";
 import { useTasks, useWebsites } from "@/hooks/useTableData";
 import { useEffect, useMemo, useRef, useState } from "react";
 import WordPressSiteCard from "@/components/websites/WordPressSiteCard";
+import WordPressFleetTable from "@/components/websites/WordPressFleetTable";
+import { useServerFn } from "@tanstack/react-start";
+import { probeWordPressSites } from "@/lib/wpProbe.functions";
+import type { WpProbe } from "@/lib/wpProbe";
+import { latestCoreVersion, withPluginUpdates, type PluginWithUpdate } from "@/lib/wpPluginUpdates";
+import { fleetRow, pool } from "@/lib/wpFleet";
+import { readOwnerPasscode } from "@/lib/ownerPasscode";
+import { readSnapshot, writeSnapshot } from "@/lib/snapshotCache";
 import {
   criticalHealthCount,
   pluginUpdateCount,
@@ -63,19 +71,42 @@ import {
   type WpTheme,
   type WpCurrentUser,
   type SiteHealthTest,
+  type WpPendingComment,
+  fetchDraftCount,
+  fetchPendingPostCount,
+  fetchPendingCommentCount,
+  fetchUserCount,
+  fetchLatestPostDate,
+  fetchPendingComments,
+  moderateComment,
 } from "@/lib/wpClient";
+import ConfirmDialog, { useConfirmDialog } from "@/components/ConfirmDialog";
+import { wpAttention, settledValue } from "@/lib/wpAttention";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
 type SiteStatus = {
   health?: HealthResult;
   seo?: SeoResult;
-  plugins?: WpPlugin[];
+  plugins?: PluginWithUpdate[];
+  /** Server-side public evidence (no browser CORS limits). */
+  probe?: WpProbe;
   themes?: WpTheme[];
   users?: any[];
   currentUser?: WpCurrentUser;
   siteHealth?: SiteHealthTest[];
   counts?: { posts: number; pages: number; comments: number };
+  /** Extra counts WordPress reported; null = this check failed (not zero). */
+  extra?: {
+    drafts: number | null;
+    pendingPosts: number | null;
+    pendingComments: number | null;
+    users: number | null;
+    latestPost: string | null | undefined;
+  };
+  pendingComments?: WpPendingComment[];
+  /** Checks that failed while others succeeded. */
+  partialErrors?: string[];
   loading?: boolean;
   authError?: string;
   lastChecked?: string;
@@ -84,6 +115,25 @@ type SiteStatus = {
 type Tab = "overview" | "health" | "plugins" | "themes" | "security" | "seo" | "content";
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+const FLEET_CACHE_KEY = "private:wp-fleet-v1";
+const STALE_MS = 6 * 3_600_000;
+
+/** Server probe results replace browser SEO checks, which CORS usually blocks. */
+function seoFromProbe(p: WpProbe): SeoResult {
+  return {
+    hasSitemap: Boolean(p.sitemapUrl),
+    sitemapUrl: p.sitemapUrl ?? undefined,
+    hasRobots: Boolean(p.robots?.found),
+    robotsAllowsAll: p.robots?.found ? !p.robots.blocksAll : null,
+    title: p.title ?? undefined,
+    description: p.description ?? undefined,
+    ogTitle: p.ogTitle ?? undefined,
+    ogImage: p.ogImage ?? undefined,
+    canonical: p.canonical ?? undefined,
+    errors: [p.error, p.noindex ? "Homepage is set to noindex" : null].filter(Boolean) as string[],
+  };
+}
 
 const Score = ({ value, label }: { value: number | null; label: string }) => {
   const color = value === null ? "text-muted-foreground" : value >= 80 ? "text-emerald-500" : value >= 50 ? "text-amber-500" : "text-red-500";
@@ -137,6 +187,47 @@ export default function WordPressManagementPage() {
   const [showAuth, setShowAuth] = useState(false);
   const [authForm, setAuthForm] = useState({ username: "", appPassword: "" });
   const [revealPwd, setRevealPwd] = useState(false);
+  const [restored, setRestored] = useState(false);
+  const [latestCore, setLatestCore] = useState<string | null>(null);
+  const [fleetView, setFleetView] = useState<"table" | "cards">("table");
+  const probe = useServerFn(probeWordPressSites);
+
+  // Paint instantly from this device's last checks; refresh only what is stale.
+  useEffect(() => {
+    let alive = true;
+    void readSnapshot<Record<string, SiteStatus>>(FLEET_CACHE_KEY).then((hit) => {
+      if (!alive) return;
+      if (hit?.value) {
+        const clean = Object.fromEntries(Object.entries(hit.value).map(([k, v]) => [k, { ...v, loading: false }]));
+        statusesRef.current = { ...clean, ...statusesRef.current };
+        setStatuses((s) => ({ ...clean, ...s }));
+      }
+      setRestored(true);
+    });
+    void latestCoreVersion().then((v) => alive && setLatestCore(v));
+    return () => {
+      alive = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!restored) return;
+    const t = setTimeout(() => {
+      const keep = Object.fromEntries(
+        Object.entries(statuses).map(([k, v]) => [k, { ...v, loading: false, pendingComments: v.pendingComments?.slice(0, 20) }]),
+      );
+      void writeSnapshot(FLEET_CACHE_KEY, keep);
+    }, 800);
+    return () => clearTimeout(t);
+  }, [statuses, restored]);
+
+  async function probeOne(url: string): Promise<WpProbe | undefined> {
+    if (!readOwnerPasscode()) return undefined;
+    try {
+      return (await probe({ data: { urls: [url] } }))[0];
+    } catch {
+      return undefined;
+    }
+  }
 
   // WordPress management must never include unrelated web properties.
   const wpSites = useMemo(
@@ -151,6 +242,7 @@ export default function WordPressManagementPage() {
 
   const selected = wpSites.find((w) => w.id === selectedId) || null;
   const selectedCred = selected ? credsMap[selected.id] : null;
+  const confirmDialog = useConfirmDialog();
   const selectedStatus = selected ? statuses[selected.id] || {} : {};
 
   useEffect(() => {
@@ -171,18 +263,20 @@ export default function WordPressManagementPage() {
   // Public evidence (reachability, HTTPS, WordPress detection, SEO basics) is cheap and
   // needs no login, so every WordPress card gets it on open. Authenticated checks stay manual.
   useEffect(() => {
+    if (!restored) return;
     let cancelled = false;
-    void (async () => {
-      for (const site of wpSites) {
-        if (cancelled) return;
-        if (!statusesRef.current[site.id]?.health) await runQuickCheck(site.id, site.url);
-      }
-    })();
+    const stale = wpSites.filter((site) => {
+      const st = statusesRef.current[site.id];
+      return !st?.health || !st.lastChecked || Date.now() - Date.parse(st.lastChecked) > STALE_MS;
+    });
+    void pool(stale, 4, async (site) => {
+      if (!cancelled) await runQuickCheck(site.id, site.url);
+    });
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wpSites.length]);
+  }, [wpSites.length, restored]);
 
   // ─── Auth handlers ────────────────────────────────────────────
 
@@ -232,10 +326,12 @@ export default function WordPressManagementPage() {
     inflight.current.add(id);
     setStatuses((s) => ({ ...s, [id]: { ...s[id], loading: true } }));
     try {
-      const [health, seo] = await Promise.all([checkHealth(url), checkSeo(url)]);
+      const [health, p] = await Promise.all([checkHealth(url), probeOne(url)]);
+      const seo = p?.ok ? seoFromProbe(p) : await checkSeo(url);
+      if (p?.wpVersion) health.wpVersion = p.wpVersion;
       setStatuses((s) => ({
         ...s,
-        [id]: { ...s[id], health, seo, loading: false, lastChecked: new Date().toISOString() },
+        [id]: { ...s[id], health, seo, probe: p ?? s[id]?.probe, loading: false, lastChecked: new Date().toISOString() },
       }));
     } finally {
       inflight.current.delete(id);
@@ -246,11 +342,14 @@ export default function WordPressManagementPage() {
     const cred = loadCreds()[id];
     setStatuses((s) => ({ ...s, [id]: { ...s[id], loading: true, authError: undefined } }));
 
-    const [health, seo] = await Promise.all([checkHealth(url), checkSeo(url)]);
+    const [health, p] = await Promise.all([checkHealth(url), probeOne(url)]);
+    const seo = p?.ok ? seoFromProbe(p) : await checkSeo(url);
+    if (p?.wpVersion) health.wpVersion = p.wpVersion;
     let next: SiteStatus = {
-      ...statuses[id],
+      ...statusesRef.current[id],
       health,
       seo,
+      probe: p ?? statusesRef.current[id]?.probe,
       loading: true,
       lastChecked: new Date().toISOString(),
     };
@@ -259,30 +358,66 @@ export default function WordPressManagementPage() {
     if (cred?.username && cred?.appPassword) {
       try {
         const currentUser = await fetchCurrentUser(url, cred);
-        const [plugins, themes, users, siteHealth, posts, pages, comments] = await Promise.all([
-          fetchPlugins(url, cred).catch((e) => {
-            throw new Error("Plugins: " + e.message);
-          }),
+        // Each check settles on its own: one forbidden endpoint never hides the others.
+        const r = await Promise.allSettled([
+          fetchPlugins(url, cred),
           fetchThemes(url, cred),
           fetchUsers(url, cred),
           fetchSiteHealthTests(url, cred),
           fetchPostsCount(url, cred),
           fetchPagesCount(url, cred),
           fetchCommentsCount(url, cred),
+          fetchDraftCount(url, cred),
+          fetchPendingPostCount(url, cred),
+          fetchPendingCommentCount(url, cred),
+          fetchUserCount(url, cred),
+          fetchLatestPostDate(url, cred),
+          fetchPendingComments(url, cred),
         ]);
+        const names = ["Plugins", "Themes", "Users", "Site Health", "Posts", "Pages", "Comments",
+          "Drafts", "Pending posts", "Pending comments", "User count", "Latest post", "Comment queue"];
+        const partialErrors = r.flatMap((x, i) =>
+          x.status === "rejected" ? [names[i] + ": " + ((x.reason as Error)?.message || "failed")] : [],
+        );
+        const rawPlugins = settledValue(r[0]);
+        let plugins: PluginWithUpdate[] | null = rawPlugins;
+        if (rawPlugins) {
+          try {
+            plugins = await withPluginUpdates(rawPlugins);
+          } catch {
+            partialErrors.push("Plugin updates: WordPress.org could not be reached");
+          }
+        }
+        const posts = settledValue(r[4]);
+        const pages = settledValue(r[5]);
+        const comments = settledValue(r[6]);
         next = {
           ...next,
           currentUser,
-          plugins,
-          themes,
-          users,
-          siteHealth,
-          counts: { posts, pages, comments },
+          plugins: plugins ?? next.plugins,
+          themes: settledValue(r[1]) ?? next.themes,
+          users: settledValue(r[2]) ?? next.users,
+          siteHealth: settledValue(r[3]) ?? next.siteHealth,
+          counts:
+            posts != null && pages != null && comments != null
+              ? { posts, pages, comments }
+              : next.counts,
+          extra: {
+            drafts: settledValue(r[7]),
+            pendingPosts: settledValue(r[8]),
+            pendingComments: settledValue(r[9]),
+            users: settledValue(r[10]),
+            latestPost: r[11].status === "fulfilled" ? r[11].value : undefined,
+          },
+          pendingComments: settledValue(r[12]) ?? undefined,
+          partialErrors,
           loading: false,
           authError: undefined,
         };
         setStatuses((s) => ({ ...s, [id]: next }));
-        toast.success("All checks complete");
+        if (partialErrors.length)
+          toast.warning(partialErrors.length + " check(s) could not be read — see the site panel");
+        else toast.success("All checks complete");
       } catch (e: any) {
         next = { ...next, loading: false, authError: e.message };
         setStatuses((s) => ({ ...s, [id]: next }));
@@ -294,12 +429,12 @@ export default function WordPressManagementPage() {
   }
 
   async function checkAllSites() {
-    toast.info(`Running evidence checks on ${wpSites.length} WordPress sites...`);
-    for (const site of wpSites) {
+    toast.info(`Checking ${wpSites.length} WordPress sites, 3 at a time…`);
+    await pool(wpSites, 3, async (site) => {
       const cred = loadCreds()[site.id];
       if (cred?.username && cred?.appPassword) await runFullCheck(site.id, site.url);
       else await runQuickCheck(site.id, site.url);
-    }
+    });
     toast.success("Portfolio WordPress checks complete", {
       description: "Authenticated sites received full checks; unconnected sites received public evidence checks only.",
     });
@@ -307,14 +442,62 @@ export default function WordPressManagementPage() {
 
   async function togglePlugin(pl: WpPlugin) {
     if (!selected || !selectedCred) return;
+    const site = selected;
+    const cred = selectedCred;
     const newStatus = pl.status === "active" ? "inactive" : "active";
-    try {
-      await setPluginStatus(selected.url, selectedCred, pl.plugin, newStatus);
-      toast.success(`${pl.name} ${newStatus === "active" ? "activated" : "deactivated"}`);
-      runFullCheck(selected.id, selected.url);
-    } catch (e: any) {
-      toast.error("Failed: " + e.message);
-    }
+    confirmDialog.confirm({
+      title: `${newStatus === "active" ? "Activate" : "Deactivate"} ${pl.name}?`,
+      description: `This changes the plugin on ${site.name} right away. Plugin changes can affect how the live site works.`,
+      confirmLabel: newStatus === "active" ? "Activate" : "Deactivate",
+      onConfirm: async () => {
+        try {
+          const updated = await setPluginStatus(site.url, cred, pl.plugin, newStatus);
+          if ((updated as { status?: string } | null)?.status !== newStatus) {
+            toast.error("WordPress did not confirm the change. Refresh before trying again.");
+          } else {
+            toast.success(`${pl.name} ${newStatus === "active" ? "activated" : "deactivated"}`);
+          }
+          void runFullCheck(site.id, site.url);
+        } catch (e: any) {
+          toast.error("Plugin change could not be confirmed: " + e.message);
+        }
+      },
+    });
+  }
+
+  function moderate(comment: WpPendingComment, status: "approved" | "spam") {
+    if (!selected || !selectedCred) return;
+    const site = selected;
+    const cred = selectedCred;
+    confirmDialog.confirm({
+      title: status === "approved" ? "Approve this comment?" : "Mark this comment as spam?",
+      description: `Comment by ${comment.author_name || "unknown"} on ${site.name}.`,
+      confirmLabel: status === "approved" ? "Approve" : "Mark spam",
+      onConfirm: async () => {
+        try {
+          const confirmed = await moderateComment(site.url, cred, comment.id, status);
+          if (confirmed !== status) toast.error("WordPress did not confirm the change.");
+          else toast.success(status === "approved" ? "Comment approved" : "Marked as spam");
+          setStatuses((s) => {
+            const cur = s[site.id] || {};
+            const list = (cur.pendingComments || []).filter((c) => c.id !== comment.id);
+            const pc = cur.extra?.pendingComments;
+            return {
+              ...s,
+              [site.id]: {
+                ...cur,
+                pendingComments: list,
+                extra: cur.extra
+                  ? { ...cur.extra, pendingComments: pc != null && confirmed === status ? Math.max(0, pc - 1) : (pc ?? null) }
+                  : cur.extra,
+              },
+            };
+          });
+        } catch (e: any) {
+          toast.error("Could not update the comment: " + e.message);
+        }
+      },
+    });
   }
 
   // ─── Score calculations ────────────────────────────────────────
@@ -336,9 +519,35 @@ export default function WordPressManagementPage() {
         scores: scoreWpSite(snapshot),
       };
     });
+    const table = rows.map(({ site, snapshot }) => {
+      const st = snapshot as SiteStatus;
+      return fleetRow(
+        {
+          id: site.id,
+          name: site.name,
+          url: normalizeUrl(site.url),
+          hasCredentials: Boolean(credsMap[site.id]),
+          reachable: st.health?.reachable,
+          isWordPress: st.health?.isWordPress,
+          protocol: st.health?.protocol,
+          responseMs: st.health?.responseMs,
+          authError: st.authError,
+          plugins: st.plugins,
+          failedHealthTests: st.siteHealth ? st.siteHealth.filter((t) => t.status !== "good").length : null,
+          pendingComments: st.extra?.pendingComments ?? null,
+          pendingPosts: st.extra?.pendingPosts ?? null,
+          drafts: st.extra?.drafts ?? null,
+          latestPost: st.extra?.latestPost,
+          probe: st.probe ?? null,
+          lastChecked: st.lastChecked,
+        },
+        latestCore,
+      );
+    });
     const healthScores = rows.map((row) => row.scores.health).filter((value): value is number => value !== null);
     return {
       rows,
+      table,
       checked: rows.filter((row) => row.snapshot.health).length,
       online: rows.filter((row) => row.snapshot.health?.reachable).length,
       verified: rows.filter((row) => row.connection === "verified").length,
@@ -348,7 +557,23 @@ export default function WordPressManagementPage() {
         ? Math.round(healthScores.reduce((sum, value) => sum + value, 0) / healthScores.length)
         : null,
     };
-  }, [wpSites, statuses, credsMap, tasks]);
+  }, [wpSites, statuses, credsMap, tasks, latestCore]);
+  const loadingIds = useMemo(
+    () => new Set(Object.entries(statuses).filter(([, v]) => v.loading).map(([k]) => k)),
+    [statuses],
+  );
+  const openSite = (id: string) => {
+    setSelectedId(id);
+    setTab("overview");
+    document.getElementById("wp-detail")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  const checkSite = (id: string) => {
+    const site = wpSites.find((w) => w.id === id);
+    if (!site) return;
+    const cred = credsMap[site.id];
+    if (cred?.username && cred?.appPassword) void runFullCheck(site.id, site.url);
+    else void runQuickCheck(site.id, site.url);
+  };
 
   // ─── Render ────────────────────────────────────────────────────
 
@@ -435,7 +660,30 @@ export default function WordPressManagementPage() {
           </div>
         </div>
 
-        {fleet.rows.length > 0 && (
+        <div className="flex gap-1.5">
+          {(["table", "cards"] as const).map((v) => (
+            <button
+              key={v}
+              type="button"
+              onClick={() => setFleetView(v)}
+              aria-pressed={fleetView === v}
+              className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold ${fleetView === v ? "bg-primary text-primary-foreground" : "bg-secondary text-muted-foreground"}`}
+            >
+              {v === "table" ? "Fleet table" : "Cards"}
+            </button>
+          ))}
+          {!readOwnerPasscode() && (
+            <span className="self-center text-[11px] text-muted-foreground">
+              Unlock owner access to read WordPress/PHP versions and SEO tags without browser limits.
+            </span>
+          )}
+        </div>
+
+        {fleetView === "table" && (
+          <WordPressFleetTable rows={fleet.table} latestCore={latestCore} loadingIds={loadingIds} onOpen={openSite} onCheck={checkSite} />
+        )}
+
+        {fleetView === "cards" && fleet.rows.length > 0 && (
           <div className="pf-grid">
             {fleet.rows.map(({ site, snapshot, connection, taskSummary }) => (
               <WordPressSiteCard
@@ -567,6 +815,122 @@ export default function WordPressManagementPage() {
                     <AlertTriangle size={12} className="inline mr-1" /> {selectedStatus.authError}
                   </div>
                 )}
+
+                {(() => {
+                  const st = selectedStatus;
+                  const items = wpAttention({
+                    reachable: st.health?.reachable,
+                    isWordPress: st.health?.isWordPress,
+                    protocol: st.health?.protocol,
+                    responseMs: st.health?.responseMs,
+                    hasCredentials: Boolean(selectedCred),
+                    authError: st.authError,
+                    pluginUpdates: st.plugins ? st.plugins.filter((p) => p.update && p.update !== "none").length : null,
+                    inactivePlugins: st.plugins ? st.plugins.filter((p) => p.status !== "active").length : null,
+                    pendingComments: st.extra?.pendingComments ?? null,
+                    pendingPosts: st.extra?.pendingPosts ?? null,
+                    latestPost: st.extra?.latestPost,
+                    failedHealthTests: st.siteHealth
+                      ? st.siteHealth.filter((t: any) => t?.status && t.status !== "good").length
+                      : null,
+                  });
+                  if (!st.lastChecked) return null;
+                  const base = selected.url.replace(/\/+$/, "");
+                  return (
+                    <div className="mt-3 space-y-3">
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                        {[
+                          ["Drafts", st.extra?.drafts],
+                          ["Pending posts", st.extra?.pendingPosts],
+                          ["Pending comments", st.extra?.pendingComments],
+                          ["Users", st.extra?.users],
+                          [
+                            "Latest post",
+                            st.extra?.latestPost === undefined
+                              ? null
+                              : st.extra.latestPost
+                                ? new Date(st.extra.latestPost).toLocaleDateString()
+                                : "None",
+                          ],
+                        ].map(([label, value]) => (
+                          <div key={String(label)} className="rounded-xl border border-border/40 bg-secondary/30 px-3 py-2">
+                            <div className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">{label}</div>
+                            <div className="text-sm font-semibold tabular-nums">
+                              {value == null ? <span className="text-muted-foreground">{selectedCred ? "Not readable" : "Needs password"}</span> : String(value)}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="rounded-xl border border-border/40 p-3">
+                        <p className="mb-1.5 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                          Needs attention · {items.length}
+                        </p>
+                        {items.length ? (
+                          <ul className="space-y-1 text-xs">
+                            {items.map((it) => (
+                              <li key={it.text} className="flex gap-2">
+                                <span className={"mt-1 h-1.5 w-1.5 shrink-0 rounded-full " + (it.tone === "bad" ? "bg-destructive" : it.tone === "warn" ? "bg-warning" : "bg-primary")} />
+                                {it.text}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className="text-xs text-muted-foreground">Nothing found that needs attention in this check.</p>
+                        )}
+                        {st.partialErrors && st.partialErrors.length > 0 && (
+                          <p className="mt-2 text-[11px] text-muted-foreground">
+                            Not readable with this password: {st.partialErrors.join(" · ")}
+                          </p>
+                        )}
+                        <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
+                          {[
+                            ["Updates", "/wp-admin/update-core.php"],
+                            ["Plugins", "/wp-admin/plugins.php"],
+                            ["Site Health", "/wp-admin/site-health.php"],
+                            ["Comments", "/wp-admin/edit-comments.php?comment_status=moderated"],
+                            ["Drafts", "/wp-admin/edit.php?post_status=draft"],
+                          ].map(([label, path]) => (
+                            <a key={label} href={base + path} target="_blank" rel="noopener noreferrer" className="rounded-full border border-border/50 px-2.5 py-1 hover:bg-secondary">
+                              {label} ↗
+                            </a>
+                          ))}
+                        </div>
+                      </div>
+                      {st.pendingComments && st.pendingComments.length > 0 && (
+                        <div className="rounded-xl border border-border/40 p-3">
+                          <p className="mb-1.5 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                            Comments waiting for moderation
+                          </p>
+                          <ul className="divide-y divide-border/40">
+                            {st.pendingComments.map((c) => (
+                              <li key={c.id} className="flex flex-wrap items-start justify-between gap-2 py-2 text-xs">
+                                <div className="min-w-0 flex-[1_1_220px]">
+                                  <p className="font-semibold">
+                                    {c.author_name || "Anonymous"}{" "}
+                                    <span className="font-normal text-muted-foreground">
+                                      · {c.date_gmt ? new Date(c.date_gmt + "Z").toLocaleDateString() : ""}
+                                    </span>
+                                  </p>
+                                  <p className="line-clamp-2 text-muted-foreground">
+                                    {(c.content?.rendered || "").replace(/<[^>]+>/g, "").trim()}
+                                  </p>
+                                </div>
+                                <div className="flex gap-1.5">
+                                  <button type="button" onClick={() => moderate(c, "approved")} className="rounded-lg border border-border/50 px-2 py-1 hover:bg-secondary">
+                                    Approve
+                                  </button>
+                                  <button type="button" onClick={() => moderate(c, "spam")} className="rounded-lg border border-destructive/40 px-2 py-1 text-destructive hover:bg-destructive/10">
+                                    Spam
+                                  </button>
+                                </div>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <div className="mt-3 flex flex-wrap gap-2">
                   <span className="rounded-full border border-border/50 bg-secondary/45 px-2.5 py-1 text-[10px] font-bold text-muted-foreground">
@@ -711,6 +1075,7 @@ export default function WordPressManagementPage() {
           )}
         </main>
       </div>
+      <ConfirmDialog {...confirmDialog.dialogProps} />
     </div>
   );
 }
@@ -753,6 +1118,25 @@ function OverviewTab({ status }: { status: SiteStatus }) {
           <Stat label="Posts" value={status.counts.posts} icon={FileText} />
           <Stat label="Pages" value={status.counts.pages} icon={FileText} />
           <Stat label="Comments" value={status.counts.comments} icon={Users} />
+        </div>
+      )}
+      {status.probe && (
+        <div className="grid grid-cols-2 gap-2 md:grid-cols-4 text-xs">
+          {[
+            ["WordPress version", status.probe.wpVersion ?? "Hidden by site"],
+            ["PHP", status.probe.phpVersion ?? "Hidden by server"],
+            ["Web server", status.probe.server ?? "—"],
+            ["Page cache", status.probe.cache ?? "No cache header"],
+            ["http → https", status.probe.httpsRedirect == null ? "—" : status.probe.httpsRedirect ? "Redirects" : "No redirect"],
+            ["HSTS", status.probe.hsts ? "On" : "Off"],
+            ["Indexing", status.probe.noindex ? "noindex!" : "Allowed"],
+            ["Sitemap", status.probe.sitemapUrl ? "Found" : "Missing"],
+          ].map(([k, v]) => (
+            <div key={k} className="rounded-xl border border-border/40 bg-secondary/30 px-3 py-2">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">{k}</div>
+              <div className="truncate font-semibold" title={String(v)}>{v}</div>
+            </div>
+          ))}
         </div>
       )}
       <div className="text-[11px] text-muted-foreground">
@@ -835,8 +1219,16 @@ function PluginsTab({
     return <AuthRequired msg="Connect with an Application Password to manage plugins" />;
   if (!status.plugins) return <Empty msg="Run all checks to load plugins" />;
   const updates = status.plugins.filter((p) => p.update && p.update !== "none");
+  const unlisted = status.plugins.filter((p) => p.update_state === "unknown").length;
+  const checked = status.plugins.some((p) => p.update_state);
   return (
     <div className="space-y-4">
+      <p className="text-[11px] text-muted-foreground">
+        {checked
+          ? `Versions compared with WordPress.org. ${unlisted ? `${unlisted} plugin${unlisted > 1 ? "s are" : " is"} not listed there (premium or custom) — check those in wp-admin.` : "Every plugin is listed there."}`
+          : "Run all checks to compare plugin versions with WordPress.org."}
+        {" "}WordPress does not allow updating plugins through its remote API, so updates open in wp-admin.
+      </p>
       {updates.length > 0 && (
         <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20">
           <div className="flex items-center gap-2 text-amber-700 font-bold text-sm">
@@ -855,10 +1247,16 @@ function PluginsTab({
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="font-semibold text-sm">{p.name}</span>
                 <span className="text-[10px] text-muted-foreground font-mono">v{p.version}</span>
-                {p.update && p.update !== "none" && (
+                {p.update === "available" && (
                   <span className="text-[10px] font-bold text-amber-600 bg-amber-500/10 px-1.5 py-0.5 rounded">
-                    Update available
+                    Update to {p.latest_version}
                   </span>
+                )}
+                {p.update_state === "none" && (
+                  <span className="text-[10px] font-semibold text-emerald-600">Up to date</span>
+                )}
+                {p.update_state === "unknown" && (
+                  <span className="text-[10px] text-muted-foreground">Not on WordPress.org</span>
                 )}
               </div>
               {p.author && (

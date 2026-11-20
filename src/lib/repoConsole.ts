@@ -47,8 +47,8 @@ export const REPO_DEPLOY_LABEL: Record<RepoDeployState, string> = {
   building: "Building",
   deployed: "Cloudflare deployed",
   idle: "Cloudflare · no deployment",
-  linked: "App link recorded",
-  none: "No app link",
+  linked: "Website elsewhere",
+  none: "No deployment or website",
 };
 const DEPLOY_ORDER: Record<RepoDeployState, number> = {
   failing: 0,
@@ -114,6 +114,7 @@ const QUICK_LABEL: Record<RepoQuick, string> = {
   archived: "Archived",
   forks: "Forks",
   unplanned: "No plan yet",
+  cleanup: "Cleanup candidates",
 };
 export const repoQuickLabel = (quick: RepoQuick) => QUICK_LABEL[quick];
 

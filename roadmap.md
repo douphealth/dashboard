@@ -1,6 +1,18 @@
-## Safe provider deletes (PR, not merged)
+## Cloudflare/GitHub/websites/research management (Nov 20)
+- [x] Cloudflare: show custom domains per project; detect code 8000028 and add separate confirmed "detach custom domains" step before delete
+- [x] Cloudflare: billing-period usage meters (CPU time, requests, today, est. extra cost, heaviest Workers) + per-Worker usage on rows
+- [x] GitHub: per-repo purpose verdict (live/elsewhere/active/dormant/cleanup) with delete advice + "Cleanup candidates" filter
+- [x] WordPress: per-check results (one failure no longer hides the rest), drafts/pending/users/latest-post counts, needs-attention list, wp-admin shortcuts, confirmed plugin toggles and comment approve/spam
+- [x] WordPress: fleet table with filters/sort, saved last checks (refresh only after 6 h), 3–4 sites at a time; plugin updates compared with WordPress.org; server check for WordPress/PHP version, https redirect, noindex, robots, sitemap
+- [x] Trends: drop invalid/future dates, merge syndicated copies (same headline+publisher+day) keeping all providers
+- [x] Audience: no fake "0 change" from one reading; Publer key refusals shown clearly
+- [x] Mentions: source-type filter, "new since last visit", copy link; Audience: Publer reach/engagement/views/clicks vs previous period, top posts, per-account stats
+- [x] New Publer key saved and verified (4 workspaces, 27 accounts)
+- [ ] Push to douphealth/mission-control-21072026 main when the owner says push
+
+## Safe provider deletes (merged to main as cd379fa and deployed; waiting on admin + delete keys)
 - [x] Row Delete buttons + one shared confirmation; server admin gate, dedicated delete keys, provider-confirmed success only, separate Pages cleanup, cross-device marks; 39 mocked-provider tests
-- [x] Admin email allowlist and delete keys set on the server (GitHub keys still need the delete_repo permission — owner action on GitHub)
+- [ ] Set MC_ADMIN_PASSCODE or MC_ADMIN_EMAILS and delete keys (CLOUDFLARE_DELETE_TOKENS_JSON, GITHUB_DELETE_TOKENS_JSON) on the live host — needs the owner's keys
 - [ ] Merge and deploy the PR — waits on owner approval
 
 ## Speed and capture reliability

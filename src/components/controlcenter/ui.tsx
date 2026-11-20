@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { ExternalLink, Archive, ArchiveRestore, Sparkles, Inbox, Plus, Check } from "lucide-react";
+import { ExternalLink, Archive, ArchiveRestore, Sparkles, Inbox, Plus, Check, Copy } from "lucide-react";
 import { toast } from "sonner";
 import { useNavigationStore } from "@/stores/navigationStore";
 import SharedEmptyState from "@/components/EmptyState";
@@ -90,9 +90,11 @@ const actionClass =
 export function StreamRow({
   item,
   onArchive,
+  isNew = false,
 }: {
   item: StreamItem & { memberIds?: string[]; duplicateCount?: number };
   onArchive?: () => void | Promise<void>;
+  isNew?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   const [captured, setCaptured] = useState(false);
@@ -136,6 +138,11 @@ export function StreamRow({
             rel="noopener noreferrer"
             className="cc-stream-row-title block font-semibold text-foreground hover:text-primary focus-visible:rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
           >
+            {isNew && (
+              <span className="mr-2 inline-block rounded-full bg-primary px-2 py-0.5 align-middle text-[10px] font-bold uppercase tracking-wide text-primary-foreground">
+                New
+              </span>
+            )}
             {item.title}
           </a>
           <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
@@ -228,6 +235,20 @@ export function StreamRow({
           <ExternalLink size={15} />
           Open source
         </a>
+        <button
+          type="button"
+          className={actionClass}
+          aria-label={`Copy link: ${item.title}`}
+          onClick={() =>
+            void navigator.clipboard.writeText(item.url).then(
+              () => toast.success("Link copied"),
+              () => toast.error("Could not copy the link"),
+            )
+          }
+        >
+          <Copy size={15} />
+          Copy link
+        </button>
         <button
           type="button"
           disabled={busy}

@@ -42,6 +42,10 @@ export type DeleteTarget = {
   confirmText: string;
   consequences: string[];
   remove: (auth: AdminAuth) => Promise<DeleteOutcome>;
+  /** Pages only: custom domains that must be detached before Cloudflare allows deleting. */
+  customDomains?: string[];
+  /** Pages only: separate, explicitly confirmed detaching of custom domains. */
+  detachDomains?: (auth: AdminAuth) => Promise<CleanupOutcome>;
   /** Pages only: separate, explicitly confirmed removal of old deployments. */
   cleanup?: (auth: AdminAuth) => Promise<CleanupOutcome>;
 };
@@ -83,6 +87,8 @@ export default function DeleteResourceDialog({
   const [status, setStatus] = useState<DeleteAdminStatus | null>(null);
   const [checking, setChecking] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
+  const [domainsLeft, setDomainsLeft] = useState<string[]>([]);
+  const [domainAck, setDomainAck] = useState(false);
   const targetKey = target?.key;
 
   /** Ask the server which verified admin identity it sees (read-only, deletes nothing). */
@@ -117,7 +123,10 @@ export default function DeleteResourceDialog({
     setNeedsCleanup(false);
     setAck(false);
     setStatus(null);
+    setDomainsLeft(target?.customDomains ?? []);
+    setDomainAck(false);
     if (targetKey) void recheck();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetKey, recheck]);
 
   if (!target) return null;
@@ -176,10 +185,15 @@ export default function DeleteResourceDialog({
         return;
       }
       if (outcome.code === "needs_cleanup") setNeedsCleanup(Boolean(target.cleanup));
+      if (outcome.code === "needs_domains" && !domainsLeft.length)
+        setDomainsLeft(target.customDomains?.length ? target.customDomains : ["(custom domains)"]);
       const uncertain = outcome.code === "unverified" || outcome.code === "not_found";
       if (uncertain) onUnsettled?.(target);
       setNote({
-        tone: uncertain || outcome.code === "needs_cleanup" ? "warn" : "error",
+        tone:
+          uncertain || outcome.code === "needs_cleanup" || outcome.code === "needs_domains"
+            ? "warn"
+            : "error",
         text:
           outcome.message +
           (outcome.retryAfterSeconds
@@ -215,6 +229,28 @@ export default function DeleteResourceDialog({
       setBusy(false);
     }
   };
+
+  const runDetach = async () => {
+    if (!target.detachDomains || !domainAck || !canSend) return;
+    setBusy(true);
+    setNote(null);
+    try {
+      const outcome = await target.detachDomains(auth());
+      afterAuth(outcome.ok ? "ok" : outcome.code);
+      setNote({ tone: outcome.ok && !outcome.failed ? "info" : "warn", text: outcome.message });
+      if (outcome.ok && !outcome.more && !outcome.failed) setDomainsLeft([]);
+      if (outcome.ok) setDomainAck(false);
+      onUnsettled?.(target);
+    } catch {
+      setNote({
+        tone: "warn",
+        text: "Lost contact with the server while detaching domains. Refresh before trying again.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const blockedByDomains = domainsLeft.length > 0 && Boolean(target.detachDomains);
 
   const inputId = "delete-confirm-" + target.key.replace(/[^a-z0-9]/gi, "-");
   return (
@@ -334,6 +370,51 @@ export default function DeleteResourceDialog({
               {note.text}
             </p>
           )}
+          {blockedByDomains && (
+            <div className="space-y-2 rounded-lg border border-warning/50 bg-warning/5 p-3">
+              <p className="text-sm font-medium">
+                Step 1 of 2: detach {domainsLeft.length} custom domain
+                {domainsLeft.length === 1 ? "" : "s"}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                Cloudflare refuses to delete a Pages project while these addresses point at it:
+              </p>
+              <ul className="flex flex-wrap gap-1.5">
+                {domainsLeft.map((d) => (
+                  <li
+                    key={d}
+                    className="rounded-md border border-border bg-background px-2 py-0.5 font-mono text-xs"
+                  >
+                    {d}
+                  </li>
+                ))}
+              </ul>
+              <label className="flex items-start gap-2 text-sm text-muted-foreground">
+                <Checkbox
+                  checked={domainAck}
+                  onCheckedChange={(v) => setDomainAck(v === true)}
+                  disabled={busy}
+                  className="mt-0.5"
+                />
+                <span>
+                  I understand these addresses stop serving {target.confirmText} right away. Their
+                  DNS records are kept and the project is not deleted in this step.
+                </span>
+              </label>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!domainAck || !canSend}
+                onClick={() => void runDetach()}
+              >
+                Detach custom domains
+              </Button>
+              {!matches && (
+                <p className="text-[11px] text-muted-foreground">Type the exact name above first.</p>
+              )}
+            </div>
+          )}
           {needsCleanup && target.cleanup && (
             <div className="space-y-2 rounded-lg border border-warning/50 p-3">
               <p className="text-sm font-medium">Separate step: remove old deployments</p>
@@ -369,7 +450,12 @@ export default function DeleteResourceDialog({
             >
               Cancel
             </Button>
-            <Button type="submit" variant="destructive" disabled={!canSend}>
+            <Button
+              type="submit"
+              variant="destructive"
+              disabled={!canSend || blockedByDomains}
+              title={blockedByDomains ? "Detach the custom domains first" : undefined}
+            >
               {busy ? <LoaderCircle size={14} className="animate-spin" /> : <Trash2 size={14} />}
               {busy ? "Working…" : "Delete forever"}
             </Button>

@@ -33,6 +33,7 @@ export type DeleteFailureCode =
   | "not_found"
   | "blocked"
   | "needs_cleanup"
+  | "needs_domains"
   | "rate_limited"
   | "network"
   | "unverified"
@@ -54,6 +55,10 @@ const CF_API = "https://api.cloudflare.com/client/v4";
 const GH_API = "https://api.github.com";
 /** Cloudflare refuses to delete Pages projects with too many deployments. */
 const TOO_MANY_DEPLOYMENTS = 8000076;
+/** Cloudflare refuses to delete Pages projects that still have custom domains attached. */
+const HAS_CUSTOM_DOMAINS = 8000028;
+/** Custom domains detached per press (well inside Worker subrequest limits). */
+export const DOMAIN_BATCH = 20;
 /** Old deployments removed per cleanup press; keeps one request inside Worker subrequest limits. */
 export const CLEANUP_BATCH = 25;
 const DEPLOYMENT_ID = /^[a-f0-9][a-f0-9-]{7,63}$/i;
@@ -209,6 +214,23 @@ const cfTooMany = (reply: Reply) =>
       Number(e.code) === TOO_MANY_DEPLOYMENTS ||
       /too many deployments/i.test(String(e.message || "")),
   );
+const cfHasDomains = (reply: Reply) =>
+  cfErrors(reply).some(
+    (e) =>
+      Number(e.code) === HAS_CUSTOM_DOMAINS ||
+      /custom domain/i.test(String(e.message || "")),
+  );
+/** Custom hostnames of a Pages project (its own *.pages.dev name is not one). */
+export function pagesCustomDomains(project: Record<string, unknown> | null): string[] {
+  const list = Array.isArray(project?.domains) ? (project!.domains as unknown[]) : [];
+  return list
+    .map((d) => String(d || "").trim().toLowerCase())
+    .filter((d) => /^[a-z0-9.-]+\.[a-z]{2,}$/.test(d) && !d.endsWith(".pages.dev"));
+}
+const domainsMessage = (domains: string[]) =>
+  "Cloudflare will not delete a Pages project while custom domains are attached" +
+  (domains.length ? " (" + domains.join(", ") + ")" : "") +
+  ". Nothing was deleted. Remove the custom domains first — a separate step you confirm on its own — then delete.";
 const cfDependency = (reply: Reply) =>
   reply.status === 409 ||
   cfErrors(reply).some((e) =>
@@ -421,6 +443,10 @@ export async function deleteCloudflareResource(
   const ready = await cfPrepare(input, env, f);
   if ("ok" in ready) return ready;
   const what = input.kind === "pages" ? "Pages project" : "Worker";
+  if (input.kind === "pages") {
+    const attached = pagesCustomDomains(ready.project);
+    if (attached.length) return fail("needs_domains", domainsMessage(attached));
+  }
   // Never ?force=true: Cloudflare must refuse when other Workers depend on this one.
   const reply = await send(
     f,
@@ -436,6 +462,8 @@ export async function deleteCloudflareResource(
       "needs_cleanup",
       "Cloudflare refuses to delete Pages projects that still have many old deployments. Nothing was deleted. You can remove old deployments first (the live one is kept) — that is a separate step you confirm on its own.",
     );
+  if (input.kind === "pages" && cfHasDomains(reply))
+    return fail("needs_domains", domainsMessage(pagesCustomDomains(ready.project)));
   if (reply.status === 401)
     return fail(
       "unauthorized",
@@ -470,6 +498,49 @@ export async function deleteCloudflareResource(
       (code ? " / code " + code : "") +
       "). Nothing was deleted.",
   );
+}
+
+/**
+ * Separate, explicitly confirmed step: detaches the custom domains of a Pages
+ * project so Cloudflare allows deleting it. DNS records in the zone are not
+ * touched and the project itself is never deleted here.
+ */
+export async function detachPagesCustomDomains(
+  input: { accountId: string; name: string },
+  env: Env = process.env,
+  f: FetchLike = fetch,
+): Promise<CleanupOutcome> {
+  const target: CfTarget = { ...input, kind: "pages" };
+  const ready = await cfPrepare(target, env, f);
+  if ("ok" in ready) return ready;
+  const domains = pagesCustomDomains(ready.project).slice(0, DOMAIN_BATCH);
+  if (!domains.length)
+    return {
+      ok: true, removed: 0, failed: 0, kept: 0, more: false,
+      message: "This Pages project has no custom domains attached. You can delete it now.",
+    };
+  let removed = 0;
+  let failed = 0;
+  const failedNames: string[] = [];
+  for (const domain of domains) {
+    const r = await send(
+      f, "DELETE",
+      CF_API + cfPaths(target).base + "/domains/" + encodeURIComponent(domain),
+      cfHeaders(ready.token),
+    );
+    if (cfOk(r) || r.status === 404) removed++;
+    else { failed++; failedNames.push(domain); }
+    if (r.status === 429) break;
+  }
+  const left = pagesCustomDomains(ready.project).length - removed;
+  return {
+    ok: true, removed, failed, kept: Math.max(0, left), more: left > 0,
+    message:
+      "Detached " + removed + " custom domain" + (removed === 1 ? "" : "s") +
+      (failed ? "; " + failed + " could not be detached (" + failedNames.join(", ") + ")" : "") +
+      ". DNS records in your zones were not changed — remove leftover CNAME records in Cloudflare DNS if you no longer need them." +
+      (left > 0 ? " Some are still attached; press again." : " You can now delete the project."),
+  };
 }
 
 /**

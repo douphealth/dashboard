@@ -1,3 +1,5 @@
+import { useCloudflareUsage } from "@/lib/cloudflareUsageClient";
+import { compactNumber } from "@/lib/cloudflareUsage";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -190,6 +192,14 @@ export default function CloudflareDeploymentsPanel({
   onRefresh: () => void;
 }) {
   const [prefs, setPrefs] = useState<CfPrefs>(CF_PREFS_DEFAULT);
+  const usage = useCloudflareUsage(Boolean(inventory?.rows.length)).report;
+  const usageFor = useCallback(
+    (row: CloudflareDeploymentRow) =>
+      row.kind === "worker"
+        ? usage?.accounts.find((a) => a.accountId === row.accountId)?.scripts[row.name] ?? null
+        : null,
+    [usage],
+  );
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<PortfolioPageSize>(50);
@@ -919,6 +929,34 @@ export default function CloudflareDeploymentsPanel({
                               {row.kind === "worker" && row.routes.length
                                 ? " · " + row.routes.length + " route(s)"
                                 : ""}
+                              {(() => {
+                                const u = usageFor(row);
+                                return u
+                                  ? " · " +
+                                      compactNumber(u.requests) +
+                                      " req · " +
+                                      compactNumber(u.cpuMs) +
+                                      " ms CPU"
+                                  : "";
+                              })()}
+                            </p>
+                          )}
+                          {row.domains.length > 0 && (
+                            <p
+                              className="mt-0.5 flex min-w-0 items-center gap-1 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                              title={
+                                "Custom domains: " +
+                                row.domains.join(", ") +
+                                (row.kind === "pages"
+                                  ? " — must be detached before this project can be deleted"
+                                  : "")
+                              }
+                            >
+                              <Globe size={10} className="shrink-0" aria-hidden="true" />
+                              <span className="truncate">
+                                {row.domains.length} custom domain
+                                {row.domains.length === 1 ? "" : "s"}: {row.domains.join(", ")}
+                              </span>
                             </p>
                           )}
                         </div>

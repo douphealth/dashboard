@@ -32,6 +32,7 @@ import {
   downloadIntelligenceCsv,
 } from "@/components/controlcenter/IntelligenceWorkspace";
 import { isRecentIso } from "@/lib/intelligenceQuality";
+import { EVIDENCE_LABEL, isNewSince, markVisit, readLastVisit } from "@/lib/mentionsVisit";
 import { CCHeader, EmptyState, Panel, StreamRow, relTime } from "@/components/controlcenter/ui";
 
 const TYPES: { id: WatchTermType; label: string; hint: string }[] = [
@@ -80,6 +81,23 @@ export default function MentionsPage() {
   const [tab, setTab] = useState<"coverage" | "rules" | "report">("coverage");
   const [publicationDays, setPublicationDays] = useState(0);
   const [sort, setSort] = useState<"newest" | "confidence">("newest");
+  const [evidence, setEvidence] = useState("all");
+  const [onlyNew, setOnlyNew] = useState(false);
+  const [since, setSince] = useState<number | null>(null);
+  // Remember the previous visit once per open; the new marker is saved when leaving.
+  const sinceRead = useRef(false);
+  useEffect(() => {
+    if (!sinceRead.current) {
+      sinceRead.current = true;
+      setSince(readLastVisit());
+    }
+    const save = () => markVisit();
+    window.addEventListener("pagehide", save);
+    return () => {
+      window.removeEventListener("pagehide", save);
+      save();
+    };
+  }, []);
   const [ruleQuery, setRuleQuery] = useState("");
   const [rulePending, setRulePending] = useState("");
   const ruleLock = useRef(false);
@@ -116,6 +134,8 @@ export default function MentionsPage() {
           ),
       )
       .filter((item) => confidence === "all" || item.confidence === confidence)
+      .filter((item) => evidence === "all" || (item.evidenceType || "unknown") === evidence)
+      .filter((item) => !onlyNew || isNewSince(item.discoveredAt, since))
       .filter(
         (item) =>
           !publicationDays ||
@@ -146,7 +166,19 @@ export default function MentionsPage() {
     streamById,
     publicationDays,
     sort,
+    evidence,
+    onlyNew,
+    since,
   ]);
+  const newCount = useMemo(
+    () => externalMentions.filter((i) => i.status === "active" && isNewSince(i.discoveredAt, since)).length,
+    [externalMentions, since],
+  );
+  const evidenceCounts = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const i of externalMentions) if (i.status === "active") m.set(i.evidenceType || "unknown", (m.get(i.evidenceType || "unknown") ?? 0) + 1);
+    return [...m].sort((a, b) => b[1] - a[1]);
+  }, [externalMentions]);
 
   const highConfidence = externalMentions.filter(
     (item) =>
@@ -195,7 +227,7 @@ export default function MentionsPage() {
 
   useEffect(() => {
     setVisibleCount(40);
-  }, [search, confidence, watchFilter, showArchived, publicationDays, sort]);
+  }, [search, confidence, watchFilter, showArchived, publicationDays, sort, evidence, onlyNew]);
 
   const addTerm = async () => {
     if (ruleLock.current) return;
@@ -321,6 +353,8 @@ export default function MentionsPage() {
     setWatchFilter("all");
     setShowArchived(false);
     setPublicationDays(0);
+    setEvidence("all");
+    setOnlyNew(false);
   };
 
   return (
@@ -482,6 +516,29 @@ export default function MentionsPage() {
               <option value={90}>Published · 90 days</option>
             </select>
             <select
+              aria-label="Filter by source type"
+              className="intel-select"
+              value={evidence}
+              onChange={(event) => setEvidence(event.target.value)}
+            >
+              <option value="all">All source types</option>
+              {evidenceCounts.map(([k, n]) => (
+                <option key={k} value={k}>
+                  {(EVIDENCE_LABEL[k] ?? (k === "unknown" ? "Source not recorded" : k)) + " · " + n}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              aria-pressed={onlyNew}
+              onClick={() => setOnlyNew((v) => !v)}
+              disabled={!since}
+              title={since ? `Found after ${new Date(since).toLocaleString()}` : "Available from your next visit"}
+              className={onlyNew ? "btn-primary" : "btn-secondary"}
+            >
+              New since last visit · {newCount}
+            </button>
+            <select
               aria-label="Sort mentions"
               className="intel-select"
               value={sort}
@@ -512,6 +569,8 @@ export default function MentionsPage() {
               confidence !== "all" ||
               watchFilter !== "all" ||
               showArchived ||
+              evidence !== "all" ||
+              onlyNew ||
               publicationDays !== 0) && (
               <button type="button" className="intel-link-button" onClick={resetView}>
                 Reset filters
@@ -538,7 +597,7 @@ export default function MentionsPage() {
           {mentions.length ? (
             <div className="grid gap-3">
               {mentions.slice(0, visibleCount).map((item) => (
-                <StreamRow key={item.id} item={item} />
+                <StreamRow key={item.id} item={item} isNew={isNewSince(item.discoveredAt, since)} />
               ))}
               {mentions.length > visibleCount && (
                 <button

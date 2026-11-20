@@ -31,6 +31,7 @@ import { HealthTile, TileRow, ctl, ctlPrimary } from "@/components/console/Conso
 import { useNavigationStore } from "@/stores/navigationStore";
 import OwnerUnlock from "@/components/OwnerUnlock";
 import CloudflareBrief from "@/components/console/CloudflareBrief";
+import CloudflareUsagePanel from "@/components/controlcenter/CloudflareUsagePanel";
 
 type Shortcut = { label: string; url: string; icon: typeof Cloud; desc: string };
 /** Account-level destinations. Zone-level ones live on each zone row. */
@@ -281,6 +282,10 @@ export default function CloudflarePage() {
       )}
 
       <CloudflareBrief inventory={inventory} onGo={changeTab} />
+
+      <CloudflareUsagePanel
+        enabled={control?.status === "live" || control?.status === "partial"}
+      />
 
       <Tabs value={tab} onValueChange={changeTab}>
         <TabsList className="grid h-11 w-full grid-cols-4 rounded-xl sm:inline-grid sm:w-auto">

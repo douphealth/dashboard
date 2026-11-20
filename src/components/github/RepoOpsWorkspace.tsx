@@ -1,3 +1,4 @@
+import { repoPurpose, type RepoRole } from "@/lib/repoPurpose";
 import { onPrivateSnapshotsCleared, readSnapshot, writeSnapshot } from "@/lib/snapshotCache";
 import {
   filterDeleted,
@@ -191,6 +192,17 @@ function loadOwned(force = false): Promise<GitHubPrivateInventory> {
   return ownedInflight;
 }
 
+const PURPOSE_CLS: Record<RepoRole, string> = {
+  serving: "bg-success/15 text-success",
+  connected: "bg-warning/15 text-warning",
+  website: "bg-sky-500/15 text-sky-700 dark:text-sky-300",
+  active: "bg-primary/15 text-primary",
+  archived: "bg-muted text-muted-foreground",
+  dormant: "bg-muted text-foreground/80",
+  candidate: "bg-destructive/15 text-destructive",
+  unknown: "bg-muted text-muted-foreground",
+};
+
 const QUICK_VIEWS: Array<{ id: RepoQuick; label: string }> = [
   { id: "all", label: "All repositories" },
   { id: "attention", label: "Needs action" },
@@ -204,6 +216,7 @@ const QUICK_VIEWS: Array<{ id: RepoQuick; label: string }> = [
   { id: "unplanned", label: "No plan yet" },
   { id: "forks", label: "Forks" },
   { id: "archived", label: "Archived" },
+  { id: "cleanup", label: "Cleanup candidates" },
 ];
 
 const DEPLOY_UI: Record<
@@ -382,7 +395,7 @@ export default function RepoOpsWorkspace({
     [all, prefs.owner],
   );
   const quick: RepoQuick =
-    !cfComplete && (prefs.quick === "undeployed" || prefs.quick === "failing")
+    !cfComplete && (prefs.quick === "undeployed" || prefs.quick === "failing" || prefs.quick === "cleanup")
       ? "all"
       : prefs.quick;
   const effectivePrefs = quick === prefs.quick ? prefs : { ...prefs, quick };
@@ -1176,6 +1189,31 @@ export default function RepoOpsWorkspace({
                               : "No description")}
                         </p>
                       )}
+                      {!compact &&
+                        (() => {
+                          const purpose = repoPurpose(row, cfComplete);
+                          return (
+                            <p
+                              className="mt-0.5 flex min-w-0 items-start gap-1.5 text-[11px]"
+                              title={purpose.detail + " " + purpose.advice}
+                            >
+                              <span
+                                className={
+                                  "shrink-0 rounded-full px-1.5 py-px text-[10px] font-bold " +
+                                  PURPOSE_CLS[purpose.role]
+                                }
+                              >
+                                {purpose.label}
+                              </span>
+                              <span className="line-clamp-2 min-w-0 text-muted-foreground">
+                                {purpose.detail}{" "}
+                                <span className="font-medium text-foreground/80">
+                                  {purpose.advice}
+                                </span>
+                              </span>
+                            </p>
+                          );
+                        })()}
                       {!compact && row.plan.pendingSummary?.trim() && (
                         <p
                           className="mt-0.5 truncate text-[11px] font-medium text-primary"
@@ -1234,7 +1272,7 @@ export default function RepoOpsWorkspace({
                           {cf.loading && !cfKnown
                             ? "Checking Cloudflare…"
                             : cfComplete
-                              ? "Not on Cloudflare"
+                              ? "Not deployed on your Cloudflare"
                               : "Unknown"}
                         </span>
                       )}

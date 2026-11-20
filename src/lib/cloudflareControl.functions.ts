@@ -10,6 +10,8 @@ import {
   deployTokenFor,
   type CloudflareInventory,
 } from "@/lib/cloudflareInventory.server";
+import { collectCloudflareUsage } from "@/lib/cloudflareUsage.server";
+import type { CloudflareUsageReport } from "@/lib/cloudflareUsage";
 import { readCloudflareRuntimeEnv } from "@/lib/cloudflareRuntimeEnv.server";
 import type { CloudflareControlSnapshot, CloudflareManifest } from "@/lib/cloudflareControlState";
 
@@ -129,4 +131,15 @@ export const getCloudflareInventoryPart = createServerFn({ method: "POST" })
     const denied = await authorize(environment);
     if (denied) throw new Error(denied.message || "Cloudflare Access denied");
     return await collectCloudflareInventory(environment, data);
+  });
+
+/** Workers usage (requests, CPU time) for the current billing period, per account. */
+export const getCloudflareUsage = createServerFn({ method: "POST" })
+  .inputValidator((data) => z.object({ force: z.boolean().optional() }).parse(data ?? {}))
+  .handler(async ({ data }): Promise<CloudflareUsageReport> => {
+    setResponseHeader("Cache-Control", "private, no-store");
+    const environment = await readCloudflareRuntimeEnv();
+    const denied = await authorize(environment);
+    if (denied) throw new Error(denied.message || "Cloudflare Access denied");
+    return await collectCloudflareUsage(environment, Boolean(data.force));
   });

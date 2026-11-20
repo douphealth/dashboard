@@ -10,11 +10,34 @@ export type SearchStory = {
 };
 const strength = (story: SearchStory) => story.evidenceLevel === "high" ? 2 : story.evidenceLevel === "medium" ? 1 : 0;
 
+/** Normalised headline + publisher + day; null when too short to be a safe identity. */
+export function titleKey(story: SearchStory): string | null {
+  const title = story.title
+    .toLowerCase()
+    .replace(/\s[-|–—]\s[^-|–—]{2,60}$/, "")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+  if (title.length < 25) return null;
+  const day = story.publishedAt ? story.publishedAt.slice(0, 10) : "";
+  const source = (story.source || "").toLowerCase().trim();
+  return title + "|" + source + "|" + day;
+}
+
 /** Article identity, provenance and topic relevance are independent signals. */
 export function mergeResearchStories(stories: SearchStory[]): SearchStory[] {
   const merged = new Map<string, SearchStory>();
+  const titleIndex = new Map<string, string>();
   for (const story of stories) {
-    const key = canonicalWebUrl(story.url);
+    // Invalid or future publish dates are not credible evidence; undated items are kept.
+    if (story.publishedAt) {
+      const published = Date.parse(story.publishedAt);
+      if (!Number.isFinite(published) || published > Date.now() + 300_000) continue;
+    }
+    const urlKey = canonicalWebUrl(story.url);
+    // Syndicated copies of one story (same headline, same publisher, same day) merge too.
+    const tKey = titleKey(story);
+    const key = merged.has(urlKey) ? urlKey : (tKey && titleIndex.get(tKey)) || urlKey;
+    if (tKey && !titleIndex.has(tKey)) titleIndex.set(tKey, key);
     const existing = merged.get(key);
     if (!existing) { merged.set(key, { ...story }); continue; }
     const stronger = strength(story) > strength(existing) ? story : existing;
