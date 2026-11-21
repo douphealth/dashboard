@@ -1,5 +1,8 @@
 /**
- * Google Search Console (service account) + Bing Webmaster read-only collector.
+ * Google Search Console + Bing Webmaster read-only collector.
+ * Sources: the GSC service account and Bing API key, plus the owner's signed-in
+ * Google/Bing accounts through the connector gateway (sites the service
+ * account cannot see). Each host is queried once, from one property.
  * Results are cached per isolate for 30 minutes to keep API quota low.
  */
 import type { SearchPerformance, SiteSearch, EngineSearch, DailyPoint, RankRow } from "@/lib/searchPerformance";
@@ -44,10 +47,60 @@ function totals(points: DailyPoint[]) {
   return { clicks, impressions, ctr: impressions ? clicks / impressions : 0, position: impressions && posW ? posW / impressions : null };
 }
 
-async function gscSite(token: string, siteUrl: string, start: string, end: string, prevStart: string, prevEnd: string): Promise<EngineSearch> {
+/** Where Search Console requests go and with which headers. */
+type GscApi = { base: string; headers: Record<string, string> };
+/** Bing Webmaster JSON API: direct with an API key, or through the gateway. */
+type BingApi = { url: (method: string, params: Record<string, string>) => string; headers: Record<string, string> };
+
+const GATEWAY = "https://connector-gateway.lovable.dev";
+
+export function gscSources(env: Env, saToken: string | null): GscApi[] {
+  const out: GscApi[] = [];
+  if (saToken) out.push({ base: "https://www.googleapis.com", headers: { Authorization: `Bearer ${saToken}` } });
+  if (env.LOVABLE_API_KEY && env.GOOGLE_SEARCH_CONSOLE_API_KEY)
+    out.push({
+      base: `${GATEWAY}/google_search_console`,
+      headers: { Authorization: `Bearer ${env.LOVABLE_API_KEY}`, "X-Connection-Api-Key": env.GOOGLE_SEARCH_CONSOLE_API_KEY },
+    });
+  return out;
+}
+
+export function bingSources(env: Env): BingApi[] {
+  const out: BingApi[] = [];
+  // One direct API key per Bing account; duplicates are skipped.
+  const keys = [...new Set([env.BING_WEBMASTER_API_KEY, env.BING_WEBMASTER_API_KEY_2].map((k) => k?.trim()).filter((k): k is string => Boolean(k)))];
+  for (const key of keys)
+    out.push({
+      url: (m, p) => `https://ssl.bing.com/webmaster/api.svc/json/${m}?${new URLSearchParams({ apikey: key, ...p })}`,
+      headers: { Accept: "application/json" },
+    });
+  if (env.LOVABLE_API_KEY && env.BING_WEBMASTER_TOOLS_API_KEY)
+    out.push({
+      url: (m, p) => `${GATEWAY}/bing_webmaster_tools/${m}${Object.keys(p).length ? `?${new URLSearchParams(p)}` : ""}`,
+      headers: { Accept: "application/json", Authorization: `Bearer ${env.LOVABLE_API_KEY}`, "X-Connection-Api-Key": env.BING_WEBMASTER_TOOLS_API_KEY },
+    });
+  return out;
+}
+
+/**
+ * One property per host across every source. Domain properties cover every
+ * subdomain and protocol, so they win; otherwise the earlier source wins.
+ */
+export function pickProperties<T>(lists: { source: T; urls: string[] }[]): Map<string, { url: string; source: T }> {
+  const chosen = new Map<string, { url: string; source: T }>();
+  for (const { source, urls } of lists)
+    for (const url of urls) {
+      const h = hostOf(url);
+      const cur = chosen.get(h);
+      if (!cur || (url.startsWith("sc-domain:") && !cur.url.startsWith("sc-domain:"))) chosen.set(h, { url, source });
+    }
+  return chosen;
+}
+
+async function gscSite(api: GscApi, siteUrl: string, start: string, end: string, prevStart: string, prevEnd: string): Promise<EngineSearch> {
   const q = async (body: Record<string, unknown>) => {
-    const r = await fetch(`https://www.googleapis.com/webmasters/v3/sites/${encodeURIComponent(siteUrl)}/searchAnalytics/query`, {
-      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    const r = await fetch(`${api.base}/webmasters/v3/sites/${encodeURIComponent(siteUrl)}/searchAnalytics/query`, {
+      method: "POST", headers: { ...api.headers, "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
     if (!r.ok) throw new Error(`Search Console ${r.status}`);
     return ((await r.json()) as { rows?: { keys?: string[]; clicks: number; impressions: number; ctr: number; position: number }[] }).rows ?? [];
@@ -70,9 +123,14 @@ async function gscSite(token: string, siteUrl: string, start: string, end: strin
 
 const bingDate = (v: string) => { const m = /\/Date\((\d+)/.exec(v); return m ? new Date(Number(m[1])) : new Date(v); };
 
-async function bingSite(key: string, siteUrl: string, start: Date, prevStart: Date, end: Date): Promise<EngineSearch & { crawl: SiteSearch["crawl"] }> {
+async function bingSite(api: BingApi, siteUrl: string, start: Date, prevStart: Date, end: Date): Promise<EngineSearch & { crawl: SiteSearch["crawl"] }> {
   const get = async <T,>(path: string) => {
-    const r = await fetch(`https://ssl.bing.com/webmaster/api.svc/json/${path}?apikey=${encodeURIComponent(key)}&siteUrl=${encodeURIComponent(siteUrl)}`);
+    // Bing answers bursts with 400/429 throttling; retry briefly before giving up.
+    let r = await fetch(api.url(path, { siteUrl }), { headers: api.headers });
+    for (let attempt = 1; attempt < 3 && (r.status === 400 || r.status === 429 || r.status >= 500); attempt++) {
+      await new Promise((ok) => setTimeout(ok, 700 * attempt + Math.random() * 400));
+      r = await fetch(api.url(path, { siteUrl }), { headers: api.headers });
+    }
     if (!r.ok) throw new Error(`Bing ${r.status}`);
     return ((await r.json()) as { d?: T[] }).d ?? [];
   };
@@ -114,43 +172,50 @@ export async function collectSearchPerformance(env: Env, days: number): Promise<
   };
   const errors: string[] = [];
 
-  const gscJson = env.GSC_SERVICE_ACCOUNT_JSON;
   const googleTask = (async () => {
-    if (!gscJson) { errors.push("Google Search Console is not connected"); return; }
-    const token = await googleToken(gscJson);
-    const r = await fetch("https://www.googleapis.com/webmasters/v3/sites", { headers: { Authorization: `Bearer ${token}` } });
-    if (!r.ok) throw new Error(`Search Console sites ${r.status}`);
-    const list = (((await r.json()) as { siteEntry?: { siteUrl: string; permissionLevel: string }[] }).siteEntry ?? [])
-      .filter((s) => s.permissionLevel !== "siteUnverifiedUser");
-    // One property per host: Domain properties cover every subdomain and protocol, so prefer them.
-    const chosen = new Map<string, string>();
-    for (const s of list) {
-      const h = hostOf(s.siteUrl);
-      if (!chosen.has(h) || s.siteUrl.startsWith("sc-domain:")) chosen.set(h, s.siteUrl);
+    let saToken: string | null = null;
+    if (env.GSC_SERVICE_ACCOUNT_JSON) {
+      try { saToken = await googleToken(env.GSC_SERVICE_ACCOUNT_JSON); }
+      catch (e) { errors.push(`Google: ${(e as Error).message}`); }
     }
-    await Promise.all([...chosen].map(async ([h, url]) => {
-      try { const g = await gscSite(token, url, iso(start), iso(end), iso(prevStart), iso(prevEnd)); Object.assign(site(h), { google: { ...g, property: url } }); }
+    const sources = gscSources(env, saToken);
+    if (!sources.length) { errors.push("Google Search Console is not connected"); return; }
+    const lists = await Promise.all(sources.map(async (api, i) => {
+      try {
+        const r = await fetch(`${api.base}/webmasters/v3/sites`, { headers: api.headers });
+        if (!r.ok) throw new Error(`Search Console sites ${r.status}${i ? " (signed-in Google account)" : ""}`);
+        const urls = (((await r.json()) as { siteEntry?: { siteUrl: string; permissionLevel: string }[] }).siteEntry ?? [])
+          .filter((s) => s.permissionLevel !== "siteUnverifiedUser").map((s) => s.siteUrl);
+        return { source: api, urls };
+      } catch (e) { errors.push(`Google: ${(e as Error).message}`); return { source: api, urls: [] }; }
+    }));
+    await Promise.all([...pickProperties(lists)].map(async ([h, { url, source }]) => {
+      try { const g = await gscSite(source, url, iso(start), iso(end), iso(prevStart), iso(prevEnd)); Object.assign(site(h), { google: { ...g, property: url } }); }
       catch (e) { site(h).errors.push(`Google: ${(e as Error).message}`); }
     }));
   })().catch((e) => errors.push(`Google: ${(e as Error).message}`));
 
-  const bingKey = env.BING_WEBMASTER_API_KEY;
   const bingTask = (async () => {
-    if (!bingKey) { errors.push("Bing Webmaster is not connected"); return; }
-    let r: Response | undefined;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      r = await fetch(`https://ssl.bing.com/webmaster/api.svc/json/GetUserSites?apikey=${encodeURIComponent(bingKey.trim())}`, { headers: { Accept: "application/json" } });
-      if (r.ok || (r.status < 500 && r.status !== 400 && r.status !== 429)) break;
-      await new Promise((ok) => setTimeout(ok, 800 * (attempt + 1)));
-    }
-    if (!r || !r.ok) {
-      const detail = r ? ((await r.text().catch(() => "")).match(/"Message":"([^"]{1,140})/)?.[1] ?? "") : "";
-      throw new Error(`Bing sites ${r?.status ?? "unreachable"}${detail ? ` – ${detail}` : " – Bing is temporarily refusing requests; try Refresh in a minute"}`);
-    }
-    const list = (((await r.json()) as { d?: { Url: string; IsVerified: boolean }[] }).d ?? []).filter((s) => s.IsVerified);
-    await Promise.all(list.map(async (s) => {
-      const h = hostOf(s.Url);
-      try { const { crawl, ...b } = await bingSite(bingKey, s.Url, start, prevStart, end); Object.assign(site(h), { bing: { ...b, property: s.Url }, crawl }); }
+    const sources = bingSources(env);
+    if (!sources.length) { errors.push("Bing Webmaster is not connected"); return; }
+    const lists = await Promise.all(sources.map(async (api, i) => {
+      try {
+        let r: Response | undefined;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          r = await fetch(api.url("GetUserSites", {}), { headers: api.headers });
+          if (r.ok || (r.status < 500 && r.status !== 400 && r.status !== 429)) break;
+          await new Promise((ok) => setTimeout(ok, 800 * (attempt + 1)));
+        }
+        if (!r || !r.ok) {
+          const detail = r ? ((await r.text().catch(() => "")).match(/"Message":"([^"]{1,140})/)?.[1] ?? "") : "";
+          throw new Error(`Bing sites ${r?.status ?? "unreachable"}${i ? " (signed-in Bing account)" : ""}${detail ? ` – ${detail}` : " – Bing is temporarily refusing requests; try Refresh in a minute"}`);
+        }
+        const urls = (((await r.json()) as { d?: { Url: string; IsVerified: boolean }[] }).d ?? []).filter((s) => s.IsVerified).map((s) => s.Url);
+        return { source: api, urls };
+      } catch (e) { errors.push(`Bing: ${(e as Error).message}`); return { source: api, urls: [] }; }
+    }));
+    await Promise.all([...pickProperties(lists)].map(async ([h, { url, source }]) => {
+      try { const { crawl, ...b } = await bingSite(source, url, start, prevStart, end); Object.assign(site(h), { bing: { ...b, property: url }, crawl }); }
       catch (e) { site(h).errors.push(`Bing: ${(e as Error).message}`); }
     }));
   })().catch((e) => errors.push(`Bing: ${(e as Error).message}`));

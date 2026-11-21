@@ -39,6 +39,11 @@ const KEYS = [
   // Morning briefing email: scheduler secret and the Google app secret for offline access.
   "DIGEST_CRON_SECRET",
   "GOOGLE_OAUTH_CLIENT_SECRET",
+  // Search data from the owner's signed-in Google/Bing accounts and a second Bing account key.
+  "LOVABLE_API_KEY",
+  "GOOGLE_SEARCH_CONSOLE_API_KEY",
+  "BING_WEBMASTER_TOOLS_API_KEY",
+  "BING_WEBMASTER_API_KEY_2",
 ] as const;
 type CloudflareRuntimeEnv = Record<string, string | undefined>;
 

@@ -1,3 +1,9 @@
+## All websites + search data for new sites (Nov 21)
+- [x] Add the 13 missing domains (11 new Cloudflare sites, outdoormisting.com, webmarketingbooks.com) to the Websites list without touching saved sites
+- [x] Google Search Console + Bing data for the new sites via the owner's signed-in accounts (all 22 sites load, no errors)
+- [x] Second Bing account key (papalexios001) saved and verified: 11 new sites, all 22 sites have Bing data without the sign-in connection
+- [ ] Push to douphealth/mission-control-21072026 main and copy the new keys (second Bing key, Google sign-in connection) to the live site — waits on the owner saying push
+
 ## Cloudflare/GitHub/websites/research management (Nov 20)
 - [x] Cloudflare: show custom domains per project; detect code 8000028 and add separate confirmed "detach custom domains" step before delete
 - [x] Cloudflare: billing-period usage meters (CPU time, requests, today, est. extra cost, heaviest Workers) + per-Worker usage on rows
