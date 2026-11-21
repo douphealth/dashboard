@@ -76,3 +76,27 @@ export function exportRegistryCsv(rows:RegistryRow[]):string{
     ...rows.map(r=>[r.app,r.productionUrl,r.repoUrl,r.cloudflareUrl,r.account,r.priority,r.nextAction,r.linkSource])]
     .map(row=>row.map(safe).join(",")).join("\r\n");
 }
+
+/** A project shown once even when the same name exists in several GitHub accounts or Cloudflare. */
+export type RegistryGroup = RegistryRow & { copies: RegistryRow[] };
+const groupName=(s:string)=>s.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"");
+const priorityOrder:Record<string,number>={critical:0,high:1,medium:2,low:3};
+const primaryScore=(r:RegistryRow)=>(r.appRecord?8:0)+(r.linkSource==="explicit"?4:0)+(r.productionUrl?2:0)+(r.repoUrl?1:0);
+/**
+ * Groups registry rows that carry the same project name (e.g. a repo copied to
+ * several accounts plus its Cloudflare project). Only identical names group;
+ * every copy stays visible inside the group, so nothing is hidden or inferred.
+ */
+export function groupRegistryRows(rows:RegistryRow[]):RegistryGroup[]{
+  const groups=new Map<string,RegistryRow[]>();
+  for(const row of rows){const k=groupName(row.app)||row.id;groups.set(k,[...(groups.get(k)||[]),row]);}
+  return [...groups.values()].map(copies=>{
+    const ordered=[...copies].sort((a,b)=>primaryScore(b)-primaryScore(a)||(b.liveRepo?.pushedAt||"").localeCompare(a.liveRepo?.pushedAt||"")||a.id.localeCompare(b.id));
+    const primary=ordered[0]!;
+    const first=(field:"productionUrl"|"repoUrl"|"cloudflareUrl"|"parentWebsite"|"nextAction")=>primary[field]||ordered.find(r=>r[field])?.[field]||"";
+    const priority=ordered.map(r=>r.priority).sort((a,b)=>(priorityOrder[a]??2)-(priorityOrder[b]??2))[0]||primary.priority;
+    const kind=primary.deployedKind!=="unknown"?primary.deployedKind:ordered.find(r=>r.deployedKind!=="unknown")?.deployedKind||"unknown";
+    return {...primary,productionUrl:first("productionUrl"),repoUrl:first("repoUrl"),cloudflareUrl:first("cloudflareUrl"),
+      parentWebsite:first("parentWebsite"),nextAction:first("nextAction"),priority,deployedKind:kind,copies:ordered};
+  }).sort((a,b)=>a.app.localeCompare(b.app));
+}

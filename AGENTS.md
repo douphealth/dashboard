@@ -63,3 +63,4 @@ use the editor.
 - Repo purpose verdicts (`src/lib/repoPurpose.ts`) use only observed evidence and never suggest cleanup while Cloudflare data is incomplete.
 - WordPress full checks settle each endpoint independently and report unreadable fields as unknown, never zero; plugin/comment changes require confirmation and WordPress's confirmed status.
 - WordPress public evidence (versions, redirects, SEO tags, robots, sitemap) comes from the owner-gated server probe in `src/lib/wpProbe.server.ts` (public hosts only, 15-min cache) because browser CORS hides it; plugin updates compare installed versions with WordPress.org, and unlisted plugins stay unknown, never up to date.
+- Apps & Funnels collapses saved app copies (`src/lib/buildProjectDedup.ts`) and same-name registry rows (`groupRegistryRows`) for display only; extra copies are removed only via the owner's "Merge duplicates" button, so cross-device seed copies never show twice and no data is silently deleted.

@@ -1,8 +1,13 @@
+## Apps & Funnels duplicates (Nov 21)
+- [x] Show each app/project once: same-name GitHub/Cloudflare rows grouped ("3 places, same name"), saved app copies collapsed for display
+- [x] Owner-only "Merge duplicates" button tidies extra saved copies across devices; no data silently deleted
+- [x] 261 rows -> 241 unique projects in preview; dedup tests pass
+
 ## All websites + search data for new sites (Nov 21)
 - [x] Add the 13 missing domains (11 new Cloudflare sites, outdoormisting.com, webmarketingbooks.com) to the Websites list without touching saved sites
 - [x] Google Search Console + Bing data for the new sites via the owner's signed-in accounts (all 22 sites load, no errors)
 - [x] Second Bing account key (papalexios001) saved and verified: 11 new sites, all 22 sites have Bing data without the sign-in connection
-- [ ] Push to douphealth/mission-control-21072026 main and copy the new keys (second Bing key, Google sign-in connection) to the live site — waits on the owner saying push
+- [x] Pushed to main as 8cf308b, new keys copied to the live site, deployed
 
 ## Cloudflare/GitHub/websites/research management (Nov 20)
 - [x] Cloudflare: show custom domains per project; detect code 8000028 and add separate confirmed "detach custom domains" step before delete

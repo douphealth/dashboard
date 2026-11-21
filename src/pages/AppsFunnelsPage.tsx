@@ -1,6 +1,6 @@
 import { db } from "@/lib/db";
 import { safeLibraryUrl } from "@/lib/libraryIntake";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   ArrowUpRight,
   Edit2,
@@ -19,7 +19,8 @@ import {
   Layers3,
 } from "lucide-react";
 import { APP_FUNNEL_CATALOG } from "@/lib/appPortfolio";
-import { useAddItem, useBuildProjects, useUpdateItem, useBulkAddItems } from "@/hooks/useTableData";
+import { useAddItem, useBuildProjects, useBuildProjectGroups, useUpdateItem, useBulkDeleteItems } from "@/hooks/useTableData";
+import { getGitHubRepoKey } from "@/lib/unifiedGitHubCatalog";
 import AssetRegistry from "@/components/github/AssetRegistry";
 import type { BuildProject } from "@/lib/db";
 import FormModal, {
@@ -41,11 +42,11 @@ const priorityRank: Record<string, number> = {
 export default function AppsFunnelsPage() {
   const buildProjects = useBuildProjects();
   const addItem = useAddItem();
-  const bulkAdd = useBulkAddItems();
   const saveLock = useRef(false);
   const [saving, setSaving] = useState(false);
   const updateItem = useUpdateItem();
-  const seeded = useRef(false);
+  const projectGroups = useBuildProjectGroups();
+  const bulkDelete = useBulkDeleteItems();
 
   const [search, setSearch] = useState("");
   const [priority, setPriority] = useState<"all" | "critical" | "high" | "medium" | "low">("all");
@@ -54,37 +55,48 @@ export default function AppsFunnelsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState<Omit<BuildProject, "id">>(APP_FUNNEL_CATALOG[0]);
 
-  useEffect(() => {
-    if (seeded.current) return;
-    seeded.current = true;
-    void (async () => {
-      const stored = await db.buildProjects.toArray();
-      const existing = new Set(stored.flatMap(item => [item.githubRepo?.toLowerCase(), item.name.toLowerCase()].filter(Boolean)));
-      const missing = APP_FUNNEL_CATALOG.filter(item => !existing.has(item.githubRepo.toLowerCase()) && !existing.has(item.name.toLowerCase()));
-      if (missing.length) await bulkAdd<BuildProject>("buildProjects", missing);
-    })().catch(() => { seeded.current = false; toast.error("Could not initialize Apps & Funnels. Existing records were preserved."); });
-  }, [bulkAdd]);
+  // Starter apps are seeded once at startup with stable IDs (workspaceBootstrap);
+  // seeding here too created extra copies with random IDs on every device.
+  const duplicateGroups = useMemo(() => projectGroups.filter((group) => group.duplicateIds.length), [projectGroups]);
+  const duplicateCount = duplicateGroups.reduce((sum, group) => sum + group.duplicateIds.length, 0);
+  const mergeDuplicates = async () => {
+    if (!duplicateCount || saveLock.current) return;
+    if (!window.confirm(`Merge ${duplicateCount} duplicate ${duplicateCount === 1 ? "copy" : "copies"} into ${duplicateGroups.length} ${duplicateGroups.length === 1 ? "app" : "apps"}? Details from every copy are kept on the remaining app.`)) return;
+    saveLock.current = true; setSaving(true);
+    try {
+      for (const group of duplicateGroups) {
+        const { id, ...merged } = group.project;
+        await updateItem<BuildProject>("buildProjects", id, merged);
+        await bulkDelete("buildProjects", group.duplicateIds);
+      }
+      toast.success(`Merged ${duplicateCount} duplicate ${duplicateCount === 1 ? "copy" : "copies"}`);
+    } catch (error) {
+      toast.error("Duplicates were not merged", { description: error instanceof Error ? error.message : "Please retry." });
+    } finally { saveLock.current = false; setSaving(false); }
+  };
 
   const portfolio = useMemo(() => {
     const localByRepo = new Map(
-      buildProjects
-        .filter((item) => item.githubRepo)
-        .map((item) => [item.githubRepo.toLowerCase(), item]),
+      buildProjects.flatMap((item) => {
+        const repo = getGitHubRepoKey(item.githubRepo);
+        return repo ? [[repo, item] as const] : [];
+      }),
     );
-    const localByName = new Map(buildProjects.map((item) => [item.name.toLowerCase(), item]));
+    const localByName = new Map(buildProjects.map((item) => [item.name.trim().toLowerCase(), item]));
 
     const matched = new Set<string>();
     const catalogRows = APP_FUNNEL_CATALOG.map((catalog) => {
       const local =
-        localByRepo.get(catalog.githubRepo.toLowerCase()) ??
-        localByName.get(catalog.name.toLowerCase());
+        localByRepo.get(getGitHubRepoKey(catalog.githubRepo) ?? "") ??
+        localByName.get(catalog.name.trim().toLowerCase());
+      if (local && matched.has(local.id)) return null;
       if (local) matched.add(local.id);
       return {
         ...(catalog as BuildProject),
         ...(local ?? {}),
         id: local?.id ?? `catalog-${catalog.name}`,
       } as BuildProject;
-    });
+    }).filter((row): row is BuildProject => row !== null);
     return [...catalogRows, ...buildProjects.filter(item => !matched.has(item.id))];
   }, [buildProjects]);
 
@@ -189,6 +201,17 @@ export default function AppsFunnelsPage() {
           ))}
         </div>
       </header>
+
+      {duplicateCount > 0 && (
+        <div className="flex flex-col gap-2 rounded-2xl border border-primary/20 bg-primary/5 px-4 py-3 text-sm sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-foreground">
+            <strong>{duplicateCount}</strong> extra saved {duplicateCount === 1 ? "copy" : "copies"} of {duplicateGroups.length} {duplicateGroups.length === 1 ? "app" : "apps"} found. Each app is shown once; merge to tidy the saved list on every device.
+          </p>
+          <button type="button" onClick={() => void mergeDuplicates()} disabled={saving} className="shrink-0 rounded-xl bg-primary px-3 py-2 text-xs font-bold text-primary-foreground disabled:opacity-60">
+            Merge duplicates
+          </button>
+        </div>
+      )}
 
       <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
         <div className="flex w-full items-center gap-2 rounded-xl bg-secondary px-3 py-2 lg:max-w-md">

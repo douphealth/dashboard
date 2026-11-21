@@ -1,3 +1,4 @@
+import { dedupeBuildProjects, groupBuildProjects, type BuildProjectGroup } from "@/lib/buildProjectDedup";
 // ─── Per-table live-query hooks ───────────────────────────────────────────────
 // Replaces consuming `useDashboard()` for data. Each hook subscribes ONLY to
 // its own Dexie table — components no longer re-render when unrelated tables
@@ -62,8 +63,11 @@ export const useTasks = () =>
 export const useTrashedTasks = () =>
   useLiveQuery(() => db.tasks.filter((t) => !!t.deletedAt).toArray(), []) ?? (EMPTY as Task[]);
 export const useRepos = () => useLiveQuery(() => db.repos.toArray(), []) ?? (EMPTY as GitHubRepo[]);
+/** One row per app: copies saved on several devices are collapsed for display (nothing is deleted). */
 export const useBuildProjects = () =>
-  useLiveQuery(() => db.buildProjects.toArray(), []) ?? (EMPTY as BuildProject[]);
+  useLiveQuery(async () => dedupeBuildProjects(await db.buildProjects.toArray()), []) ?? (EMPTY as BuildProject[]);
+export const useBuildProjectGroups = () =>
+  useLiveQuery(async () => groupBuildProjects(await db.buildProjects.toArray()), []) ?? (EMPTY as BuildProjectGroup[]);
 export const useLinks = () => useLiveQuery(() => db.links.toArray(), []) ?? (EMPTY as LinkItem[]);
 export const useNotes = () => useLiveQuery(() => db.notes.filter(note => note.kind !== "ai-prompt" && note.kind !== "family-schedule").toArray(), []) ?? (EMPTY as Note[]);
 export const useAIPrompts = () => useLiveQuery(() => db.notes.filter(note => note.kind === "ai-prompt").toArray(), []) ?? (EMPTY as Note[]);
