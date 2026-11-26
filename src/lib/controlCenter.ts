@@ -127,7 +127,7 @@ export async function persistCollectedItems(
     return added;
   });
   if (!fresh.length) return 0;
-  fresh.forEach((f) => markCloudRecordDirty("streamItems", f.id));
+  // The cloud-sync database hook already journals each added row.
   queueCloudPush();
   return fresh.length;
 }
@@ -157,7 +157,6 @@ async function aiRerank(kind: StreamKind, context?: string) {
         score: r.score || target.score,
         aiSummary: r.summary || undefined,
       });
-      markCloudRecordDirty("streamItems", r.id);
     }
     if (ranked.length) queueCloudPush();
   } catch {
