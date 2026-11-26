@@ -172,7 +172,16 @@ describe("queue totals never show a Publer failure as 0 (IN-5)", () => {
     expect(summary).toMatchObject({ queued: 2, lowerBound: false, empty: 1, unknown: 0, known: 3 });
   });
 
-  it("is a real zero when there are no Publer accounts", () => {
-    expect(publerQueueSummary([])).toMatchObject({ queued: 0, empty: 0, lowerBound: false });
+  it("has no queue to sum when there is no Publer roster (AUD-1)", () => {
+    // Publer failed, is not connected or has no accounts: there is no queue, so never "0 queued".
+    expect(publerQueueSummary([])).toMatchObject({ queued: null, empty: null, lowerBound: false });
+  });
+
+  it("is a lower bound when a workspace's account list could not be read", () => {
+    expect(publerQueueSummary([account(2)], { unreadWorkspaces: 1 })).toMatchObject({
+      queued: 2,
+      lowerBound: true,
+      empty: 0,
+    });
   });
 });
