@@ -133,8 +133,8 @@ const BRAND_CONNECTORS = new Set(["a", "an", "and", "for", "in", "of", "on", "or
 function isBrandWindow(source: string, window: PositionedToken[]): boolean {
   if (window.length === 1) return true;
   const separators = window.slice(1).map((token, index) => source.slice(window[index].end, token.start));
-  if (separators.every((separator) => /^[-‐‑]$/.test(separator))) return true;
-  if (!separators.every((separator) => /^[\s ]+$/.test(separator))) return false;
+  if (separators.every((separator) => /^[-\u2010\u2011]$/.test(separator))) return true;
+  if (!separators.every((separator) => /^[\s\u00a0]+$/.test(separator))) return false;
   return window.every(
     (token, index) => /^[\p{Lu}\p{N}]/u.test(token.raw) || (index > 0 && BRAND_CONNECTORS.has(token.lower)),
   );
