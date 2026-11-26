@@ -190,11 +190,24 @@ const TermSchema = z.object({
   negatives: z.array(z.string()).max(24).optional(),
   // Recall-only spoken names; never part of the rule identity.
   aliases: z.array(z.string().max(120)).max(4).optional(),
+  mutedHosts: z.array(z.string().max(253)).max(50).optional(),
+  // Client budget: false skips paid providers for this rule (server also clamps).
+  allowPaid: z.boolean().optional(),
 });
 
 export const collectMentions = createServerFn({ method: "POST" })
-  .inputValidator((d) => z.object({ terms: z.array(TermSchema).max(12) }).parse(d))
-  .handler(async ({ data }) => collectMentionCoverage(data.terms));
+  .inputValidator((d) =>
+    z
+      .object({
+        terms: z.array(TermSchema).max(12),
+        // Portfolio hosts: pages on these are owned, never external mentions.
+        ownedHosts: z.array(z.string().max(253)).max(100).optional(),
+      })
+      .parse(d),
+  )
+  .handler(async ({ data }) =>
+    collectMentionCoverage(data.terms, { ownedHosts: data.ownedHosts }),
+  );
 
 // ─── Audience metrics ─────────────────────────────────────────────────────────
 

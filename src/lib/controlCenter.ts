@@ -1,4 +1,10 @@
-import { coverageOutcome, isOwnedDomainCoverage } from "./intelligenceRunQuality";
+import {
+  coverageOutcome,
+  isMutedCoverage,
+  isOwnedDomainCoverage,
+  mapLimited,
+  mentionEvidenceType,
+} from "./intelligenceRunQuality";
 // Client-side orchestration for the Control Center collectors.
 // Deterministic ranking always works; AI reranking is a bonus layer.
 
@@ -243,46 +249,71 @@ async function collectIndustryOnce(useAi: boolean) {
 }
 
 let mentionFlight: Promise<Awaited<ReturnType<typeof collectMentionsOnce>>> | null = null;
-export function runMentionCollector(useAi = false) {
-  if (!mentionFlight) mentionFlight = collectMentionsOnce(useAi).finally(() => { mentionFlight = null; });
+/** `staleOnly` (auto-scan on open) re-checks only rules not checked in the last 6 hours. */
+export function runMentionCollector(useAi = false, options: { staleOnly?: boolean } = {}) {
+  if (!mentionFlight) mentionFlight = collectMentionsOnce(useAi, options).finally(() => { mentionFlight = null; });
   return mentionFlight;
 }
-async function collectMentionsOnce(_useAi: boolean) {
-  const terms = groupWatchTerms(await db.watchTerms.toArray()).filter(t => t.enabled);
-  const errors: string[] = [];
-  const results: Awaited<ReturnType<typeof collectMentions>>["results"] = [];
-  for (const batch of chunksOf(terms, 3)) {
-    try {
-      const response = await collectMentions({ data: { terms: batch.map(t => ({ id: t.id, term: t.term, type: t.type, anchors: t.anchors, negatives: t.negatives, aliases: t.aliases?.slice(0, 4) })) } });
-      results.push(...response.results);
-    } catch (error) {
-      for (const t of batch) results.push({ termId: t.id, term: t.term, items: [], checked: false,
-        candidates: 0, excludedOwned: 0, rejected: 0, partial: true, providers: [], fetchedAt: new Date().toISOString(), cached: false,
-        error: error instanceof Error ? error.message : "Coverage service unavailable" });
-    }
+const MENTION_STALE_MS = 6 * 3_600_000;
+const PAID_LOOKUP_INTERVAL_MS = 24 * 3_600_000;
+function siteHost(url: string): string {
+  try { return new URL(/^https?:\/\//i.test(url) ? url : `https://${url}`).hostname.toLowerCase().replace(/^www\./, ""); }
+  catch { return ""; }
+}
+async function collectMentionsOnce(_useAi: boolean, options: { staleOnly?: boolean } = {}) {
+  const startedAt = Date.now();
+  const enabled = groupWatchTerms(await db.watchTerms.toArray()).filter(t => t.enabled);
+  const terms = options.staleOnly
+    ? enabled.filter(t => !(startedAt - Date.parse(t.lastCheckedAt || "") <= MENTION_STALE_MS))
+    : enabled;
+  if (options.staleOnly && !terms.length) {
+    return { added: 0, errors: [] as string[], checked: 0, failed: 0, matched: 0, unverified: 0, total: 0, partial: false,
+      outcome: "complete" as ReturnType<typeof coverageOutcome>, details: [] };
   }
+  // Every portfolio site is owned: its pages are never external coverage.
+  const ownedHosts = [...new Set((await db.websites.toArray()).map(site => siteHost(site.url || "")).filter(Boolean))].slice(0, 100);
+  const lastPaid = (t: (typeof terms)[number]) =>
+    t.records.map(r => r.lastPaidAt || "").filter(Boolean).sort().at(-1);
+  // At most one paid lookup per rule per day, whichever isolate serves it.
+  const allowPaid = (t: (typeof terms)[number]) => !(startedAt - Date.parse(lastPaid(t) || "") < PAID_LOOKUP_INTERVAL_MS);
+  const errors: string[] = [];
+  type MentionResult = Awaited<ReturnType<typeof collectMentions>>["results"][number];
+  // Six rules per call, two calls at a time (the server runs three rules at once and
+  // limits each RSS host to two requests in flight).
+  const batches = await mapLimited(chunksOf(terms, 6), 2, async (batch): Promise<MentionResult[]> => {
+    try {
+      const response = await collectMentions({ data: { ownedHosts, terms: batch.map(t => ({ id: t.id, term: t.term, type: t.type,
+        anchors: t.anchors, negatives: t.negatives, aliases: t.aliases?.slice(0, 4), mutedHosts: t.mutedHosts?.slice(0, 50),
+        allowPaid: allowPaid(t) })) } });
+      return response.results;
+    } catch (error) {
+      return batch.map(t => ({ termId: t.id, term: t.term, items: [], checked: false,
+        candidates: 0, excludedOwned: 0, rejected: 0, unverified: 0, muted: 0, rejectedSamples: [], partial: true, providers: [],
+        fetchedAt: new Date().toISOString(), cached: false, cacheAgeMinutes: 0, paidUsed: false,
+        error: error instanceof Error ? error.message : "Coverage service unavailable" }));
+    }
+  });
+  const results = batches.flat();
   const now = new Date().toISOString();
   const payload: Omit<StreamItem, "id" | "kind" | "status" | "discoveredAt">[] = [];
   for (const result of results) {
     const watch = terms.find(t => t.id === result.termId);
     for (const id of watch?.memberIds || [result.termId]) {
       await db.watchTerms.update(id, { lastCheckedAt: now,
-        lastSuccessAt: result.checked ? result.fetchedAt : watch?.lastSuccessAt, lastError: result.error || undefined });
+        lastSuccessAt: result.checked ? result.fetchedAt : watch?.lastSuccessAt, lastError: result.error || undefined,
+        ...(result.paidUsed ? { lastPaidAt: now } : {}) });
       markCloudRecordDirty("watchTerms", id);
     }
     if (result.error) errors.push(`${result.term}: ${result.error}`);
     for (const item of result.items) payload.push({ ...item, source: item.source || "Publisher unavailable",
       sourceId: result.termId, matchedTerm: result.term, publishedAt: item.publishedAt || result.fetchedAt,
       dateBasis: item.publishedAt ? "published" : "discovered", score: localScore({ ...item, publishedAt: item.publishedAt || result.fetchedAt, dateBasis: item.publishedAt ? "published" : "discovered" }),
-      evidenceType: item.retrievalProviders?.length > 1 ? "multi-news"
-        : item.retrievalProviders?.includes("Google News RSS") ? "google-news"
-        : item.retrievalProviders?.includes("DataForSEO web search") ? "dataforseo"
-        : undefined });
+      evidenceType: mentionEvidenceType(item.retrievalProviders) });
   }
   const cutoff = Date.now() - 30 * 86_400_000;
   const stories = (await db.streamItems.where("kind").equals("industry").toArray()).filter(i => i.status === "active" && i.evidenceType === "direct-feed" && i.dateBasis === "published" && Date.parse(i.publishedAt) >= cutoff);
   for (const term of terms) for (const story of stories) {
-    if (isOwnedDomainCoverage(term, story)) continue;
+    if (isOwnedDomainCoverage(term, story, ownedHosts) || isMutedCoverage(story, term.mutedHosts)) continue;
     const identity = verifyMentionAgainstText(term, `${story.title} ${story.summary || ""}`, story.sourceUrl);
     if (!identity) continue;
     payload.push({ title: story.title, url: story.url, source: story.source, sourceUrl: story.sourceUrl,
@@ -292,14 +323,23 @@ async function collectMentionsOnce(_useAi: boolean) {
   }
   const added = await persistCollectedItems("mention", payload);
   const checked = results.filter(r => r.checked).length;
-  const matched = new Set(payload.map(i => `${i.sourceId}:${canonicalUrl(i.url)}`)).size;
+  const verified = payload.filter(i => i.confidence !== "low");
+  const matched = new Set(verified.map(i => `${i.sourceId}:${canonicalUrl(i.url)}`)).size;
+  const unverified = new Set(payload.filter(i => i.confidence === "low").map(i => `${i.sourceId}:${canonicalUrl(i.url)}`)).size;
   const failed = terms.length - checked;
   const outcome = coverageOutcome(terms.length, failed, matched);
   const partial = errors.length > 0 && checked > 0;
   await writeCollectorHealth("mentions", "Mentions", outcome === "not-configured" ? "not-configured" : outcome === "unavailable" ? "error" : partial || outcome === "partial" ? "stale" : "ok",
-    `${checked}/${terms.length} watch terms checked; ${matched} matching results; ${added} newly stored. Identity matching is not fact-checking.`, errors.join(" · ") || undefined);
+    `${checked}/${terms.length} watch terms checked; ${matched} matching results${unverified ? `; ${unverified} unverified search hits` : ""}; ${added} newly stored. Identity matching is not fact-checking.`, errors.join(" · ") || undefined);
+  const details = results.map(r => ({ termId: r.termId, term: r.term, checked: r.checked, matches: r.items.filter(i => i.confidence !== "low").length,
+    unverified: r.unverified ?? 0, candidates: r.candidates, excludedOwned: r.excludedOwned, rejected: r.rejected ?? 0,
+    rejectedSamples: r.rejectedSamples ?? [], muted: r.muted ?? 0, error: r.error, cached: r.cached,
+    cacheAgeMinutes: r.cacheAgeMinutes ?? 0, providers: r.providers }));
+  const report = { added, errors, checked, failed, matched, unverified, total: terms.length, partial, outcome, details };
+  // Scan details outlive this page visit: keep the last report on the health row.
+  await db.syncHealth.update("mentions", { report: JSON.stringify({ ...report, at: now, staleOnly: Boolean(options.staleOnly) }) });
   queueCloudPush();
-  return { added, errors, checked, failed, matched, total: terms.length, partial, outcome, details: results.map(r => ({ termId: r.termId, term: r.term, checked: r.checked, matches: r.items.length, candidates: r.candidates, excludedOwned: r.excludedOwned, error: r.error, cached: r.cached, providers: r.providers })) };
+  return report;
 }
 
 let audienceFlight: Promise<Awaited<ReturnType<typeof collectAudienceOnce>>> | null = null;

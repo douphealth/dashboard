@@ -54,6 +54,8 @@ export function selectIntelligence(input: {
 
   for (const item of input.stream) {
     if (item.status !== "active" || item.read) continue;
+    // Unverified search hits (identity not shown in the headline) are not briefing material.
+    if (item.kind === "mention" && item.confidence === "low") continue;
     const hay = tokens(`${item.title} ${item.summary ?? ""} ${item.aiSummary ?? ""}`);
     const matched: string[] = [];
 

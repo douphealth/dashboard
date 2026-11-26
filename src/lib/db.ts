@@ -630,7 +630,7 @@ export interface StreamItem {
   status: StreamStatus;
   matchedTerm?: string;
   matchedAnchors?: string[];
-  verification?: "exact-domain" | "exact-handle" | "anchored-name" | "exact-brand" | "topic-search" | "feed";
+  verification?: "exact-domain" | "exact-handle" | "anchored-name" | "exact-brand" | "topic-search" | "feed" | "search-only";
   verificationReason?: string;
   confidence?: "high" | "medium" | "low";
   corroborationCount?: number;
@@ -643,6 +643,8 @@ export interface StreamItem {
     | "bing-news"
     | "dataforseo"
     | "multi-news"
+    | "bing-web"
+    | "multi-provider"
     | "manual";
   read?: boolean;
 }
@@ -811,6 +813,8 @@ export interface SyncHealth {
   pending?: number;
   error?: string;
   detail?: string;
+  /** JSON of the collector's last detailed run report (Mentions scan details). */
+  report?: string;
 }
 
 // ─── Validation ledger ───────────────────────────────────────────────────────

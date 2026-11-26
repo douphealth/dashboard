@@ -1,4 +1,4 @@
-import { canonicalWebUrl } from "./intelligenceQuality";
+import { canonicalWebUrl, PUBLISHER_SUFFIX, publisherHost } from "./intelligenceQuality";
 
 export type SearchStory = {
   title: string; url: string; summary?: string; publishedAt?: string;
@@ -14,12 +14,13 @@ const strength = (story: SearchStory) => story.evidenceLevel === "high" ? 2 : st
 export function titleKey(story: SearchStory): string | null {
   const title = story.title
     .toLowerCase()
-    .replace(/\s[-|–—]\s[^-|–—]{2,60}$/, "")
+    .replace(PUBLISHER_SUFFIX, "")
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
   if (title.length < 25) return null;
   const day = story.publishedAt ? story.publishedAt.slice(0, 10) : "";
-  const source = (story.source || "").toLowerCase().trim();
+  // Providers label one publisher differently ("Example Daily" vs its host).
+  const source = (story.sourceUrl ? publisherHost({ sourceUrl: story.sourceUrl }) : "") || (story.source || "").toLowerCase().trim();
   return title + "|" + source + "|" + day;
 }
 

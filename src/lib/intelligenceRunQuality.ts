@@ -3,14 +3,49 @@ export function coverageOutcome(checked: number, failed: number, matches: number
   if (failed >= checked) return matches ? 'partial' : 'unavailable';
   return failed > 0 ? 'partial' : 'complete';
 }
-export function isOwnedDomainCoverage(term: { type: string; term: string }, item: { sourceUrl?: string; url: string }): boolean {
-  if (term.type !== 'domain') return false;
-  const domain = term.term.toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0];
+function bareHost(raw: string | undefined): string {
+  if (!raw) return '';
+  const value = raw.trim().toLowerCase();
+  try {
+    return new URL(/^[a-z][a-z0-9+.-]*:\/\//.test(value) ? value : `https://${value}`).hostname.replace(/^www\./, '').replace(/\.$/, '');
+  } catch { return ''; }
+}
+function hostWithin(host: string, roots: string[]): boolean {
+  return Boolean(host) && roots.some(root => root && (host === root || host.endsWith(`.${root}`)));
+}
+/**
+ * Owned coverage: the rule's own domain, or any portfolio host (or a subdomain
+ * of one) for every rule type. Sister-site pages are not external mentions.
+ */
+export function isOwnedDomainCoverage(term: { type: string; term: string }, item: { sourceUrl?: string; url: string }, ownedHosts: readonly string[] = []): boolean {
+  const roots = ownedHosts.map(bareHost).filter(Boolean);
+  if (term.type === 'domain') roots.push(term.term.toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0]);
+  if (!roots.length) return false;
   return [item.sourceUrl, item.url].some(raw => {
     if (!raw) return false;
-    try { const host = new URL(raw).hostname.toLowerCase().replace(/^www\./, ''); return host === domain || host.endsWith(`.${domain}`); }
+    try { return hostWithin(new URL(raw).hostname.toLowerCase().replace(/^www\./, ''), roots); }
     catch { return false; }
   });
+}
+/** Publisher hosts the owner muted for a rule (compared on the publisher and article hosts). */
+export function isMutedCoverage(item: { sourceUrl?: string; url: string }, mutedHosts: readonly string[] = []): boolean {
+  const roots = mutedHosts.map(bareHost).filter(Boolean);
+  if (!roots.length) return false;
+  return [item.sourceUrl, item.url].some(raw => {
+    const host = bareHost(raw);
+    return host !== 'news.google.com' && host !== 'bing.com' && hostWithin(host, roots);
+  });
+}
+const PROVIDER_EVIDENCE: Record<string, 'google-news' | 'bing-web' | 'dataforseo'> = {
+  'Google News RSS': 'google-news',
+  'Bing web RSS': 'bing-web',
+  'DataForSEO web search': 'dataforseo',
+};
+/** Evidence label for a mention row from the providers that returned it. */
+export function mentionEvidenceType(providers: readonly string[] = []): 'google-news' | 'bing-web' | 'dataforseo' | 'multi-provider' | undefined {
+  const known = [...new Set(providers)];
+  if (known.length > 1) return 'multi-provider';
+  return known.length ? PROVIDER_EVIDENCE[known[0]] : undefined;
 }
 export async function mapLimited<T, R>(items: readonly T[], concurrency: number, run: (item: T, index: number) => Promise<R>): Promise<R[]> {
   const output = new Array<R>(items.length);

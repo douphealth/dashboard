@@ -1,5 +1,5 @@
 import { parseFeed, googleNewsUrl, hostOf, type RawItem } from './controlCenter.server';
-import { canonicalWebUrl, isRecentIso } from './intelligenceQuality';
+import { canonicalWebUrl, isGoogleNewsUrl, isRecentIso, isSameArticle } from './intelligenceQuality';
 import { mapLimited } from './intelligenceRunQuality';
 
 export interface MentionSearchItem extends RawItem {
@@ -10,25 +10,94 @@ export interface MentionCoverage {
   providers: Array<{ name: string; ok: boolean; count: number; error?: string }>;
   fetchedAt: string;
   cached: boolean;
+  /** Minutes since the reused lookup ran (0 for a fresh lookup). */
+  cacheAgeMinutes?: number;
+  /** True only when this lookup made a successful paid provider call. */
+  paidUsed?: boolean;
 }
 const cache = new Map<string, { expires: number; value: MentionCoverage }>();
 const pending = new Map<string, Promise<MentionCoverage>>();
 const cooldown = new Map<string, number>();
+/** Per-isolate record of paid lookups; the shared edge cache extends it across isolates. */
+const paidLedger = new Map<string, number>();
+const PAID_INTERVAL_MS = 24 * 60 * 60_000;
+
+// Unofficial RSS endpoints: at most two requests in flight per host, so one
+// burst cannot trip a 429 that puts every remaining rule on cooldown.
+const HOST_LIMIT = 2;
+const hostActive = new Map<string, number>();
+const hostWaiters = new Map<string, Array<() => void>>();
+async function withHostSlot<T>(host: string, run: () => Promise<T>): Promise<T> {
+  const key = host.toLowerCase().replace(/^www\./, '');
+  if (key !== 'bing.com' && key !== 'news.google.com') return run();
+  while ((hostActive.get(key) || 0) >= HOST_LIMIT) {
+    await new Promise<void>(resolve => { const queue = hostWaiters.get(key) || []; queue.push(resolve); hostWaiters.set(key, queue); });
+  }
+  hostActive.set(key, (hostActive.get(key) || 0) + 1);
+  try { return await run(); }
+  finally {
+    hostActive.set(key, (hostActive.get(key) || 1) - 1);
+    hostWaiters.get(key)?.shift()?.();
+  }
+}
+
+/**
+ * Cloudflare's per-data-centre edge cache, shared by every isolate there. It is
+ * absent in Node and a no-op on some hostnames, so every call is best effort and
+ * the in-memory cache remains the fallback.
+ */
+function edgeCache(): Cache | null {
+  try {
+    const store = (globalThis as { caches?: { default?: Cache } }).caches?.default;
+    return store && typeof store.match === 'function' ? store : null;
+  } catch { return null; }
+}
+const edgeKey = (kind: 'result' | 'paid', query: string) =>
+  `https://mention-cache.mission-control.invalid/${kind}?q=${encodeURIComponent(query)}`;
+async function edgeRead<T>(kind: 'result' | 'paid', query: string): Promise<T | null> {
+  const store = edgeCache();
+  if (!store) return null;
+  try { const hit = await store.match(edgeKey(kind, query)); return hit ? await hit.json() as T : null; }
+  catch { return null; }
+}
+async function edgeWrite(kind: 'result' | 'paid', query: string, value: unknown, ttlMs: number) {
+  const store = edgeCache();
+  if (!store) return;
+  try {
+    await store.put(edgeKey(kind, query), new Response(JSON.stringify(value), {
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': `max-age=${Math.max(60, Math.round(ttlMs / 1000))}` },
+    }));
+  } catch { /* Best effort: the isolate cache still applies. */ }
+}
+async function paidWithinInterval(query: string): Promise<boolean> {
+  const local = paidLedger.get(query);
+  if (local && Date.now() - local < PAID_INTERVAL_MS) return true;
+  const shared = await edgeRead<{ at: number }>('paid', query);
+  return Boolean(shared && Date.now() - shared.at < PAID_INTERVAL_MS);
+}
+function reused(value: MentionCoverage): MentionCoverage {
+  const fetched = Date.parse(value.fetchedAt);
+  return { ...value, cached: true, paidUsed: false,
+    cacheAgeMinutes: Number.isFinite(fetched) ? Math.max(0, Math.round((Date.now() - fetched) / 60_000)) : 0 };
+}
+
 async function request(url: string, init: RequestInit = {}): Promise<string> {
   const host = new URL(url).hostname;
-  if ((cooldown.get(host) || 0) > Date.now()) throw new Error('Provider temporarily rate-limited or unavailable; retry after cooldown.');
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12_000);
-  try {
-    const r = await fetch(url, { ...init, signal: controller.signal, redirect: 'follow' });
-    if (!r.ok) {
-      if ([429, 503].includes(r.status)) cooldown.set(host, Date.now() + 60_000);
-      throw new Error(`Provider HTTP ${r.status}`);
-    }
-    const text = await r.text();
-    if (text.length > 3_000_000) throw new Error('Provider response exceeded the size limit');
-    return text;
-  } finally { clearTimeout(timer); }
+  return withHostSlot(host, async () => {
+    if ((cooldown.get(host) || 0) > Date.now()) throw new Error('Provider temporarily rate-limited or unavailable; retry after cooldown.');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12_000);
+    try {
+      const r = await fetch(url, { ...init, signal: controller.signal, redirect: 'follow' });
+      if (!r.ok) {
+        if ([429, 503].includes(r.status)) cooldown.set(host, Date.now() + 60_000);
+        throw new Error(`Provider HTTP ${r.status}`);
+      }
+      const text = await r.text();
+      if (text.length > 3_000_000) throw new Error('Provider response exceeded the size limit');
+      return text;
+    } finally { clearTimeout(timer); }
+  });
 }
 function unwrapBing(item: RawItem): RawItem {
   let url = item.url;
@@ -75,14 +144,36 @@ async function organic(query: string): Promise<RawItem[]> {
       };
     });
 }
-export async function searchExternalMentions(query: string): Promise<MentionCoverage> {
-  const cached = cache.get(query);
-  if (cached && cached.expires > Date.now()) return { ...cached.value, cached: true };
+/** Fold a second copy of one article into the first, preferring the publisher URL. */
+function mergeArticle(target: MentionSearchItem, other: MentionSearchItem) {
+  for (const name of other.retrievalProviders) if (!target.retrievalProviders.includes(name)) target.retrievalProviders.push(name);
+  if (isGoogleNewsUrl(target.url) && !isGoogleNewsUrl(other.url)) {
+    target.url = other.url;
+    target.title = other.title;
+    // Google News descriptions only repeat the headline; the web snippet is evidence.
+    if (other.summary) target.summary = other.summary;
+  }
+  if (!target.summary && other.summary) target.summary = other.summary;
+  if (!target.publishedAt && other.publishedAt) target.publishedAt = other.publishedAt;
+  if (!target.source && other.source) target.source = other.source;
+  if (!target.sourceUrl && other.sourceUrl) target.sourceUrl = other.sourceUrl;
+}
+export async function searchExternalMentions(query: string, options: { allowPaid?: boolean } = {}): Promise<MentionCoverage> {
+  const memo = cache.get(query);
+  if (memo && memo.expires > Date.now()) return reused(memo.value);
   if (pending.has(query)) return pending.get(query)!;
   const operation = (async () => {
-    const hasOrganicApi = Boolean(process.env.MC_ALLOW_PAID_INTELLIGENCE === "true" && process.env.DATAFORSEO_LOGIN && process.env.DATAFORSEO_PASSWORD);
+    const shared = await edgeRead<{ expires: number; value: MentionCoverage }>('result', query);
+    if (shared && shared.expires > Date.now()) {
+      cache.set(query, shared);
+      return reused(shared.value);
+    }
+    const paidConfigured = Boolean(process.env.MC_ALLOW_PAID_INTELLIGENCE === "true" && process.env.DATAFORSEO_LOGIN && process.env.DATAFORSEO_PASSWORD);
+    // The client budget (one paid lookup per rule per day) is clamped here too,
+    // so a stale client or a second tab cannot repeat a paid call.
+    const usePaid = paidConfigured && options.allowPaid !== false && !(await paidWithinInterval(query));
     const sources = [
-      ...(hasOrganicApi ? [{
+      ...(usePaid ? [{
         name: 'DataForSEO web search',
         run: () => organic(query),
       }] : []),
@@ -117,24 +208,34 @@ export async function searchExternalMentions(query: string): Promise<MentionCove
           dedup.set(key, { ...item, retrievalProviders: [result.status.name] });
           continue;
         }
-        if (!existing.retrievalProviders.includes(result.status.name)) {
-          existing.retrievalProviders.push(result.status.name);
-        }
-        if (!existing.summary && item.summary) existing.summary = item.summary;
-        if (!existing.publishedAt && item.publishedAt) existing.publishedAt = item.publishedAt;
-        if (!existing.source && item.source) existing.source = item.source;
-        if (!existing.sourceUrl && item.sourceUrl) existing.sourceUrl = item.sourceUrl;
+        mergeArticle(existing, { ...item, retrievalProviders: [result.status.name] });
       }
     }
+    // Google News links are opaque article IDs, so the same story from web search
+    // has a different URL. Same publisher + same headline + compatible day = one item.
+    const items: MentionSearchItem[] = [];
+    for (const item of dedup.values()) {
+      const twin = items.find(other => isSameArticle(other, item));
+      if (!twin) { items.push(item); continue; }
+      mergeArticle(twin, item);
+    }
+    const paidUsed = usePaid && results.some(r => r.status.name === 'DataForSEO web search' && r.status.ok);
     const value: MentionCoverage = {
-      items: [...dedup.values()], providers: results.map(r => r.status),
-      fetchedAt: new Date().toISOString(), cached: false,
+      items, providers: results.map(r => r.status),
+      fetchedAt: new Date(Date.now()).toISOString(), cached: false, cacheAgeMinutes: 0, paidUsed,
     };
+    if (paidUsed) {
+      paidLedger.set(query, Date.now());
+      if (paidLedger.size > 500) paidLedger.delete(paidLedger.keys().next().value!);
+      await edgeWrite('paid', query, { at: Date.now() }, PAID_INTERVAL_MS);
+    }
     if (value.providers.some(p => p.ok)) {
       if (cache.size >= 100) cache.delete(cache.keys().next().value!);
-      // Paid lookups cost credits: reuse a successful result for 6 hours.
-      const ttl = hasOrganicApi ? 6 * 60 * 60_000 : 5 * 60_000;
-      cache.set(query, { expires: Date.now() + ttl, value });
+      // Paid lookups cost credits: reuse a successful paid result for 6 hours.
+      const ttl = paidUsed ? 6 * 60 * 60_000 : 5 * 60_000;
+      const entry = { expires: Date.now() + ttl, value: { ...value, paidUsed: false } };
+      cache.set(query, entry);
+      await edgeWrite('result', query, entry, ttl);
     }
     return value;
   })().finally(() => pending.delete(query));

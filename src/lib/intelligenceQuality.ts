@@ -310,6 +310,57 @@ export function publisherHost(item: { sourceUrl?: string; url?: string }): strin
   }
 }
 
+/** Trailing " - Publisher" / " | Publisher" that news aggregators append to headlines. */
+export const PUBLISHER_SUFFIX = /\s[-|–—]\s[^-|–—]{2,60}$/;
+
+export function stripPublisherSuffix(title: string): string {
+  return (title || "").replace(PUBLISHER_SUFFIX, "").trim();
+}
+
+function headlineForms(title: string): string[][] {
+  const forms = [intelTokens(title), intelTokens(stripPublisherSuffix(title))];
+  return forms.filter((tokens) => tokens.join(" ").length >= 25);
+}
+
+function sameHeadline(left: string, right: string): boolean {
+  const truncated = (title: string) => /(?:\.\.\.|…)\s*$/.test(title.trim());
+  for (const a of headlineForms(left)) {
+    for (const b of headlineForms(right)) {
+      if (a.join(" ") === b.join(" ")) return true;
+      // Search snippets truncate long headlines with an ellipsis.
+      const [short, long, shortTitle] = a.length <= b.length ? [a, b, left] : [b, a, right];
+      if (!truncated(shortTitle) || short.length < 6) continue;
+      const head = short.slice(0, -1);
+      if (head.every((token, index) => token === long[index]) && long[short.length - 1]?.startsWith(short.at(-1) ?? "")) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * One article retrieved twice (e.g. an opaque Google News link and the publisher
+ * URL from web search): same publisher host, the same headline once a trailing
+ * " - Publisher" is removed, and no conflicting publication days.
+ */
+export function isSameArticle(
+  left: { title: string; url?: string; sourceUrl?: string; publishedAt?: string },
+  right: { title: string; url?: string; sourceUrl?: string; publishedAt?: string },
+): boolean {
+  const host = publisherHost(left);
+  if (!host || host !== publisherHost(right)) return false;
+  const a = Date.parse(left.publishedAt || ""), b = Date.parse(right.publishedAt || "");
+  if (Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) > 36 * 3_600_000) return false;
+  return sameHeadline(left.title, right.title);
+}
+
+export function isGoogleNewsUrl(url: string | undefined): boolean {
+  try {
+    return new URL(url || "").hostname.toLowerCase() === "news.google.com";
+  } catch {
+    return false;
+  }
+}
+
 export function independentPublisherCorroboration(
   target: { title: string; sourceUrl?: string; url?: string },
   items: Array<{ title: string; sourceUrl?: string; url?: string }>,
