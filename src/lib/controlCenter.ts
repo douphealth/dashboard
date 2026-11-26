@@ -109,10 +109,16 @@ function streamKeyOf(watches: WatchTerm[]) {
   return (kind: StreamKind, item: { url: string; sourceId?: string; matchedTerm?: string }) => JSON.stringify([kind, canonicalUrl(item.url), kind === "mention" ? mentionIdentity(item) : ""]);
 }
 
+/**
+ * Tombstones live in two synced settings rows so Trends churn can never evict
+ * a mention the owner archived. Mention (and other non-trend) tombstones are
+ * permanent: id → prunedAt. Trend tombstones map id → the last time a feed
+ * still listed the story, and are dropped only once no feed has listed it for
+ * STREAM_RETENTION.trendTombstoneUnseenDays.
+ */
 const STREAM_TOMBSTONE_ROW = "intelligence-stream-tombstones";
-async function readStreamTombstones(): Promise<Record<string, string>> {
-  return (await db.settings.get(STREAM_TOMBSTONE_ROW))?.streamTombstones ?? {};
-}
+const TREND_TOMBSTONE_ROW = "intelligence-trend-tombstones";
+const tombstoneRowFor = (kind: StreamKind) => (kind === "industry" ? TREND_TOMBSTONE_ROW : STREAM_TOMBSTONE_ROW);
 
 export async function persistCollectedItems(
   kind: StreamKind,
@@ -122,28 +128,45 @@ export async function persistCollectedItems(
   const watches = kind === "mention" ? await db.watchTerms.toArray() : [];
   const streamKey = streamKeyOf(watches);
   const keyOf = (item: { url: string; sourceId?: string; matchedTerm?: string }) => streamKey(kind, item);
-  // Rows removed by retention stay removed: a feed or search provider that
-  // still lists them must not bring them back as new.
-  const tombstones = await readStreamTombstones();
   // Finish cryptographic identities before opening a transaction; a native
   // promise inside IndexedDB could otherwise close its transaction early.
   const prepared = await Promise.all(incoming.filter(item => item.title && item.url).map(async raw => {
     const item = attributedArticle(raw), key = keyOf(item);
     return { item, key, id: await stableBootstrapId("stream-v2", key) };
   }));
-  const fresh = await db.transaction("rw", db.streamItems, async () => {
+  const now = Date.now();
+  const { added: fresh, refreshed } = await db.transaction("rw", db.streamItems, db.settings, async () => {
+    // Rows removed by retention stay removed: a feed or search provider that
+    // still lists them must not bring them back as new.
+    const tombstoneRow = await db.settings.get(tombstoneRowFor(kind));
+    const tombstones = tombstoneRow?.streamTombstones ?? {};
     const existing = await db.streamItems.where("kind").equals(kind).toArray();
     const seen = new Set(existing.map(keyOf));
     const added: StreamItem[] = [];
+    const stillListed: string[] = [];
     for (const { item, key, id } of prepared) {
-      if (seen.has(key) || tombstones[id]) continue;
+      if (tombstones[id]) { stillListed.push(id); continue; }
+      if (seen.has(key)) continue;
       seen.add(key);
-      added.push({ ...item, id, kind, status: "active", discoveredAt: new Date().toISOString() });
+      added.push({ ...item, id, kind, status: "active", discoveredAt: new Date(now).toISOString() });
     }
     if (added.length) await db.streamItems.bulkAdd(added);
-    return added;
+    // A trend tombstone is kept while a feed still lists its story; record that
+    // at most once a week so a refresh does not rewrite the synced row each time.
+    const refreshBefore = new Date(now - STREAM_RETENTION.trendTombstoneSeenRefreshDays * DAY_MS).toISOString();
+    const refresh = kind === "industry" ? stillListed.filter(id => tombstones[id] < refreshBefore) : [];
+    if (refresh.length) {
+      const listedAt = new Date(now).toISOString();
+      const merged = { ...tombstones };
+      for (const id of refresh) merged[id] = listedAt;
+      await db.settings.put({ ...(tombstoneRow ?? {}), id: TREND_TOMBSTONE_ROW, streamTombstones: merged } as UserSettings);
+    }
+    return { added, refreshed: refresh.length > 0 };
   });
-  if (!fresh.length) return 0;
+  if (!fresh.length) {
+    if (refreshed) queueCloudPush();
+    return 0;
+  }
   // The cloud-sync database hook already journals each added row.
   queueCloudPush();
   return fresh.length;
@@ -156,11 +179,18 @@ export const STREAM_RETENTION = {
   reviewedDays: 90,
   /** Unreviewed trend stories older than this are no longer news. Mentions are never aged out. */
   staleTrendDays: INDUSTRY_RETENTION_DAYS,
-  /** At most this many trend stories are kept; the oldest beyond it are pruned. */
+  /**
+   * At most this many trend stories are kept; the oldest beyond it are pruned.
+   * Pruning starts only once the count passes the cap by a tenth, so the
+   * tombstone row is not rewritten on every refresh.
+   */
   maxIndustryItems: 2_000,
-  /** Tombstones expire after this long, and at most this many are kept. */
-  tombstoneDays: 400,
-  maxTombstones: 5_000,
+  /** A trend tombstone is dropped once no feed has listed its story for this long. */
+  trendTombstoneUnseenDays: 30,
+  /** "Still listed" is recorded at most this often per trend tombstone. */
+  trendTombstoneSeenRefreshDays: 7,
+  /** Size bound for the trend row; the stories unlisted longest go first. Mention tombstones are never evicted. */
+  maxTrendTombstones: 20_000,
   /** Audience readings older than this are kept at one per account, provider and day. */
   audienceDetailDays: 30,
 } as const;
@@ -187,38 +217,55 @@ async function pruneOnce({ now = Date.now(), maxIndustryItems = STREAM_RETENTION
     const staleTrend = row.kind !== "mention" && row.discoveredAt < staleCutoff;
     if (reviewed || staleTrend) doomed.set(row.id, row);
   }
-  if (await db.streamItems.where("kind").equals("industry").count() > maxIndustryItems) {
+  if (await db.streamItems.where("kind").equals("industry").count() > maxIndustryItems + Math.floor(maxIndustryItems / 10)) {
     const trends = (await db.streamItems.where("kind").equals("industry").toArray())
       .sort((a, b) => b.discoveredAt.localeCompare(a.discoveredAt) || a.id.localeCompare(b.id));
     for (const row of trends.slice(maxIndustryItems)) doomed.set(row.id, row);
   }
-  if (!doomed.size) return { removed: 0 };
-
-  const linked = new Set((await db.decisions.toArray()).map(decision => decision.sourceRef).filter(Boolean));
-  const watches = await db.watchTerms.toArray();
-  const watchIdentities = new Map(watches.map(watch => [watch.id, watchIdentityKey(watch)]));
-  const streamKey = streamKeyOf(watches);
-  const tombstoneIds = new Map<string, string>();
-  for (const row of doomed.values()) {
-    const captureIds = [await stableBootstrapId("intel-capture-v2", captureIdentityOf(watchIdentities, row)), `intel-capture-${row.id}`];
-    const captured = (await db.tasks.bulkGet(captureIds)).some(Boolean);
-    if (linked.has(row.id) || captured) { doomed.delete(row.id); continue; }
-    tombstoneIds.set(row.id, await stableBootstrapId("stream-v2", streamKey(row.kind, row)));
+  const permanentIds: string[] = [];
+  const trendIds: string[] = [];
+  if (doomed.size) {
+    const linked = new Set((await db.decisions.toArray()).map(decision => decision.sourceRef).filter(Boolean));
+    const watches = await db.watchTerms.toArray();
+    const watchIdentities = new Map(watches.map(watch => [watch.id, watchIdentityKey(watch)]));
+    const streamKey = streamKeyOf(watches);
+    for (const row of doomed.values()) {
+      const captureIds = [await stableBootstrapId("intel-capture-v2", captureIdentityOf(watchIdentities, row)), `intel-capture-${row.id}`];
+      const captured = (await db.tasks.bulkGet(captureIds)).some(Boolean);
+      if (linked.has(row.id) || captured) { doomed.delete(row.id); continue; }
+      (row.kind === "industry" ? trendIds : permanentIds).push(await stableBootstrapId("stream-v2", streamKey(row.kind, row)));
+    }
   }
-  if (!doomed.size) return { removed: 0 };
 
   const prunedAt = new Date(now).toISOString();
-  const tombstoneCutoff = new Date(now - STREAM_RETENTION.tombstoneDays * DAY_MS).toISOString();
-  await db.transaction("rw", db.streamItems, db.settings, async () => {
-    await db.streamItems.bulkDelete([...doomed.keys()]);
-    const row = await db.settings.get(STREAM_TOMBSTONE_ROW);
-    const merged: Record<string, string> = { ...(row?.streamTombstones ?? {}) };
-    for (const id of tombstoneIds.values()) merged[id] = prunedAt;
-    const kept = Object.entries(merged).filter(([, at]) => at >= tombstoneCutoff)
-      .sort((a, b) => b[1].localeCompare(a[1])).slice(0, STREAM_RETENTION.maxTombstones);
-    await db.settings.put({ ...(row ?? {}), id: STREAM_TOMBSTONE_ROW, streamTombstones: Object.fromEntries(kept) } as UserSettings);
+  const unseenCutoff = new Date(now - STREAM_RETENTION.trendTombstoneUnseenDays * DAY_MS).toISOString();
+  const wrote = await db.transaction("rw", db.streamItems, db.settings, async () => {
+    if (doomed.size) await db.streamItems.bulkDelete([...doomed.keys()]);
+    let changed = false;
+    // Mentions the owner archived: never capped or expired, so evergreen search
+    // results cannot come back however many trend stories are pruned.
+    if (permanentIds.length) {
+      const row = await db.settings.get(STREAM_TOMBSTONE_ROW);
+      const merged: Record<string, string> = { ...(row?.streamTombstones ?? {}) };
+      for (const id of permanentIds) merged[id] = prunedAt;
+      await db.settings.put({ ...(row ?? {}), id: STREAM_TOMBSTONE_ROW, streamTombstones: merged } as UserSettings);
+      changed = true;
+    }
+    // Trend stories: held while a feed still lists them (persistCollectedItems
+    // records that), dropped once none has for trendTombstoneUnseenDays.
+    const row = await db.settings.get(TREND_TOMBSTONE_ROW);
+    const before = row?.streamTombstones ?? {};
+    const merged: Record<string, string> = { ...before };
+    for (const id of trendIds) merged[id] = prunedAt;
+    const kept = Object.entries(merged).filter(([, listedAt]) => listedAt >= unseenCutoff)
+      .sort((a, b) => b[1].localeCompare(a[1]) || a[0].localeCompare(b[0])).slice(0, STREAM_RETENTION.maxTrendTombstones);
+    if (trendIds.length || kept.length !== Object.keys(before).length) {
+      await db.settings.put({ ...(row ?? {}), id: TREND_TOMBSTONE_ROW, streamTombstones: Object.fromEntries(kept) } as UserSettings);
+      changed = true;
+    }
+    return changed;
   });
-  queueCloudPush();
+  if (doomed.size || wrote) queueCloudPush();
   return { removed: doomed.size };
 }
 
@@ -229,7 +276,8 @@ export async function downsampleAudienceReadings(now = Date.now()): Promise<numb
   const latest = new Map<string, AudienceReading>();
   const extra: string[] = [];
   for (const reading of old.sort((a, b) => b.capturedAt.localeCompare(a.capturedAt) || a.id.localeCompare(b.id))) {
-    const day = JSON.stringify([reading.accountId, reading.capturedAt.slice(0, 10), reading.provider ?? "", reading.providerAccountId ?? "", reading.metricSemantics ?? "", reading.status]);
+    // Trust is part of the key, so a later unverified reading never displaces the day's trusted point.
+    const day = JSON.stringify([reading.accountId, reading.capturedAt.slice(0, 10), reading.provider ?? "", reading.providerAccountId ?? "", reading.metricSemantics ?? "", reading.status, isTrustedAudienceReading(reading)]);
     if (latest.has(day)) extra.push(reading.id);
     else latest.set(day, reading);
   }
@@ -279,9 +327,14 @@ export function onIndustryCollectorChange(listener: (running: boolean) => void):
   listener(Boolean(industryFlight));
   return () => { industryListeners.delete(listener); };
 }
-export function runIndustryCollector(useAi = false) {
+/**
+ * `retryDiscovery` is for the owner's own "Refresh feeds": it tries sources
+ * whose feed discovery is paused, since a short outage or challenge page can
+ * look like a page without a feed. Automatic refreshes respect the pause.
+ */
+export function runIndustryCollector(useAi = false, options: { retryDiscovery?: boolean } = {}) {
   if (!industryFlight) {
-    industryFlight = collectIndustryOnce(useAi).finally(() => {
+    industryFlight = collectIndustryOnce(useAi, options.retryDiscovery === true).finally(() => {
       industryFlight = null;
       industryListeners.forEach((listener) => listener(false));
     });
@@ -291,13 +344,13 @@ export function runIndustryCollector(useAi = false) {
 }
 const DISCOVERY_RETRY_MS = 24 * 3_600_000;
 const DISCOVERY_FAILED = /No readable RSS\/Atom feed found/;
-async function collectIndustryOnce(useAi: boolean) {
+async function collectIndustryOnce(useAi: boolean, retryDiscovery = false) {
   const rows = await db.feedSources.toArray();
   const sources = groupFeedSources(rows).filter((s) => s.enabled);
   if (!sources.length) {
     await writeCollectorHealth("feeds", "Trends", "not-configured", "No enabled trend sources.");
     queueCloudPush();
-    return { added: 0, errors: [] as string[], checked: 0, total: 0 };
+    return { added: 0, errors: [] as string[], checked: 0, total: 0, accessBlocked: null as string | null };
   }
   const results: Awaited<ReturnType<typeof collectIndustry>>["results"] = [];
   let accessBlocked: string | null = null;
@@ -310,7 +363,7 @@ async function collectIndustryOnce(useAi: boolean) {
     return failedAt ? failedAt + DISCOVERY_RETRY_MS : 0;
   };
   const paused = new Set<string>();
-  for (const source of sources) {
+  for (const source of retryDiscovery ? [] : sources) {
     const until = discoveryPausedUntil(source);
     if (until <= Date.now()) continue;
     paused.add(source.id);
@@ -408,7 +461,7 @@ async function collectIndustryOnce(useAi: boolean) {
     errors.length ? errors.slice(0, 3).join(" · ") : undefined,
   );
   queueCloudPush();
-  return { added, errors, checked, total: sources.length };
+  return { added, errors, checked, total: sources.length, accessBlocked: checked ? null : accessBlocked };
 }
 
 let mentionFlight: Promise<Awaited<ReturnType<typeof collectMentionsOnce>>> | null = null;

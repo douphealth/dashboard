@@ -555,8 +555,10 @@ export interface UserSettings {
   vaultRecovery?: { envelope: { version: 1; salt: string; iv: string; data: string }; createdAt: string; covers: string[] };
   navigationPreference?: { sidebarLayout?: unknown; pinnedSections: string[]; closedGroups: string[]; changedAt: string };
   /**
-   * Stream identities pruned by retention (row id "intelligence-stream-tombstones"):
-   * stream-v2 id → prunedAt. Stops a pruned story or mention from returning as new.
+   * Stream identities pruned by retention, keyed by stream-v2 id. Row
+   * "intelligence-stream-tombstones" holds mentions (id → prunedAt, never evicted);
+   * row "intelligence-trend-tombstones" holds trend stories (id → last time a feed
+   * still listed it). Stops a pruned story or mention from returning as new.
    */
   streamTombstones?: Record<string, string>;
   /** Provider resources deleted from this app (row "deleted-resources"); merged per key across devices. */
