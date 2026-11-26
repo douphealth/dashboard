@@ -141,7 +141,9 @@ describe("concurrent workspace initialization", () => {
       ensureWorkspaceBootstrap(),
       ensureWorkspaceBootstrap(),
     ]);
-    expect(rows("watchTerms")).toHaveLength(10);
+    // The ten starter domains plus a rule for the user's own website.
+    expect(rows("watchTerms")).toHaveLength(11);
+    expect(new Set(rows("watchTerms").map((row: any) => row.term)).size).toBe(11);
     expect(rows("repos")).toHaveLength(1);
     expect(rows("seoProfiles")).toHaveLength(1);
     for (const [table, key] of [
