@@ -7,7 +7,12 @@
 
 import type { FeedSource, StreamItem, Website, Task } from "@/lib/db";
 import { deduplicateStreamItems } from "./intelligencePresentation";
-import { buildNicheProfiles, compileTopics, scoreStory } from "./intelligenceScore";
+import {
+  buildNicheProfiles,
+  compileTopics,
+  mentionIdentityRelevance,
+  scoreStory,
+} from "./intelligenceScore";
 
 export interface IntelItem {
   id: string;
@@ -23,9 +28,13 @@ export interface IntelItem {
   website?: { id: string; name: string };
 }
 
-/** Search/AI-visibility phrases every portfolio site depends on; matched on word boundaries. */
+/**
+ * Search/AI-visibility phrases every portfolio site depends on; matched on word
+ * boundaries. These are built in, not tracked by the owner, and are labelled so.
+ * Acronyms are written in capitals so they count as distinctive topics.
+ */
 const FALLBACK_TOPICS = [
-  "seo",
+  "SEO",
   "google search",
   "core update",
   "algorithm update",
@@ -37,12 +46,9 @@ const FALLBACK_TOPICS = [
   "schema markup",
   "core web vitals",
   "chatgpt",
-  "llm",
+  "LLM",
   "wordpress",
 ];
-
-/** The same identity checks the decision queue trusts for mentions. */
-const VERIFIED_IDENTITY = new Set(["exact-domain", "exact-handle", "anchored-name", "exact-brand"]);
 
 export function selectIntelligence(input: {
   stream: StreamItem[];
@@ -54,24 +60,37 @@ export function selectIntelligence(input: {
 }): IntelItem[] {
   const now = input.now ?? Date.now();
   const profiles = buildNicheProfiles(input.websites);
-  const topics = compileTopics([
-    ...(input.feedSources ?? []).filter((source) => source.enabled).flatMap((source) => source.topics ?? []),
-    ...FALLBACK_TOPICS,
-  ]);
+  // Same enabled rule as the collector and the morning email: explicitly enabled only.
+  const owned = (input.feedSources ?? [])
+    .filter((source) => source.enabled === true)
+    .flatMap((source) => source.topics ?? []);
+  const tracked = new Set(compileTopics(owned).list.map((topic) => topic.tokens.join(" ")));
+  // Owner topics come first, so a phrase both tracked and built in counts as tracked.
+  const topics = compileTopics([...owned, ...FALLBACK_TOPICS]);
+  const trackedLabels = new Set(
+    topics.list.filter((topic) => tracked.has(topic.tokens.join(" "))).map((topic) => topic.label),
+  );
   const ranked: Array<IntelItem & { rank: number }> = [];
 
   for (const item of deduplicateStreamItems(input.stream)) {
-    if (item.status !== "active" || item.read) continue;
+    // A row synced without a status counts as active, as in Trends and the email.
+    if ((item.status || "active") !== "active" || item.read) continue;
     const mention = item.kind === "mention";
-    if (mention && (!VERIFIED_IDENTITY.has(item.verification || "") || item.confidence === "low")) continue;
-    const result = scoreStory(item, { topics, profiles, extraRelevance: mention ? 35 : 0 }, now);
+    const identity = mention ? mentionIdentityRelevance(item) : 0;
+    if (mention && !identity) continue;
+    const result = scoreStory(item, { topics, profiles, extraRelevance: identity }, now);
     if (!result.relevance) continue;
     const site = result.sites[0];
+    const trackedHits = result.topicHits.filter((label) => trackedLabels.has(label));
     const relevance = mention
       ? `Verified mention of ${item.matchedTerm || "a watched identity"}`
-      : site
-        ? `Matches ${site.name} niche: ${site.terms.join(", ")}`
-        : `Matches your tracked topic: ${result.topicHits.slice(0, 2).join(", ")}`;
+      : site?.byName
+        ? `Mentions ${site.name}`
+        : site
+          ? `Matches ${site.name} niche: ${site.terms.join(", ")}`
+          : trackedHits.length
+            ? `Matches your tracked topic: ${trackedHits.slice(0, 2).join(", ")}`
+            : `Matches search/AI-visibility topic: ${result.topicHits.slice(0, 2).join(", ")}`;
 
     ranked.push({
       id: item.id,

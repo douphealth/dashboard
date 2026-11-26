@@ -102,7 +102,7 @@ const NICHE_GENERIC = new Set(
   ].map(stemToken),
 );
 
-type Sequence = { label: string; tokens: string[] };
+type Sequence = { label: string; tokens: string[]; weak?: boolean };
 
 export type CompiledTopics = { readonly compiled: true; readonly list: Sequence[] };
 
@@ -120,6 +120,8 @@ export interface SiteMatch {
   name: string;
   score: number;
   terms: string[];
+  /** The site's own name or host appeared: a mention of the site, not a niche match. */
+  byName?: boolean;
 }
 
 export interface StoryScore {
@@ -138,6 +140,17 @@ export interface ScorableStory {
   dateBasis?: string;
 }
 
+/**
+ * A short single word ("spam", "rank", "data") matches too many unrelated
+ * headlines to establish relevance alone. Acronyms written in capitals
+ * ("SEO", "LLM", "AI") and tokens with digits ("GA4") stay distinctive.
+ */
+function isWeakTopic(raw: string, tokens: readonly string[]): boolean {
+  if (tokens.length !== 1 || tokens[0].length >= 5 || /\d/.test(tokens[0])) return false;
+  const written = raw.trim();
+  return written !== written.toUpperCase();
+}
+
 export function compileTopics(topics: readonly string[] | CompiledTopics = []): CompiledTopics {
   if (!Array.isArray(topics)) return topics as CompiledTopics;
   const seen = new Set<string>();
@@ -149,7 +162,7 @@ export function compileTopics(topics: readonly string[] | CompiledTopics = []): 
     const key = tokens.join(" ");
     if (seen.has(key)) continue;
     seen.add(key);
-    list.push({ label: normalizeIntelText(raw), tokens });
+    list.push({ label: normalizeIntelText(raw), tokens, weak: isWeakTopic(raw, tokens) });
   }
   return { compiled: true, list };
 }
@@ -267,6 +280,7 @@ export function matchWebsites(
         name: profile.name,
         score: 45,
         terms: [profile.name],
+        byName: true,
       });
       continue;
     }
@@ -289,6 +303,23 @@ export function matchWebsites(
   return matches.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
 }
 
+/** Identity checks the decision queue, Home and the morning email trust for mentions. */
+export const VERIFIED_IDENTITY: ReadonlySet<string> = new Set([
+  "exact-domain",
+  "exact-handle",
+  "anchored-name",
+  "exact-brand",
+]);
+
+/** Relevance a verified mention earns from its identity match alone (0 when unverified or low). */
+export function mentionIdentityRelevance(mention: {
+  verification?: string;
+  confidence?: string;
+}): number {
+  if (!VERIFIED_IDENTITY.has(mention.verification || "") || mention.confidence === "low") return 0;
+  return mention.confidence === "high" ? 35 : 25;
+}
+
 const SIGNAL =
   /\b(launch(?:es|ed)?|acquisition|funding|outage|breach|update[sd]?|release[sd]?|ban(?:ned)?|lawsuit|price[sd]?)\b/i;
 
@@ -309,16 +340,18 @@ export function scoreStory(
   const text = prepare(`${item.title} ${item.summary ?? ""} ${item.aiSummary ?? ""}`);
   const topics = compileTopics(context.topics ?? []);
   // Distinct topic phrases only, so repeated configurations cannot multiply relevance.
-  const topicHits = topics.list
-    .filter((topic) => containsSequence(text.stems, topic.tokens))
-    .map((topic) => topic.label);
-  const topicScore = topicHits.length ? Math.min(30, 22 + 8 * (topicHits.length - 1)) : 0;
+  const hits = topics.list.filter((topic) => containsSequence(text.stems, topic.tokens));
+  const strong = hits.filter((topic) => !topic.weak).length;
   const sites = matchWebsites(text, context.profiles ?? []);
   const nicheScore = sites[0]?.score ?? 0;
-  const relevance = Math.min(
-    60,
-    topicScore + nicheScore + Math.max(0, context.extraRelevance ?? 0),
-  );
+  const identity = Math.max(0, context.extraRelevance ?? 0);
+  // Weak topics only add to relevance that something distinctive established.
+  const counted = strong || nicheScore || identity ? hits : [];
+  const topicHits = counted.map((topic) => topic.label);
+  const topicScore = strong
+    ? Math.min(30, 22 + 8 * (counted.length - 1))
+    : Math.min(30, 8 * counted.length);
+  const relevance = Math.min(60, topicScore + nicheScore + identity);
   const signal = SIGNAL.test(item.title) ? 10 : 0;
   let score = Math.round(10 + relevance + recency + signal);
   // Recency and headline words alone never make a story high priority.

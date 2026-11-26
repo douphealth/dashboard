@@ -19,7 +19,7 @@ export const BRIEFING_RETRY_HOURS = 5;
 export const BRIEFING_MAX_ATTEMPTS_PER_DAY = 6;
 
 import { canonicalWebUrl } from "../intelligenceQuality";
-import { buildNicheProfiles, compileTopics, effectiveStoryTime, HIGH_PRIORITY, scoreStory } from "../intelligenceScore";
+import { buildNicheProfiles, compileTopics, effectiveStoryTime, HIGH_PRIORITY, mentionIdentityRelevance, scoreStory } from "../intelligenceScore";
 
 type Rec = Record<string, unknown>;
 
@@ -458,12 +458,12 @@ export function buildMorningBriefing(
   const nowMs = opts.now.getTime();
   const freshCutoff = nowMs - 36 * 3_600_000;
   const topics = compileTopics((source.feedSources || [])
-    .filter((f) => f.enabled !== false && Array.isArray(f.topics))
+    .filter((f) => f.enabled === true && Array.isArray(f.topics))
     .flatMap((f) => (f.topics as unknown[]).filter((t): t is string => typeof t === "string")));
   const profiles = buildNicheProfiles(source.websites.filter((w) => str(w.id)) as never);
-  const VERIFIED = new Set(["exact-domain", "exact-handle", "anchored-name", "exact-brand"]);
   const isActive = (n: Rec) => (str(n.status) || "active") === "active";
-  const verifiedMention = (n: Rec) => VERIFIED.has(str(n.verification)) && str(n.confidence) !== "low";
+  const identityRelevance = (n: Rec) => mentionIdentityRelevance({ verification: str(n.verification), confidence: str(n.confidence) });
+  const verifiedMention = (n: Rec) => identityRelevance(n) > 0;
   const storedUrls = new Set(source.streamItems.map((n) => canonicalWebUrl(str(n.url))).filter(Boolean));
   const transient = (opts.extraNews || []).filter((n) => !storedUrls.has(canonicalWebUrl(str(n.url))));
   const seenNews = new Set<string>();
@@ -471,6 +471,10 @@ export function buildMorningBriefing(
     .filter((n) => {
       if (n.read || !str(n.title) || !safeUrl(n.url) || !isActive(n)) return false;
       if (str(n.kind) === "mention" && !verifiedMention(n)) return false;
+      // An undated story placed by discovery time may be an old article seen for
+      // the first time (e.g. a newly added source), so it is not a fresh trend.
+      // Mentions keep discovery time: a new verified mention is news to the owner.
+      if (str(n.kind) !== "mention" && str(n.dateBasis) === "discovered") return false;
       const at = effectiveStoryTime({ publishedAt: str(n.publishedAt), discoveredAt: str(n.discoveredAt), dateBasis: str(n.dateBasis) || undefined });
       return Number.isFinite(at) && at >= freshCutoff && at <= nowMs + 5 * 60_000;
     })
@@ -478,7 +482,7 @@ export function buildMorningBriefing(
       n,
       rank: scoreStory(
         { title: str(n.title), summary: str(n.summary) || undefined, aiSummary: str(n.aiSummary) || undefined, publishedAt: str(n.publishedAt), dateBasis: str(n.dateBasis) || undefined },
-        { topics, profiles, extraRelevance: str(n.kind) === "mention" ? (str(n.confidence) === "high" ? 35 : 25) : 0 },
+        { topics, profiles, extraRelevance: str(n.kind) === "mention" ? identityRelevance(n) : 0 },
         nowMs,
       ),
     }))
