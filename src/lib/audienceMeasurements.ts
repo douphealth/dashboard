@@ -27,10 +27,75 @@ export function audienceMeasurementSummary(
     .sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt));
   const latest = valid.at(-1);
   const series = latest ? valid.filter(reading => comparableAudienceReadings(reading, latest)) : [];
-  const previous = latest ? series.filter(reading => Date.parse(reading.capturedAt) < Date.parse(latest.capturedAt)).at(-1) : undefined;
+  // Growth compares with the latest comparable reading at least 20 hours older, so two
+  // refreshes minutes apart (or on two devices) never collapse the change to +0.
+  const previous = latest
+    ? series.filter(reading => Date.parse(latest.capturedAt) - Date.parse(reading.capturedAt) >= MIN_GROWTH_WINDOW_MS).at(-1)
+    : undefined;
+  const windowDays = latest && previous
+    ? (Date.parse(latest.capturedAt) - Date.parse(previous.capturedAt)) / 86_400_000
+    : null;
   const current = Boolean(latest && account.lastStatus === "ok" && isRecentIso(latest.capturedAt, 1, now));
   const delta = latest && previous && latest.metricSemantics === "exact"
     ? (latest.followers as number) - (previous.followers as number)
     : null;
-  return { latest, series, previous, current, delta };
+  return { latest, series, previous, current, delta, windowDays, roundedDelta: roundedAudienceDelta(latest, previous) };
+}
+
+const MIN_GROWTH_WINDOW_MS = 20 * 3_600_000;
+
+/**
+ * YouTube rounds subscriber counts down to three significant figures from 1,000 upwards;
+ * smaller counts are exact. The true count lies in [value, value + unit).
+ */
+export function roundingUnit(value: number): number {
+  return value >= 1000 ? 10 ** (Math.floor(Math.log10(value)) - 2) : 0;
+}
+
+/** The change between two rounded counts, with the range the true change must lie in. */
+function roundedAudienceDelta(latest?: AudienceReading, previous?: AudienceReading) {
+  if (!latest || !previous || latest.metricSemantics !== "rounded") return null;
+  const now = latest.followers as number, before = previous.followers as number;
+  const value = now - before;
+  const low = value - roundingUnit(before), high = value + roundingUnit(now);
+  return { value, low, high, withinRounding: low < 0 && high > 0 };
+}
+
+/** Identity of one profile's measurement series; readings with the same key and UTC day are one reading. */
+export function audienceReadingIdentity(reading: Pick<AudienceReading, "accountId" | "provider" | "providerAccountId" | "verifiedHandle" | "metricSemantics">) {
+  return [reading.accountId, reading.provider || "", reading.providerAccountId || reading.verifiedHandle?.toLowerCase() || "", reading.metricSemantics || ""];
+}
+
+/** Legacy rows that share a profile identity and UTC day with a newer trusted reading. */
+export function duplicateAudienceReadingIds(readings: AudienceReading[]): string[] {
+  const newest = new Map<string, AudienceReading>();
+  const duplicates: string[] = [];
+  const ordered = readings
+    .filter(reading => isTrustedAudienceReading(reading) && Number.isFinite(Date.parse(reading.capturedAt)))
+    .sort((a, b) => Date.parse(b.capturedAt) - Date.parse(a.capturedAt));
+  for (const reading of ordered) {
+    const key = JSON.stringify([...audienceReadingIdentity(reading), reading.capturedAt.slice(0, 10)]);
+    if (newest.has(key)) duplicates.push(reading.id);
+    else newest.set(key, reading);
+  }
+  return duplicates;
+}
+
+/** Tracked profiles whose latest readings resolved to the same provider account (for example @handle and /channel/UC… URLs). */
+export function sameProviderAccounts(
+  accounts: Pick<AudienceAccount, "id" | "platform">[],
+  latestById: Map<string, AudienceReading | undefined>,
+): Map<string, string[]> {
+  const groups = new Map<string, string[]>();
+  for (const account of accounts) {
+    const latest = latestById.get(account.id);
+    if (!latest?.providerAccountId) continue;
+    const key = JSON.stringify([account.platform, latest.provider, latest.providerAccountId]);
+    groups.set(key, [...(groups.get(key) || []), account.id]);
+  }
+  const out = new Map<string, string[]>();
+  for (const ids of groups.values()) {
+    if (ids.length > 1) ids.forEach(id => out.set(id, ids.filter(other => other !== id)));
+  }
+  return out;
 }
