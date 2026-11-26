@@ -146,9 +146,10 @@ async function tombstoneIdsOf(
 /**
  * Tombstones live in two synced settings rows so Trends churn can never evict
  * a mention the owner archived. Mention (and other non-trend) tombstones are
- * permanent: id → prunedAt. Trend tombstones map id → the last time a feed
- * still listed the story, and are dropped only once no feed has listed it for
- * STREAM_RETENTION.trendTombstoneUnseenDays.
+ * permanent: id → prunedAt. Trend tombstones map id → a time they are held
+ * until: the last time a feed still listed the story, or for a dated story the
+ * point where the collector's own retention window starts skipping it. They
+ * are dropped once that time is STREAM_RETENTION.trendTombstoneUnseenDays old.
  */
 const STREAM_TOMBSTONE_ROW = "intelligence-stream-tombstones";
 const TREND_TOMBSTONE_ROW = "intelligence-trend-tombstones";
@@ -233,7 +234,12 @@ export const STREAM_RETENTION = {
    * tombstone row is not rewritten on every refresh.
    */
   maxIndustryItems: 2_000,
-  /** A trend tombstone is dropped once no feed has listed its story for this long. */
+  /**
+   * A trend tombstone is dropped once no feed has listed its story for this
+   * long. A dated story's tombstone is also held until its publication date
+   * leaves the staleTrendDays window, where the collector skips it anyway, so a
+   * feed that was paused or failing while the time passed cannot bring it back.
+   */
   trendTombstoneUnseenDays: 30,
   /** "Still listed" is recorded at most this often per trend tombstone. */
   trendTombstoneSeenRefreshDays: 7,
@@ -242,6 +248,21 @@ export const STREAM_RETENTION = {
   /** Audience readings older than this are kept at one per account, provider and day. */
   audienceDetailDays: 30,
 } as const;
+
+/**
+ * Time a pruned trend story's tombstone is held until (before the unseen
+ * window starts counting). An undated story is held from its pruning; a dated
+ * one until publishedAt + (staleTrendDays - trendTombstoneUnseenDays), so it is
+ * released exactly when beyondIndustryRetention starts skipping it at the
+ * collector. Time a feed was paused or failing therefore never counts.
+ */
+function trendHeldUntil(row: StreamItem, now: number): string {
+  const published = row.dateBasis === "published" ? Date.parse(row.publishedAt) : NaN;
+  const holdMs = (STREAM_RETENTION.staleTrendDays - STREAM_RETENTION.trendTombstoneUnseenDays) * DAY_MS;
+  // A future publication date (bad feed data) is clamped to now.
+  const until = Number.isFinite(published) ? Math.min(published, now) + holdMs : now;
+  return new Date(Math.max(until, now)).toISOString();
+}
 
 /** Canonical source URLs recorded on intelligence capture tasks ("Source: <url>"), read once per prune. */
 function capturedSourceLookup() {
@@ -284,8 +305,9 @@ async function pruneOnce({ now = Date.now(), maxIndustryItems = STREAM_RETENTION
       .sort((a, b) => b.discoveredAt.localeCompare(a.discoveredAt) || a.id.localeCompare(b.id));
     for (const row of trends.slice(maxIndustryItems)) doomed.set(row.id, row);
   }
+  const prunedAt = new Date(now).toISOString();
   const permanentIds: string[] = [];
-  const trendIds: string[] = [];
+  const trendIds: Array<[id: string, heldUntil: string]> = [];
   if (doomed.size) {
     const linked = new Set((await db.decisions.toArray()).map(decision => decision.sourceRef).filter(Boolean));
     const watches = await db.watchTerms.toArray();
@@ -299,11 +321,12 @@ async function pruneOnce({ now = Date.now(), maxIndustryItems = STREAM_RETENTION
       // after a rule edit the capture is found by its recorded source URL.
       const captured = (await db.tasks.bulkGet(captureIds)).some(Boolean) || (row.kind === "mention" && await capturedSource(row));
       if (linked.has(row.id) || captured) { doomed.delete(row.id); continue; }
-      (row.kind === "industry" ? trendIds : permanentIds).push(...await tombstoneIdsOf(row.kind, row, streamKey, subjectKey));
+      const ids = await tombstoneIdsOf(row.kind, row, streamKey, subjectKey);
+      if (row.kind !== "industry") permanentIds.push(...ids);
+      else for (const id of ids) trendIds.push([id, trendHeldUntil(row, now)]);
     }
   }
 
-  const prunedAt = new Date(now).toISOString();
   const unseenCutoff = new Date(now - STREAM_RETENTION.trendTombstoneUnseenDays * DAY_MS).toISOString();
   const wrote = await db.transaction("rw", db.streamItems, db.settings, async () => {
     if (doomed.size) await db.streamItems.bulkDelete([...doomed.keys()]);
@@ -322,7 +345,7 @@ async function pruneOnce({ now = Date.now(), maxIndustryItems = STREAM_RETENTION
     const row = await db.settings.get(TREND_TOMBSTONE_ROW);
     const before = row?.streamTombstones ?? {};
     const merged: Record<string, string> = { ...before };
-    for (const id of trendIds) merged[id] = prunedAt;
+    for (const [id, heldUntil] of trendIds) if (!(merged[id] >= heldUntil)) merged[id] = heldUntil;
     const kept = Object.entries(merged).filter(([, listedAt]) => listedAt >= unseenCutoff)
       .sort((a, b) => b[1].localeCompare(a[1]) || a[0].localeCompare(b[0])).slice(0, STREAM_RETENTION.maxTrendTombstones);
     if (trendIds.length || kept.length !== Object.keys(before).length) {

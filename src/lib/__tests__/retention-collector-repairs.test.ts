@@ -18,6 +18,7 @@ import {
   captureStreamItem,
   persistCollectedItems,
   pruneIntelligenceHistory,
+  runIndustryCollector,
   runMentionCollector,
 } from "../controlCenter";
 import { saveResearchStory } from "../researchCapture";
@@ -177,6 +178,57 @@ describe("pruned archived mentions survive rule edits (TRMN-2 / TRMN-4)", () => 
     vi.setSystemTime(START + 120 * DAY);
     await pruneIntelligenceHistory({ now: START + 120 * DAY });
     expect(await db.streamItems.count()).toBe(0);
+  });
+});
+
+// ─── TRMN-3 ──────────────────────────────────────────────────────────────────
+describe("a trend tombstone is not released while its feed was not checked (TRMN-3)", () => {
+  it("keeps a dated archived story pruned after its still-listing feed was paused for a month", async () => {
+    const story = {
+      title: "Google Search Central: new guidance on site reputation abuse",
+      url: "https://developers.google.com/search/blog/2026/08/site-reputation-abuse",
+      summary: "Updated policy.", publishedAt: iso(START - 100 * DAY), source: "Google Search Central",
+    };
+    providers.collectIndustry.mockImplementation(async ({ data }: any) => ({
+      results: data.sources.map((s: any) => ({ sourceId: s.id, feedUrl: "https://developers.google.com/search/blog/feed",
+        items: [story], error: null })),
+    }));
+    await db.feedSources.add({ id: "f-gsc", name: "Google Search Central", url: "https://developers.google.com/search/blog",
+      topics: ["core update"], enabled: true, createdAt: iso(START - 400 * DAY) });
+    vi.setSystemTime(START - 100 * DAY);
+    await runIndustryCollector(false);
+    const [row] = await db.streamItems.toArray();
+    await db.streamItems.update(row.id, { status: "archived" });
+    vi.setSystemTime(START);
+    await runIndustryCollector(false);
+    expect(await db.streamItems.count()).toBe(0);
+    // Paused for a month while other collectors keep pruning.
+    await db.feedSources.update("f-gsc", { enabled: false });
+    vi.setSystemTime(START + 31 * DAY);
+    await pruneIntelligenceHistory({ now: START + 31 * DAY });
+    expect(await tombstones("intelligence-trend-tombstones")).toContain(row.id);
+    await db.feedSources.update("f-gsc", { enabled: true });
+    vi.setSystemTime(START + 32 * DAY);
+    expect((await runIndustryCollector(false)).added).toBe(0);
+    expect(await db.streamItems.count()).toBe(0);
+    // Once the story is older than the 180-day window the collector skips it,
+    // so the tombstone is released and the row stays bounded.
+    vi.setSystemTime(START + 81 * DAY);
+    await pruneIntelligenceHistory({ now: START + 81 * DAY });
+    expect(await tombstones("intelligence-trend-tombstones")).not.toContain(row.id);
+    expect((await runIndustryCollector(false)).added).toBe(0);
+  });
+
+  it("still releases an undated story's tombstone 30 days after no feed lists it", async () => {
+    await db.streamItems.add({ id: "undated", kind: "industry", title: "Undated story", url: "https://p.test/undated",
+      source: "P", publishedAt: iso(START - 120 * DAY), dateBasis: "discovered", discoveredAt: iso(START - 120 * DAY),
+      score: 40, status: "archived" });
+    await pruneIntelligenceHistory({ now: START });
+    expect(await tombstones("intelligence-trend-tombstones")).toHaveLength(1);
+    await pruneIntelligenceHistory({ now: START + 29 * DAY });
+    expect(await tombstones("intelligence-trend-tombstones")).toHaveLength(1);
+    await pruneIntelligenceHistory({ now: START + 31 * DAY });
+    expect(await tombstones("intelligence-trend-tombstones")).toEqual([]);
   });
 });
 

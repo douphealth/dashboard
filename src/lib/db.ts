@@ -559,8 +559,8 @@ export interface UserSettings {
    * the row; mentions also by a "stream-v2-subject" id that ignores the rule's
    * anchors and exclusions). Row "intelligence-stream-tombstones" holds mentions
    * (id → prunedAt, never evicted); row "intelligence-trend-tombstones" holds
-   * trend stories (id → last time a feed still listed it). Stops a pruned story
-   * or mention from returning as new.
+   * trend stories (id → last time a feed still listed it, or a later hold time
+   * for a dated story). Stops a pruned story or mention from returning as new.
    */
   streamTombstones?: Record<string, string>;
   /** Provider resources deleted from this app (row "deleted-resources"); merged per key across devices. */
