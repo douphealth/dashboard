@@ -16,7 +16,7 @@ import { toast } from "sonner";
 import {
   useDecisions,
   useSEOIssues,
-  useStreamItems,
+  useStreamByKind,
   useTasks,
   useSyncHealth,
   useAuditLog,
@@ -61,7 +61,8 @@ const input = "min-h-11 w-full rounded-xl border border-border bg-background px-
 export default function DecisionsPage() {
   const decisions = useDecisions();
   const seoIssues = useSEOIssues();
-  const streamItems = useStreamItems();
+  // Findings only use mentions; the kind index keeps Trends writes from re-rendering this page.
+  const streamItems = useStreamByKind("mention");
   const tasks = useTasks();
   const health = useSyncHealth();
   const payments = usePayments();
