@@ -45,7 +45,7 @@ export default function WorkspaceDirectory() {
   };
 
   const showTiles = !query && group === "all" && favorites.length > 0;
-  const recent = !query && group === "all" ? recentSections.filter(id => id !== activeSection).map(id => visible.find(item => item.id === id)).filter((item): item is WorkspaceSection => !!item).slice(0, 4) : [];
+  const recent = !query && group === "all" ? recentSections.filter(id => id !== activeSection).map(id => visible.find(item => item.id === id)).filter((item): item is NonNullable<typeof item> => Boolean(item)).slice(0, 4) : [];
   return <><SidebarCustomizer open={customizing} onOpenChange={setCustomizing} /><Dialog open={open && !customizing} onOpenChange={close}><DialogContent className="mcn-sheet" onOpenAutoFocus={event => { opener.current = document.activeElement as HTMLElement | null; navigated.current = false; event.preventDefault(); }} onCloseAutoFocus={event => { event.preventDefault(); if (!navigated.current && opener.current?.isConnected) opener.current.focus({ preventScroll: true }); else document.getElementById("main-content")?.focus({ preventScroll: true }); }}>
     <header className="mcn-head">
       <div className="mcn-title-row"><DialogTitle className="mcn-title">Menu</DialogTitle><DialogDescription className="sr-only">Choose a section or manage your favorites.</DialogDescription>
