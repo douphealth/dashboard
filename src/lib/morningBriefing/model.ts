@@ -669,7 +669,10 @@ export function audienceWeek(accounts: Rec[], readings: Rec[], nowMs: number) {
       return age >= 6.5 * DAY_MS && age <= 10 * DAY_MS && comparableAudienceReadings(reading, latest);
     }).at(-1);
     if (!base) continue;
-    const identity = `${latest.provider || ""}|${latest.providerAccountId || latest.verifiedHandle?.toLowerCase() || str(account.id)}`;
+    // One audience per platform account: two URLs of the same profile count once, but the same
+    // handle on two platforms (the public-page fallback reports one provider name for all of them)
+    // is two audiences. The platform is part of the key, as in the Audience page's twin check.
+    const identity = JSON.stringify([str(account.platform), latest.provider || "", latest.providerAccountId || latest.verifiedHandle?.toLowerCase() || str(account.id)]);
     if (seen.has(identity)) continue;
     seen.add(identity);
     const now = latest.followers as number, before = base.followers as number;

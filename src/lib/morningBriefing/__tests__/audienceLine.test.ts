@@ -94,6 +94,58 @@ describe("morning email audience line (IN-7)", () => {
     expect(moves).toHaveLength(1);
   });
 
+  it("counts profiles on different platforms that share a handle separately (MI-4, AUD-3)", () => {
+    // The public-page fallback reports the same provider name and handle for Instagram and TikTok.
+    const publicPage = (id: string, accountId: string, daysAgo: number, followers: number) =>
+      reading(id, daysAgo, followers, {
+        accountId,
+        method: "public-page",
+        provider: "Identity-bound public profile JSON",
+        providerAccountId: undefined,
+        verifiedHandle: "gearuptofit",
+      });
+    const moves = audienceWeek(
+      [
+        { id: "tt", platform: "tiktok", handle: "gearuptofit", label: "GearUpToFit TikTok" },
+        { id: "ig", platform: "instagram", handle: "gearuptofit", label: "GearUpToFit" },
+      ],
+      [
+        publicPage("t0", "tt", 8, 5000),
+        publicPage("t1", "tt", 0.2, 5300),
+        publicPage("i0", "ig", 8, 2000),
+        publicPage("i1", "ig", 0.2, 2100),
+      ],
+      NOW,
+    );
+    expect(moves).toEqual([
+      { label: "GearUpToFit TikTok (tiktok)", delta: 300, approximate: false },
+      { label: "GearUpToFit (instagram)", delta: 100, approximate: false },
+    ]);
+  });
+
+  it("still counts two same-platform URLs of one public-page profile once", () => {
+    const publicPage = (id: string, accountId: string, daysAgo: number, followers: number) =>
+      reading(id, daysAgo, followers, {
+        accountId,
+        method: "public-page",
+        provider: "Identity-bound public profile JSON",
+        providerAccountId: undefined,
+        verifiedHandle: "GearUpToFit",
+      });
+    const twin = { ...account, id: "acc-2", label: "GearUpToFit (old URL)" };
+    const moves = audienceWeek(
+      [account, twin],
+      [
+        publicPage("r0", "acc-1", 8, 1000),
+        publicPage("r1", "acc-1", 0.2, 1240),
+        publicPage("t0", "acc-2", 8, 1000),
+        publicPage("t1", "acc-2", 0.2, 1240),
+      ],
+      NOW,
+    );
+    expect(moves).toHaveLength(1);
+  });
+
   it("puts the change in the email's watch list from the Drive backup rows", () => {
     const source = sourceFromBackupRecords({
       "audienceAccounts::acc-1": { deleted: false, data: account },
