@@ -1,4 +1,4 @@
-import { canonicalWebUrl, PUBLISHER_SUFFIX, publisherHost } from "./intelligenceQuality";
+import { attributedArticle, canonicalWebUrl, PUBLISHER_SUFFIX, publisherHost } from "./intelligenceQuality";
 
 export type SearchStory = {
   title: string; url: string; summary?: string; publishedAt?: string;
@@ -100,4 +100,32 @@ export function matchesResearchEvidence(story: SearchStory, filter: "all" | "med
 export function isRecentPublication(value: string | undefined, days: number, now = Date.now()): boolean {
   const time = Date.parse(value || "");
   return Number.isFinite(time) && time >= now - days * 86_400_000 && time <= now + 300_000;
+}
+export type ResearchKept = "saved" | "captured";
+
+/** The key Save to Monitor stores a result under (publisher URL, canonical). */
+export function researchStoryKey(url: string): string {
+  return canonicalWebUrl(attributedArticle({ url }).url);
+}
+
+/** Keys of the stories currently in Monitor; a row without a status counts as active. */
+export function monitoredStoryKeys(rows: ReadonlyArray<{ url: string; status?: string }>): Set<string> {
+  return new Set(
+    rows.filter((row) => (row.status || "active") === "active").map((row) => researchStoryKey(row.url)),
+  );
+}
+
+/**
+ * What the owner already did with a Research result. A result whose story is in
+ * Monitor is "saved" on every visit and device (an archived story can be saved
+ * again, which brings it back); a capture made in this browser session is
+ * remembered with the search.
+ */
+export function researchKeptState(
+  story: { url: string },
+  captured: ReadonlySet<string>,
+  monitored: ReadonlySet<string>,
+): ResearchKept | undefined {
+  if (captured.has(story.url)) return "captured";
+  return monitored.has(researchStoryKey(story.url)) ? "saved" : undefined;
 }
