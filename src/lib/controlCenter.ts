@@ -317,19 +317,24 @@ async function aiRerank(kind: StreamKind, context?: string) {
 }
 
 let industryFlight: Promise<Awaited<ReturnType<typeof collectIndustryOnce>>> | null = null;
-export function runIndustryCollector(useAi = false) {
-  if (!industryFlight) industryFlight = collectIndustryOnce(useAi).finally(() => { industryFlight = null; });
+/**
+ * `retryDiscovery` is for the owner's own "Refresh feeds": it tries sources
+ * whose feed discovery is paused, since a short outage or challenge page can
+ * look like a page without a feed. Automatic refreshes respect the pause.
+ */
+export function runIndustryCollector(useAi = false, options: { retryDiscovery?: boolean } = {}) {
+  if (!industryFlight) industryFlight = collectIndustryOnce(useAi, options.retryDiscovery === true).finally(() => { industryFlight = null; });
   return industryFlight;
 }
 const DISCOVERY_RETRY_MS = 24 * 3_600_000;
 const DISCOVERY_FAILED = /No readable RSS\/Atom feed found/;
-async function collectIndustryOnce(useAi: boolean) {
+async function collectIndustryOnce(useAi: boolean, retryDiscovery = false) {
   const rows = await db.feedSources.toArray();
   const sources = groupFeedSources(rows).filter((s) => s.enabled);
   if (!sources.length) {
     await writeCollectorHealth("feeds", "Trends", "not-configured", "No enabled trend sources.");
     queueCloudPush();
-    return { added: 0, errors: [] as string[], checked: 0, total: 0 };
+    return { added: 0, errors: [] as string[], checked: 0, total: 0, accessBlocked: null as string | null };
   }
   const results: Awaited<ReturnType<typeof collectIndustry>>["results"] = [];
   let accessBlocked: string | null = null;
@@ -342,7 +347,7 @@ async function collectIndustryOnce(useAi: boolean) {
     return failedAt ? failedAt + DISCOVERY_RETRY_MS : 0;
   };
   const paused = new Set<string>();
-  for (const source of sources) {
+  for (const source of retryDiscovery ? [] : sources) {
     const until = discoveryPausedUntil(source);
     if (until <= Date.now()) continue;
     paused.add(source.id);
@@ -434,7 +439,7 @@ async function collectIndustryOnce(useAi: boolean) {
     errors.length ? errors.slice(0, 3).join(" · ") : undefined,
   );
   queueCloudPush();
-  return { added, errors, checked, total: sources.length };
+  return { added, errors, checked, total: sources.length, accessBlocked: checked ? null : accessBlocked };
 }
 
 let mentionFlight: Promise<Awaited<ReturnType<typeof collectMentionsOnce>>> | null = null;

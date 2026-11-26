@@ -19,7 +19,7 @@ import { toast } from "sonner";
 import { useFeedSources, useStreamByKind } from "@/hooks/useTableData";
 import { db } from "@/lib/db";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
-import { localScore, runIndustryCollector } from "@/lib/controlCenter";
+import { accessBlockedMessage, localScore, runIndustryCollector } from "@/lib/controlCenter";
 import { ensureFeedSource } from "@/lib/intelligenceSources";
 import { removeFeedSources, restoreFeedSources } from "@/lib/intelligenceSourceManagement";
 import { deduplicateStreamItems, groupFeedSources } from "@/lib/intelligencePresentation";
@@ -264,19 +264,22 @@ export default function IndustryPage() {
   const refresh = async () => {
     setBusy(true);
     try {
-      const { added, errors, checked, total } = await runIndustryCollector();
+      const { added, errors, checked, total, accessBlocked } = await runIndustryCollector(false, {
+        retryDiscovery: true,
+      });
       const unavailable = total > 0 && checked === 0;
       toast[unavailable || errors.length ? "warning" : "success"](
         unavailable
-          ? "Tracked feeds unavailable — no fresh coverage verified"
+          ? accessBlocked
+            ? "Feeds not refreshed — Cloudflare Access sign-in required"
+            : "Tracked feeds unavailable — no fresh coverage verified"
           : added
             ? `${added} new ${added === 1 ? "story" : "stories"}`
             : "Feed refresh finished — no new published stories",
         {
-          description: [
-            `${checked}/${total} feeds checked successfully`,
-            ...errors.slice(0, 2),
-          ].join(" · "),
+          description: accessBlocked
+            ? accessBlocked
+            : [`${checked}/${total} feeds checked successfully`, ...errors.slice(0, 2)].join(" · "),
         },
       );
     } catch (error: any) {
@@ -376,10 +379,20 @@ export default function IndustryPage() {
         );
       }
     } catch (error: any) {
+      const blocked = accessBlockedMessage(error);
       setLookupStatus(
-        "The latest search failed. Previous results keep their original query and retrieval date.",
+        blocked
+          ? `${blocked} Previous results keep their original query and retrieval date.`
+          : "The latest search failed. Previous results keep their original query and retrieval date.",
       );
-      toast.error("Live topic search failed", { description: String(error?.message ?? error) });
+      toast.error(
+        blocked
+          ? "Search not run — Cloudflare Access sign-in required"
+          : "Live topic search failed",
+        {
+          description: blocked ?? String(error?.message ?? error),
+        },
+      );
     } finally {
       setSearching(false);
       searchLock.current = false;

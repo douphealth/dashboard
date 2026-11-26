@@ -45,6 +45,8 @@ describe("collectors blocked by origin Cloudflare Access", () => {
     const result = await runIndustryCollector(false);
     expect(result.checked).toBe(0);
     expect(result.errors.join(" ")).toMatch(ACCESS);
+    // The refresh toast can name the Access reason instead of a generic outage.
+    expect(result.accessBlocked).toMatch(ACCESS);
     const health = await db.syncHealth.get("feeds");
     expect(health?.status).toBe("error");
     expect(health?.detail).toMatch(ACCESS);

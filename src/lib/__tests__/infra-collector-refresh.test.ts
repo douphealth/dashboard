@@ -101,4 +101,26 @@ describe("Refresh feeds", () => {
     await runIndustryCollector(false);
     expect(calls.industryIds[2]).toEqual(["src-01", "src-02"]);
   });
+
+  it("lets a manual refresh retry discovery that is paused after a failure", async () => {
+    await db.feedSources.add(source(1));
+    vi.mocked(collectIndustry).mockImplementation((async ({ data }: IndustryInput) => {
+      calls.industryIds.push(data.sources.map((s) => s.id));
+      return {
+        results: data.sources.map((s) => ({
+          sourceId: s.id,
+          feedUrl: null,
+          items: [],
+          error: "No readable RSS/Atom feed found. Add the publisher's exact feed URL.",
+        })),
+      };
+    }) as never);
+    await runIndustryCollector(false);
+    // The automatic refresh respects the pause...
+    await runIndustryCollector(false);
+    expect(calls.industryIds).toEqual([["src-01"]]);
+    // ...but the owner pressing "Refresh feeds" tries the page again now.
+    await runIndustryCollector(false, { retryDiscovery: true });
+    expect(calls.industryIds).toEqual([["src-01"], ["src-01"]]);
+  });
 });
