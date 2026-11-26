@@ -1,4 +1,4 @@
-import { canonicalWebUrl, publisherHost } from "./intelligenceQuality";
+import { canonicalWebUrl, PUBLISHER_SUFFIX, publisherHost } from "./intelligenceQuality";
 
 export type SearchStory = {
   title: string; url: string; summary?: string; publishedAt?: string;
@@ -19,7 +19,7 @@ const strength = (story: SearchStory) => story.evidenceLevel === "high" ? 2 : st
 export function titleKeys(story: SearchStory): string[] {
   const title = story.title
     .toLowerCase()
-    .replace(/\s[-|–—]\s[^-|–—]{2,60}$/, "")
+    .replace(PUBLISHER_SUFFIX, "")
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
   if (title.length < 25) return [];

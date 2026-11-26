@@ -1,5 +1,11 @@
 import type { FeedSource, StreamItem } from "./db";
-import { attributedArticle, canonicalWebUrl, normalizeIntelText } from "./intelligenceQuality";
+import {
+  attributedArticle,
+  canonicalWebUrl,
+  isGoogleNewsUrl,
+  isSameArticle,
+  normalizeIntelText,
+} from "./intelligenceQuality";
 
 export type FeedSourceGroup = FeedSource & { memberIds: string[]; duplicateCount: number };
 export type StreamItemGroup = StreamItem & { memberIds: string[]; duplicateCount: number };
@@ -39,6 +45,7 @@ export function deduplicateStreamItems(
   watchIdentities?: ReadonlyMap<string, string>,
 ): StreamItemGroup[] {
   const groups = new Map<string, StreamItem[]>();
+  const scopes = new Map<string, string>();
   for (const record of records) {
     const identity = record.kind === "mention"
       ? watchIdentities?.get(record.sourceId || "") || record.sourceId || normalizeIntelText(record.matchedTerm || "")
@@ -46,14 +53,33 @@ export function deduplicateStreamItems(
     const key = JSON.stringify([record.kind, canonicalWebUrl(record.url), identity, record.status]);
     const members = groups.get(key) || [];
     members.push(record); groups.set(key, members);
+    scopes.set(key, JSON.stringify([record.kind, identity, record.status]));
+  }
+  // A Google News copy (opaque URL, " - Publisher" title) and the publisher URL of
+  // the same mention are one article: same rule, status, publisher and headline.
+  const keys = [...groups.keys()];
+  for (let index = 0; index < keys.length; index++) {
+    const members = groups.get(keys[index]);
+    if (!members || members[0].kind !== "mention") continue;
+    for (let other = index + 1; other < keys.length; other++) {
+      const candidates = groups.get(keys[other]);
+      if (!candidates || scopes.get(keys[other]) !== scopes.get(keys[index])) continue;
+      const dated = (item: StreamItem) => ({ ...item, publishedAt: item.dateBasis === "published" ? item.publishedAt : undefined });
+      if (!members.some(a => candidates.some(b => isSameArticle(dated(a), dated(b))))) continue;
+      members.push(...candidates);
+      groups.delete(keys[other]);
+    }
   }
   return [...groups.values()].map(members => {
     const evidence = (item: StreamItem) =>
       (item.evidenceType === "direct-feed" || item.evidenceType === "tracked-feed" ? 4 : 0) +
       (item.dateBasis === "published" ? 2 : 0) + (item.summary ? 1 : 0);
     const ordered = [...members].sort((a, b) => evidence(b) - evidence(a) || a.id.localeCompare(b.id));
+    const lead = ordered[0];
+    // Keep the best-evidenced record, but link to the publisher, not the aggregator.
+    const direct = isGoogleNewsUrl(lead.url) ? ordered.find(row => !isGoogleNewsUrl(row.url)) : undefined;
     return {
-      ...attributedArticle(ordered[0]),
+      ...attributedArticle(direct ? { ...lead, url: direct.url, title: direct.title, summary: direct.summary || lead.summary } : lead),
       discoveredAt: ordered.map(row => row.discoveredAt).filter(Boolean).sort()[0] || ordered[0].discoveredAt,
       memberIds: ordered.map(row => row.id).sort(),
       duplicateCount: ordered.length - 1,

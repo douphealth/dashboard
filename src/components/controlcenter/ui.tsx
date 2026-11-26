@@ -91,10 +91,13 @@ export function StreamRow({
   item,
   onArchive,
   isNew = false,
+  selected = false,
 }: {
   item: StreamItem & { memberIds?: string[]; duplicateCount?: number };
   onArchive?: () => void | Promise<void>;
   isNew?: boolean;
+  /** Keyboard/triage selection highlight. */
+  selected?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   const [captured, setCaptured] = useState(false);
@@ -121,7 +124,10 @@ export function StreamRow({
   }
 
   return (
-    <article className="cc-stream-row rounded-2xl border border-border bg-card p-4 transition-colors hover:border-primary/30 sm:p-5">
+    <article
+      aria-current={selected || undefined}
+      className={`cc-stream-row rounded-2xl border bg-card p-4 transition-colors hover:border-primary/30 sm:p-5 ${selected ? "border-primary ring-2 ring-primary/30" : "border-border"}`}
+    >
       <div className="flex items-start gap-3">
         <span
           className="cc-stream-priority shrink-0"

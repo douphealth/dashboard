@@ -1,8 +1,10 @@
 import CollectorStatusPanel from "@/components/controlcenter/CollectorStatusPanel";
-import { isOwnedDomainCoverage } from "@/lib/intelligenceRunQuality";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { isMutedCoverage, isOwnedDomainCoverage } from "@/lib/intelligenceRunQuality";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Archive,
+  BellOff,
   Download,
   FileText,
   Pencil,
@@ -17,11 +19,16 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { useStreamByKind, useWatchTerms } from "@/hooks/useTableData";
+import { useStreamByKind, useSyncHealth, useWatchTerms, useWebsites } from "@/hooks/useTableData";
 import { ensureWatchTerm, groupWatchTerms, watchIdentityKey } from "@/lib/watchTerms";
 import { db, type WatchTermType } from "@/lib/db";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
-import { runMentionCollector } from "@/lib/controlCenter";
+import {
+  archiveStreamItems,
+  captureStreamItem,
+  restoreStreamItems,
+  runMentionCollector,
+} from "@/lib/controlCenter";
 import { deduplicateStreamItems } from "@/lib/intelligencePresentation";
 import { removeWatchTerms, restoreWatchTerms } from "@/lib/intelligenceSourceManagement";
 import {
@@ -31,8 +38,15 @@ import {
   IntelligenceEmpty,
   downloadIntelligenceCsv,
 } from "@/components/controlcenter/IntelligenceWorkspace";
-import { isRecentIso } from "@/lib/intelligenceQuality";
-import { EVIDENCE_LABEL, isNewSince, markVisit, readLastVisit } from "@/lib/mentionsVisit";
+import { isRecentIso, publisherHost } from "@/lib/intelligenceQuality";
+import {
+  compareMentionsNewest,
+  evidenceLabel,
+  hasPublishedDate,
+  isNewSince,
+  markVisit,
+  readLastVisit,
+} from "@/lib/mentionsVisit";
 import { CCHeader, EmptyState, Panel, StreamRow, relTime } from "@/components/controlcenter/ui";
 
 const TYPES: { id: WatchTermType; label: string; hint: string }[] = [
@@ -72,6 +86,7 @@ export default function MentionsPage() {
   const [type, setType] = useState<WatchTermType>("brand");
   const [anchors, setAnchors] = useState("");
   const [negatives, setNegatives] = useState("");
+  const [aliases, setAliases] = useState("");
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
   const [confidence, setConfidence] = useState<"all" | "high" | "medium">("all");
@@ -104,10 +119,42 @@ export default function MentionsPage() {
   const [editingRule, setEditingRule] = useState("");
   const [editAnchors, setEditAnchors] = useState("");
   const [editNegatives, setEditNegatives] = useState("");
+  const [editAliases, setEditAliases] = useState("");
   const autoScanStarted = useRef(false);
   const [report, setReport] = useState<Awaited<ReturnType<typeof runMentionCollector>> | null>(
     null,
   );
+  // The last scan report is kept on the mentions health row, so it survives navigation.
+  const health = useSyncHealth();
+  const savedReportJson = health.find((row) => row.id === "mentions")?.report;
+  const savedReport = useMemo(() => {
+    if (!savedReportJson) return null;
+    try {
+      return JSON.parse(savedReportJson) as Awaited<ReturnType<typeof runMentionCollector>> & {
+        at?: string;
+        staleOnly?: boolean;
+      };
+    } catch {
+      return null;
+    }
+  }, [savedReportJson]);
+  const shownReport = report ?? savedReport;
+  const websites = useWebsites();
+  const ownedHosts = useMemo(
+    () =>
+      websites
+        .map((site) => {
+          try {
+            return new URL(site.url).hostname.replace(/^www\./, "").toLowerCase();
+          } catch {
+            return "";
+          }
+        })
+        .filter(Boolean),
+    [websites],
+  );
+  const [showUnverified, setShowUnverified] = useState(false);
+  const [cursor, setCursor] = useState(-1);
 
   const externalMentions = useMemo(
     () =>
@@ -115,16 +162,29 @@ export default function MentionsPage() {
         items
           .filter((item) => item.kind === "mention")
           .filter((item) => {
+            // Portfolio pages and publishers muted for the rule are not external coverage.
             const watch = watchById.get(item.sourceId || "");
-            return !watch || !isOwnedDomainCoverage(watch, item);
+            return (
+              !isOwnedDomainCoverage(watch || { type: "", term: "" }, item, ownedHosts) &&
+              !isMutedCoverage(item, watch?.mutedHosts)
+            );
           }),
         watchIdentities,
       ),
-    [items, watchById, watchIdentities],
+    [items, watchById, watchIdentities, ownedHosts],
   );
+  // Low confidence = Google News hit whose headline does not show the identity.
+  const verifiedMentions = useMemo(
+    () => externalMentions.filter((item) => item.confidence !== "low"),
+    [externalMentions],
+  );
+  const unverifiedCount = externalMentions.filter(
+    (item) => item.confidence === "low" && item.status === (showArchived ? "archived" : "active"),
+  ).length;
+  const reviewable = showUnverified ? externalMentions : verifiedMentions;
   const mentions = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return externalMentions
+    return reviewable
       .filter((item) => item.status === (showArchived ? "archived" : "active"))
       .filter(
         (item) =>
@@ -153,11 +213,11 @@ export default function MentionsPage() {
       .sort((a, b) => {
         const rank = (value?: string) => (value === "high" ? 0 : value === "medium" ? 1 : 2);
         return sort === "confidence"
-          ? rank(a.confidence) - rank(b.confidence) || b.publishedAt.localeCompare(a.publishedAt)
-          : b.publishedAt.localeCompare(a.publishedAt) || rank(a.confidence) - rank(b.confidence);
+          ? rank(a.confidence) - rank(b.confidence) || compareMentionsNewest(a, b)
+          : compareMentionsNewest(a, b) || rank(a.confidence) - rank(b.confidence);
       });
   }, [
-    externalMentions,
+    reviewable,
     search,
     confidence,
     showArchived,
@@ -171,14 +231,15 @@ export default function MentionsPage() {
     since,
   ]);
   const newCount = useMemo(
-    () => externalMentions.filter((i) => i.status === "active" && isNewSince(i.discoveredAt, since)).length,
-    [externalMentions, since],
+    () => verifiedMentions.filter((i) => i.status === "active" && isNewSince(i.discoveredAt, since)).length,
+    [verifiedMentions, since],
   );
   const evidenceCounts = useMemo(() => {
     const m = new Map<string, number>();
-    for (const i of externalMentions) if (i.status === "active") m.set(i.evidenceType || "unknown", (m.get(i.evidenceType || "unknown") ?? 0) + 1);
+    const status = showArchived ? "archived" : "active";
+    for (const i of reviewable) if (i.status === status) m.set(i.evidenceType || "unknown", (m.get(i.evidenceType || "unknown") ?? 0) + 1);
     return [...m].sort((a, b) => b[1] - a[1]);
-  }, [externalMentions]);
+  }, [reviewable, showArchived]);
 
   const highConfidence = externalMentions.filter(
     (item) =>
@@ -193,7 +254,7 @@ export default function MentionsPage() {
   const rulesNeedingAttention = enabledTerms.filter(
     (watch) => watch.lastError || !watch.lastSuccessAt || !isRecentIso(watch.lastSuccessAt, 1),
   ).length;
-  const activeMentions = externalMentions.filter((item) => item.status === "active").length;
+  const activeMentions = verifiedMentions.filter((item) => item.status === "active").length;
   const visibleRules = terms.filter(
     (watch) =>
       !ruleQuery.trim() ||
@@ -217,7 +278,7 @@ export default function MentionsPage() {
     if (!stale) return;
     autoScanStarted.current = true;
     setBusy(true);
-    void runMentionCollector(false)
+    void runMentionCollector(false, { staleOnly: true })
       .then(setReport)
       .catch(() => {
         // Collector health captures the failure without interrupting navigation.
@@ -227,7 +288,128 @@ export default function MentionsPage() {
 
   useEffect(() => {
     setVisibleCount(40);
-  }, [search, confidence, watchFilter, showArchived, publicationDays, sort, evidence, onlyNew]);
+    setCursor(-1);
+  }, [search, confidence, watchFilter, showArchived, publicationDays, sort, evidence, onlyNew, showUnverified]);
+
+  const selected = cursor >= 0 ? mentions[cursor] : undefined;
+  const selectedHost = selected ? publisherHost(selected) : "";
+  const selectedWatch = selected
+    ? terms.find((watch) => watch.memberIds.includes(selected.sourceId || ""))
+    : undefined;
+  const fromSelectedHost = selectedHost
+    ? mentions.filter((item) => publisherHost(item) === selectedHost)
+    : [];
+
+  const archiveMany = useCallback(async (ids: string[], label: string) => {
+    const unique = [...new Set(ids)];
+    if (!unique.length) return;
+    try {
+      await archiveStreamItems(unique);
+      setCursor(-1);
+      toast.success(label, {
+        action: {
+          label: "Undo",
+          onClick: () =>
+            void restoreStreamItems(unique).catch((error) =>
+              toast.error("Undo was not saved", {
+                description: error instanceof Error ? error.message : "Please try again.",
+              }),
+            ),
+        },
+      });
+    } catch (error) {
+      toast.error("Archive was not saved", {
+        description: error instanceof Error ? error.message : "Please try again.",
+      });
+    }
+  }, []);
+
+  const muteSelectedHost = async () => {
+    if (!selectedWatch || !selectedHost) return;
+    const ids = selectedWatch.memberIds;
+    const previous = new Map(selectedWatch.records.map((row) => [row.id, row.mutedHosts]));
+    try {
+      await db.transaction("rw", db.watchTerms, async () => {
+        for (const row of selectedWatch.records)
+          await db.watchTerms.update(row.id, {
+            mutedHosts: [...new Set([...(row.mutedHosts || []), selectedHost])],
+          });
+      });
+      ids.forEach((id) => markCloudRecordDirty("watchTerms", id));
+      queueCloudPush();
+      setCursor(-1);
+      toast.success(`Muted ${selectedHost} for ${selectedWatch.term}`, {
+        description: "Its results are hidden now and skipped by future scans.",
+        action: {
+          label: "Undo",
+          onClick: () =>
+            void (async () => {
+              await db.transaction("rw", db.watchTerms, async () => {
+                for (const id of ids)
+                  await db.watchTerms.update(id, { mutedHosts: previous.get(id) });
+              });
+              ids.forEach((id) => markCloudRecordDirty("watchTerms", id));
+              queueCloudPush();
+            })(),
+        },
+      });
+    } catch (error) {
+      toast.error("Mute was not saved", {
+        description: error instanceof Error ? error.message : "Please try again.",
+      });
+    }
+  };
+
+  // Inbox keys: j/k move, e archive, c capture. Ignored while typing or in a dialog.
+  useEffect(() => {
+    if (tab !== "coverage") return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+      const element = document.activeElement as HTMLElement | null;
+      if (element && (element.matches("input, textarea, select") || element.isContentEditable)) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+      const limit = Math.min(mentions.length, visibleCount);
+      if (event.key === "j" || event.key === "k") {
+        if (!limit) return;
+        event.preventDefault();
+        setCursor((current) =>
+          event.key === "j" ? Math.min(limit - 1, current + 1) : Math.max(0, current - 1),
+        );
+        return;
+      }
+      const item = cursor >= 0 ? mentions[cursor] : undefined;
+      if (!item) return;
+      if (event.key === "e" && item.status === "active") {
+        event.preventDefault();
+        void archiveMany(item.memberIds, "Mention archived");
+      } else if (event.key === "c") {
+        event.preventDefault();
+        void captureStreamItem(item.id, item.memberIds).then(
+          (outcome) =>
+            toast.success(
+              outcome === "created"
+                ? "Saved to Captures"
+                : outcome === "trash"
+                  ? "An earlier capture is in Trash"
+                  : "Already captured",
+            ),
+          (error) =>
+            toast.error("Capture was not saved", {
+              description: error instanceof Error ? error.message : "Please try again.",
+            }),
+        );
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tab, mentions, visibleCount, cursor, archiveMany]);
+
+  useEffect(() => {
+    if (cursor < 0) return;
+    document
+      .querySelector<HTMLElement>(`[data-mention-index="${cursor}"]`)
+      ?.scrollIntoView({ block: "nearest" });
+  }, [cursor]);
 
   const addTerm = async () => {
     if (ruleLock.current) return;
@@ -253,6 +435,14 @@ export default function MentionsPage() {
       .split(",")
       .map((value) => value.trim())
       .filter(Boolean);
+    const aliasList = [
+      ...new Set(
+        aliases
+          .split(",")
+          .map((value) => value.trim())
+          .filter(Boolean),
+      ),
+    ].slice(0, 4);
 
     if (type === "name" && !anchorList.length) {
       toast.error("A personal name needs at least one identity anchor", {
@@ -267,6 +457,7 @@ export default function MentionsPage() {
       type,
       anchors: anchorList,
       negatives: negativeList,
+      ...(type === "domain" || type === "brand" ? { aliases: aliasList } : {}),
       enabled: true,
       createdAt: new Date().toISOString(),
     };
@@ -296,6 +487,7 @@ export default function MentionsPage() {
     setTerm("");
     setAnchors("");
     setNegatives("");
+    setAliases("");
     toast.success(`Watching “${record.term}”`);
   };
 
@@ -322,7 +514,7 @@ export default function MentionsPage() {
               : "Scan completed: no matching external coverage",
           {
             description:
-              "Search results cover the providers checked, not the entire web. Owned-domain articles are excluded.",
+              "Search results cover the providers checked, not the entire web. Pages on your portfolio sites are excluded.",
           },
         );
     } catch (error: any) {
@@ -355,6 +547,7 @@ export default function MentionsPage() {
     setPublicationDays(0);
     setEvidence("all");
     setOnlyNew(false);
+    setShowUnverified(false);
   };
 
   return (
@@ -434,6 +627,7 @@ export default function MentionsPage() {
             title="Your mention inbox"
             description="External coverage of the identities you watch. Identity confidence describes the match; the publisher's claims remain unverified."
             actions={
+              <>
               <button
                 type="button"
                 disabled={!mentions.length}
@@ -469,6 +663,24 @@ export default function MentionsPage() {
                 <Download size={14} />
                 Export view
               </button>
+              {!showArchived && (
+                <button
+                  type="button"
+                  disabled={!mentions.length}
+                  className="btn-secondary"
+                  title="Archive every mention matching the current filters. You can undo."
+                  onClick={() =>
+                    void archiveMany(
+                      mentions.flatMap((item) => item.memberIds),
+                      `${mentions.length} mention${mentions.length === 1 ? "" : "s"} archived`,
+                    )
+                  }
+                >
+                  <Archive size={14} />
+                  Archive all in view ({mentions.length})
+                </button>
+              )}
+              </>
             }
           />
           <div className="intel-toolbar">
@@ -524,7 +736,7 @@ export default function MentionsPage() {
               <option value="all">All source types</option>
               {evidenceCounts.map(([k, n]) => (
                 <option key={k} value={k}>
-                  {(EVIDENCE_LABEL[k] ?? (k === "unknown" ? "Source not recorded" : k)) + " · " + n}
+                  {evidenceLabel(k) + " · " + n}
                 </option>
               ))}
             </select>
@@ -537,6 +749,16 @@ export default function MentionsPage() {
               className={onlyNew ? "btn-primary" : "btn-secondary"}
             >
               New since last visit · {newCount}
+            </button>
+            <button
+              type="button"
+              aria-pressed={showUnverified}
+              onClick={() => setShowUnverified((v) => !v)}
+              disabled={!unverifiedCount && !showUnverified}
+              title="Google News returned these for the exact search, but the headline does not show the identity. Open the article to confirm."
+              className={showUnverified ? "btn-primary" : "btn-secondary"}
+            >
+              Show unverified search hits · {unverifiedCount}
             </button>
             <select
               aria-label="Sort mentions"
@@ -560,7 +782,8 @@ export default function MentionsPage() {
           <div className="intel-filter-note">
             <span>
               {mentions.length} matching {showArchived ? "archived" : "active"} results ·
-              Owned-domain pages excluded
+              Your portfolio sites excluded
+              {showUnverified ? " · Unverified search hits included" : ""}
               {publicationDays
                 ? " · Published dates required"
                 : " · Undated discoveries may be included"}
@@ -571,6 +794,7 @@ export default function MentionsPage() {
               showArchived ||
               evidence !== "all" ||
               onlyNew ||
+              showUnverified ||
               publicationDays !== 0) && (
               <button type="button" className="intel-link-button" onClick={resetView}>
                 Reset filters
@@ -594,10 +818,67 @@ export default function MentionsPage() {
               </div>
             </div>
           )}
+          {selected && (
+            <div className="intel-notice" role="status" aria-label="Selected mention actions">
+              <SlidersHorizontal size={16} />
+              <div className="min-w-0 space-y-2">
+                <p className="truncate">
+                  <strong className="text-foreground">Selected:</strong> {selected.title}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {selectedHost && !showArchived && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() =>
+                        void archiveMany(
+                          fromSelectedHost.flatMap((item) => item.memberIds),
+                          `${fromSelectedHost.length} mention${fromSelectedHost.length === 1 ? "" : "s"} from ${selectedHost} archived`,
+                        )
+                      }
+                    >
+                      <Archive size={14} />
+                      Archive all from {selectedHost} ({fromSelectedHost.length})
+                    </button>
+                  )}
+                  {selectedHost && selectedWatch && (
+                    <button type="button" className="btn-secondary" onClick={() => void muteSelectedHost()}>
+                      <BellOff size={14} />
+                      Mute {selectedHost} for {selectedWatch.term}
+                    </button>
+                  )}
+                  <button type="button" className="intel-link-button" onClick={() => setCursor(-1)}>
+                    Clear selection
+                  </button>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Keys: j / k move · e archive · c capture
+                </p>
+              </div>
+            </div>
+          )}
           {mentions.length ? (
             <div className="grid gap-3">
-              {mentions.slice(0, visibleCount).map((item) => (
-                <StreamRow key={item.id} item={item} isNew={isNewSince(item.discoveredAt, since)} />
+              {mentions.slice(0, visibleCount).map((item, index, shown) => (
+                <div
+                  key={item.id}
+                  data-mention-index={index}
+                  className="grid gap-3"
+                  onClickCapture={() => setCursor(index)}
+                >
+                  {sort === "newest" &&
+                    !hasPublishedDate(item) &&
+                    (index === 0 || hasPublishedDate(shown[index - 1])) && (
+                      <h3 className="pt-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                        Date unknown · sorted by when a scan found them
+                      </h3>
+                    )}
+                  <StreamRow
+                    item={item}
+                    isNew={isNewSince(item.discoveredAt, since)}
+                    selected={index === cursor}
+                  />
+                </div>
               ))}
               {mentions.length > visibleCount && (
                 <button
@@ -686,6 +967,20 @@ export default function MentionsPage() {
                   />
                   <small>Comma-separated phrases that indicate an unrelated result.</small>
                 </label>
+                {(type === "domain" || type === "brand") && (
+                  <label className="intel-field">
+                    Also known as
+                    <input
+                      value={aliases}
+                      onChange={(event) => setAliases(event.target.value)}
+                      placeholder="e.g. Gear Up To Fit"
+                    />
+                    <small>
+                      Up to 4 comma-separated names people write instead. Used to search and match;
+                      the rule itself does not change.
+                    </small>
+                  </label>
+                )}
               </div>
               <div className="intel-form-footer">
                 <p>{TYPES.find((option) => option.id === type)?.hint}</p>
@@ -745,6 +1040,7 @@ export default function MentionsPage() {
                       </div>
                       <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
                         Anchors: {watch.anchors?.join(", ") || "None"}
+                        {!!watch.aliases?.length && ` · Also known as: ${watch.aliases.join(", ")}`}
                         {!!watch.negatives?.length && ` · Excludes: ${watch.negatives.join(", ")}`}
                       </p>
                       {watch.lastError && (
@@ -775,6 +1071,18 @@ export default function MentionsPage() {
                                       .filter(Boolean),
                                   ),
                                 ],
+                                ...(watch.type === "domain" || watch.type === "brand"
+                                  ? {
+                                      aliases: [
+                                        ...new Set(
+                                          editAliases
+                                            .split(",")
+                                            .map((value) => value.trim())
+                                            .filter(Boolean),
+                                        ),
+                                      ].slice(0, 4),
+                                    }
+                                  : {}),
                                 lastCheckedAt: undefined,
                                 lastSuccessAt: undefined,
                                 lastError: undefined,
@@ -815,6 +1123,15 @@ export default function MentionsPage() {
                                 onChange={(event) => setEditNegatives(event.target.value)}
                               />
                             </label>
+                            {(watch.type === "domain" || watch.type === "brand") && (
+                              <label className="intel-field">
+                                Also known as
+                                <input
+                                  value={editAliases}
+                                  onChange={(event) => setEditAliases(event.target.value)}
+                                />
+                              </label>
+                            )}
                           </div>
                           <div className="flex gap-2">
                             <button
@@ -845,6 +1162,7 @@ export default function MentionsPage() {
                           setEditingRule(watch.id);
                           setEditAnchors((watch.anchors || []).join(", "));
                           setEditNegatives((watch.negatives || []).join(", "));
+                          setEditAliases((watch.aliases || []).join(", "));
                         }}
                       >
                         <Pencil size={15} />
@@ -915,13 +1233,19 @@ export default function MentionsPage() {
             title="Know what was actually checked"
             description="A scan covers the providers it can reach, not the entire web. Undated search results are discoveries, not proof of recent publication."
           />
-          {report ? (
+          {shownReport ? (
             <>
+              {!report && savedReport?.at && (
+                <p className="text-xs text-muted-foreground">
+                  Last saved scan report · {relTime(savedReport.at)}
+                  {savedReport.staleOnly ? " · automatic re-check of rules not checked in 6 hours" : ""}
+                </p>
+              )}
               <div
                 role="status"
                 className="intel-notice"
                 data-tone={
-                  report.outcome === "unavailable" || report.partial || report.failed
+                  shownReport.outcome === "unavailable" || shownReport.partial || shownReport.failed
                     ? "warning"
                     : undefined
                 }
@@ -929,20 +1253,22 @@ export default function MentionsPage() {
                 <ShieldCheck size={18} />
                 <div>
                   <strong className="text-foreground">
-                    {report.checked}/{report.total} terms checked · {report.matched} identity
-                    matches · {report.added} newly saved.
+                    {shownReport.checked}/{shownReport.total} terms checked · {shownReport.matched}{" "}
+                    identity matches
+                    {shownReport.unverified ? ` · ${shownReport.unverified} unverified search hits` : ""}{" "}
+                    · {shownReport.added} newly saved.
                   </strong>
                   <p>
-                    {report.outcome === "unavailable"
+                    {shownReport.outcome === "unavailable"
                       ? "No provider completed this scan. Coverage remains unknown."
-                      : report.partial || report.failed
+                      : shownReport.partial || shownReport.failed
                         ? "Some checks failed. The saved matches do not represent complete coverage."
                         : "Configured checks completed. Results still require source review."}
                   </p>
                 </div>
               </div>
               <div className="intel-source-list">
-                {report.details.map((detail) => (
+                {shownReport.details.map((detail) => (
                   <article key={detail.termId} className="intel-source-row">
                     <div className="intel-source-body">
                       <div className="intel-source-title">
@@ -956,10 +1282,30 @@ export default function MentionsPage() {
                       </div>
                       <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
                         {detail.checked
-                          ? `${detail.matches} identity matches from ${detail.candidates} candidates · ${detail.excludedOwned} owned pages excluded`
+                          ? `${detail.matches} identity matches from ${detail.candidates} candidates · ${detail.rejected ?? 0} rejected by identity rules · ${detail.excludedOwned} on your own sites` +
+                            (detail.unverified ? ` · ${detail.unverified} unverified search hits` : "") +
+                            (detail.muted ? ` · ${detail.muted} from muted publishers` : "")
                           : "No provider completed a trustworthy lookup for this term."}
-                        {detail.cached ? " · Cached lookup (up to 5 minutes)" : ""}
+                        {detail.cached
+                          ? ` · Cached lookup (${detail.cacheAgeMinutes ?? 0} min old)`
+                          : ""}
                       </p>
+                      {!!detail.rejectedSamples?.length && (
+                        <div className="mt-2 text-xs leading-relaxed text-muted-foreground">
+                          <p>Rejected examples (identity not found in title or snippet):</p>
+                          <ul className="mt-1 list-disc pl-5">
+                            {detail.rejectedSamples.map((title) => (
+                              <li key={title} className="break-words">
+                                {title}
+                              </li>
+                            ))}
+                          </ul>
+                          <p className="mt-1">
+                            If these are about you, add the name people use under Watch rules →
+                            edit → Also known as.
+                          </p>
+                        </div>
+                      )}
                       <div className="mt-3 flex flex-wrap gap-2">
                         {detail.providers?.map((provider) => (
                           <span
