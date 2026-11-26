@@ -289,6 +289,23 @@ export function matchWebsites(
   return matches.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
 }
 
+/** Identity checks the decision queue, Home and the morning email trust for mentions. */
+export const VERIFIED_IDENTITY: ReadonlySet<string> = new Set([
+  "exact-domain",
+  "exact-handle",
+  "anchored-name",
+  "exact-brand",
+]);
+
+/** Relevance a verified mention earns from its identity match alone (0 when unverified or low). */
+export function mentionIdentityRelevance(mention: {
+  verification?: string;
+  confidence?: string;
+}): number {
+  if (!VERIFIED_IDENTITY.has(mention.verification || "") || mention.confidence === "low") return 0;
+  return mention.confidence === "high" ? 35 : 25;
+}
+
 const SIGNAL =
   /\b(launch(?:es|ed)?|acquisition|funding|outage|breach|update[sd]?|release[sd]?|ban(?:ned)?|lawsuit|price[sd]?)\b/i;
 

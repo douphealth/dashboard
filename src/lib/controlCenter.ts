@@ -14,9 +14,9 @@ import { buildIntelligenceCapture } from "./intelligenceCapture";
 import { groupWatchTerms, watchIdentityKey } from "./watchTerms";
 import { stableBootstrapId } from "./bootstrapIdentity";
 import { groupFeedSources } from "./intelligencePresentation";
-import { buildNicheProfiles, compileTopics, scoreStory, type CompiledTopics, type NicheProfile } from "./intelligenceScore";
+import { buildNicheProfiles, compileTopics, mentionIdentityRelevance, scoreStory, type CompiledTopics, type NicheProfile } from "./intelligenceScore";
 import { feedSourceEvidence } from "./trendSources";
-import { industryRetentionIds } from "./trendRetention";
+import { beyondIndustryRetention, industryRetentionIds } from "./trendRetention";
 import {
   attributedArticle,
   canonicalWebUrl,
@@ -74,10 +74,12 @@ export function localScore(
   topics: readonly string[] | CompiledTopics = [],
   now = Date.now(),
   profiles: readonly NicheProfile[] = [],
+  extraRelevance = 0,
 ): number {
   // Relevance-first review priority (see intelligenceScore.ts). Scores describe
   // review priority only, never credibility; undated stories get no fresh boost.
-  return scoreStory(item, { topics, profiles }, now).score;
+  // Mentions pass their verified-identity relevance as extraRelevance.
+  return scoreStory(item, { topics, profiles, extraRelevance }, now).score;
 }
 
 export async function persistCollectedItems(
@@ -224,6 +226,8 @@ async function collectIndustryOnce(useAi: boolean) {
     const evidence = src ? feedSourceEvidence(src) : null;
     for (const item of r.items) {
       const sourcePublishedAt = item.publishedAt;
+      // Older than retention: it may have been archived and pruned already.
+      if (beyondIndustryRetention(sourcePublishedAt)) continue;
       const publishedAt = sourcePublishedAt ?? now;
       payload.push({
         title: item.title,
@@ -296,7 +300,7 @@ async function collectMentionsOnce(_useAi: boolean) {
     if (result.error) errors.push(`${result.term}: ${result.error}`);
     for (const item of result.items) payload.push({ ...item, source: item.source || "Publisher unavailable",
       sourceId: result.termId, matchedTerm: result.term, publishedAt: item.publishedAt || result.fetchedAt,
-      dateBasis: item.publishedAt ? "published" : "discovered", score: localScore({ ...item, publishedAt: item.publishedAt || result.fetchedAt, dateBasis: item.publishedAt ? "published" : "discovered" }),
+      dateBasis: item.publishedAt ? "published" : "discovered", score: localScore({ ...item, publishedAt: item.publishedAt || result.fetchedAt, dateBasis: item.publishedAt ? "published" : "discovered" }, [], Date.now(), [], mentionIdentityRelevance(item)),
       evidenceType: item.retrievalProviders?.length > 1 ? "multi-news"
         : item.retrievalProviders?.includes("Google News RSS") ? "google-news"
         : item.retrievalProviders?.includes("DataForSEO web search") ? "dataforseo"
@@ -310,7 +314,7 @@ async function collectMentionsOnce(_useAi: boolean) {
     if (!identity) continue;
     payload.push({ title: story.title, url: story.url, source: story.source, sourceUrl: story.sourceUrl,
       sourceId: term.id, matchedTerm: term.term, summary: story.summary, publishedAt: story.publishedAt,
-      dateBasis: "published", score: localScore(story), verification: identity.verification,
+      dateBasis: "published", score: localScore(story, [], Date.now(), [], mentionIdentityRelevance(identity)), verification: identity.verification,
       verificationReason: identity.reason, confidence: identity.confidence, matchedAnchors: identity.matchedAnchors, evidenceType: "tracked-feed" });
   }
   const added = await persistCollectedItems("mention", payload);

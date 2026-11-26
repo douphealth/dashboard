@@ -5,6 +5,21 @@ import { canonicalWebUrl } from "./intelligenceQuality";
 export const INDUSTRY_RETENTION_DAYS = 180;
 
 /**
+ * True when a feed item's publication date is older than the retention window.
+ * The collector skips such items: an archived story pruned after 180 days must
+ * not come back as a new active story while a slow feed still lists it.
+ * Undated items cannot be old, so they are never skipped.
+ */
+export function beyondIndustryRetention(
+  publishedAt: string | undefined,
+  now = Date.now(),
+  days = INDUSTRY_RETENTION_DAYS,
+): boolean {
+  const time = Date.parse(publishedAt || "");
+  return Number.isFinite(time) && time < now - days * 86_400_000;
+}
+
+/**
  * Archived Trends stories old enough to prune. Active stories, mentions and
  * anything captured as a task (stable or legacy capture id) are always kept.
  */
