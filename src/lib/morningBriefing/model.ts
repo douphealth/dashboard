@@ -19,7 +19,7 @@ export const BRIEFING_RETRY_HOURS = 5;
 export const BRIEFING_MAX_ATTEMPTS_PER_DAY = 6;
 
 import { canonicalWebUrl, isTrustedAudienceReading } from "../intelligenceQuality";
-import { comparableAudienceReadings, roundingUnit } from "../audienceMeasurements";
+import { comparableAudienceReadings, readingsForCurrentIdentity, roundingUnit } from "../audienceMeasurements";
 import type { AudienceReading } from "../db";
 import { buildNicheProfiles, compileTopics, effectiveStoryTime, HIGH_PRIORITY, mentionIdentityRelevance, scoreStory } from "../intelligenceScore";
 import { externalMentionFilter } from "../mentionVisibility";
@@ -664,7 +664,8 @@ export function audienceWeek(accounts: Rec[], readings: Rec[], nowMs: number) {
   const seen = new Set<string>();
   const moves: { label: string; delta: number; approximate: boolean }[] = [];
   for (const account of accounts) {
-    const series = (byAccount.get(str(account.id)) || []).sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt));
+    // After a profile URL edit, the previous account's readings are not this profile's growth.
+    const series = readingsForCurrentIdentity(byAccount.get(str(account.id)) || [], account).sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt));
     const latest = series.at(-1);
     if (!latest) continue;
     const latestAt = Date.parse(latest.capturedAt);
@@ -674,7 +675,10 @@ export function audienceWeek(accounts: Rec[], readings: Rec[], nowMs: number) {
       return age >= 6.5 * DAY_MS && age <= 10 * DAY_MS && comparableAudienceReadings(reading, latest);
     }).at(-1);
     if (!base) continue;
-    const identity = `${latest.provider || ""}|${latest.providerAccountId || latest.verifiedHandle?.toLowerCase() || str(account.id)}`;
+    // One audience per platform account: two URLs of the same profile count once, but the same
+    // handle on two platforms (the public-page fallback reports one provider name for all of them)
+    // is two audiences. The platform is part of the key, as in the Audience page's twin check.
+    const identity = JSON.stringify([str(account.platform), latest.provider || "", latest.providerAccountId || latest.verifiedHandle?.toLowerCase() || str(account.id)]);
     if (seen.has(identity)) continue;
     seen.add(identity);
     const now = latest.followers as number, before = base.followers as number;

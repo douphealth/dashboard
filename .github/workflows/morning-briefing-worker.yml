@@ -2,15 +2,23 @@ name: Deploy morning email sender
 on:
   push:
     branches: [main]
+    # The Worker bundles shared modules from src/ (audience maths, story scoring, sync
+    # protocol, ...), and the set grows over time, so any change under src/ redeploys it.
+    # src/lib/__tests__/morning-worker-deploy-paths.test.ts checks every bundled file is covered.
     paths:
       - "workers/morning-briefing-cron/**"
-      - "src/lib/morningBriefing/**"
-      - "src/lib/morningBriefing.server.ts"
-      - "src/lib/email-templates/morning-briefing.tsx"
-      - "src/lib/cloudSyncProtocol.ts"
+      - "src/**"
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig.json"
+      - ".github/workflows/morning-briefing-worker.yml"
   workflow_dispatch:
 permissions:
   contents: read
+# Pushes in quick succession deploy one after another; the newest commit always deploys last.
+concurrency:
+  group: morning-briefing-worker
+  cancel-in-progress: false
 jobs:
   deploy:
     runs-on: ubuntu-latest

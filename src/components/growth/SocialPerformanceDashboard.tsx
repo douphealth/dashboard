@@ -4,7 +4,7 @@ import { AlertTriangle, CalendarClock, Copy, ExternalLink, Lock, RefreshCw, Sear
 import { toast } from "sonner";
 import { useServerFn } from "@tanstack/react-start";
 import { getSocialPerformance } from "@/lib/growthData.functions";
-import { RATE_MIN_REACH, audienceSeries, growth, pctChange, publerQueueSummary, sortTopPosts, sumPeriod, totalAudience, unifiedBrands, type PeriodValue, type PublerAccount, type SocialPerformance, type TopPostSort } from "@/lib/socialPerformance";
+import { RATE_MIN_REACH, audienceSeries, brandSummary, growth, pctChange, socialEmptyText, socialKpis, sortTopPosts, sumPeriod, unifiedBrands, type PeriodValue, type PublerAccount, type SocialKpi, type SocialPerformance, type TopPostSort } from "@/lib/socialPerformance";
 import { readOwnerPasscode } from "@/lib/ownerPasscode";
 import OwnerUnlock from "@/components/OwnerUnlock";
 import { Delta, Kpi, Segmented, Spark, chartTooltip, nf } from "./GrowthUI";
@@ -14,6 +14,8 @@ const NET_LABEL: Record<string, string> = { instagram: "Instagram", facebook: "F
 const label = (n: string) => NET_LABEL[n] ?? NET_LABEL[n.split("_")[0]] ?? n;
 /** A failed queue read is "unknown"; a capped list is a lower bound ("100+"). */
 const queueText = (a: PublerAccount) => a.scheduled === null ? null : `${a.scheduled}${a.scheduledCapped ? "+" : ""}`;
+/** An unknown value is "—"; a total with unread inputs is a lower bound ("N+"). */
+const kpiText = (k: SocialKpi, format: (n: number) => string = nf.format) => (k.value === null ? "—" : `${format(k.value)}${k.lowerBound ? "+" : ""}`);
 /** Top posts rendered at once; the sort and filters still run over every account's selection. */
 const POSTS_PAGE = 60;
 
@@ -36,19 +38,18 @@ export default function SocialPerformanceDashboard() {
   const run = useCallback(async (force = false) => {
     if (!readOwnerPasscode()) { setUnlocked(false); return; }
     setUnlocked(true); setBusy(true); setErr(null);
-    try { setData(await load({ data: force ? { days, force: true } : { days } })); } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
+    // A failed load clears the figures: nothing from another period, and no 0 for "not loaded".
+    try { setData(await load({ data: force ? { days, force: true } : { days } })); } catch (e) { setData(null); setErr((e as Error).message); } finally { setBusy(false); }
   }, [days, load]);
   useEffect(() => { void run(); }, [run]);
 
   const brands = useMemo(() => (data?.brands ?? []).map((b) => ({ ...b, channels: b.channels.filter((c) => network === "all" || c.network === network) })), [data, network]);
   const networks = useMemo(() => [...new Set((data?.brands ?? []).flatMap((b) => b.channels.map((c) => c.network)))], [data]);
-  const tot = totalAudience(brands);
   const series = useMemo(() => audienceSeries(brands), [brands]);
-  const channelCount = brands.reduce((s, b) => s + b.channels.length, 0);
   const pub = data?.publerAccounts ?? [];
   const all = useMemo(() => (data ? unifiedBrands(data) : []), [data]);
-  // Unknown queues (Publer errors) are never summed as 0: "—" when none is known, "N+" when some are.
-  const queue = publerQueueSummary(pub);
+  // Unknown values (a failed request, provider, channel or queue) are "—" or "N+", never 0.
+  const kpi = socialKpis(err ? null : data, brands, days);
   const ins = data?.publerInsights ?? [];
   const pReach = sumPeriod(ins.map((i) => i.reach));
   const pEng = sumPeriod(ins.map((i) => i.engagement));
@@ -69,9 +70,6 @@ export default function SocialPerformanceDashboard() {
     return [...pub].sort((a, b) => acctSort === "workspace" ? a.workspace.localeCompare(b.workspace) || a.provider.localeCompare(b.provider) : k(b) - k(a));
   }, [pub, acctSort]);
   const copy = (url: string) => void navigator.clipboard.writeText(url).then(() => toast.success("Link copied"), () => toast.error("Could not copy"));
-  const igChannels = brands.flatMap((b) => b.channels).filter((c) => c.network === "instagram");
-  const igReachFailed = igChannels.filter((c) => c.reachError).length;
-  const igReach = igChannels.filter((c) => !c.reachError).reduce((s, c) => s + c.reach.reduce((x, p) => x + p.value, 0), 0);
 
   const header = (
     <div>
@@ -103,10 +101,10 @@ export default function SocialPerformanceDashboard() {
       ) : null}
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Kpi label="Total followers" value={nf.format(tot.latest)} hint={`${channelCount} tracked channels`} delta={tot.measured ? <span className={`text-xs font-semibold tabular-nums ${tot.change >= 0 ? "text-success" : "text-destructive"}`}>{tot.change >= 0 ? "+" : ""}{nf.format(tot.change)}</span> : <span className="text-xs text-muted-foreground">Change not measured</span>} />
-        <Kpi label="Instagram reach" value={igChannels.length && igReachFailed === igChannels.length ? "—" : nf.format(igReach)} accent="info" hint={igReachFailed ? `${igReachFailed} of ${igChannels.length} Instagram channels unavailable` : `sum over ${days} days`} />
-        <Kpi label="Posts queued" value={queue.queued === null ? "—" : `${queue.queued}${queue.lowerBound ? "+" : ""}`} accent="success" hint={queue.unknown ? `queue unknown for ${queue.unknown} of ${pub.length} accounts (Publer error)` : "scheduled in Publer"} />
-        <Kpi label="Accounts with empty queue" value={queue.empty === null ? "—" : String(queue.empty)} accent="warning" hint={queue.empty === null ? "no Publer account's queue could be read" : `of ${queue.known} Publer accounts with a known queue`} />
+        <Kpi label="Total followers" value={kpiText(kpi.followers)} hint={kpi.followers.hint} delta={kpi.followers.value === null ? undefined : kpi.followers.change !== null ? <span className={`text-xs font-semibold tabular-nums ${kpi.followers.change >= 0 ? "text-success" : "text-destructive"}`}>{kpi.followers.change >= 0 ? "+" : ""}{nf.format(kpi.followers.change)}</span> : <span className="text-xs text-muted-foreground">Change not measured</span>} />
+        <Kpi label="Instagram reach" value={kpiText(kpi.igReach)} accent="info" hint={kpi.igReach.hint} />
+        <Kpi label="Posts queued" value={kpiText(kpi.queued, String)} accent="success" hint={kpi.queued.hint} />
+        <Kpi label="Accounts with empty queue" value={kpiText(kpi.empty, String)} accent="warning" hint={kpi.empty.hint} />
       </div>
 
       {ins.length > 0 && (
@@ -123,8 +121,8 @@ export default function SocialPerformanceDashboard() {
         <div className="grid gap-3 md:grid-cols-2 2xl:grid-cols-3">
           {all.map((u) => {
             const chans = u.brand?.channels ?? [];
-            const fol = chans.reduce((s, c) => s + (growth(c.followers).latest ?? 0), 0);
-            const bq = publerQueueSummary(u.accounts);
+            const card = brandSummary(u, data?.providers?.publer);
+            const bq = card.queue;
             const locked = u.accounts.filter((a) => a.locked).length;
             const nets = [...new Set([...chans.map((c) => c.network), ...u.accounts.map((a) => a.provider)])];
             return (
@@ -134,13 +132,13 @@ export default function SocialPerformanceDashboard() {
                   <div className="min-w-0 flex-1"><div className="truncate text-sm font-bold">{u.label}</div>
                     <div className="flex flex-wrap gap-1 pt-0.5">
                       <span className={`rounded px-1.5 text-[10px] ${u.brand ? "bg-success/15 text-success" : "bg-muted text-muted-foreground"}`}>{u.brand ? "Metricool" : "No Metricool"}</span>
-                      <span className={`rounded px-1.5 text-[10px] ${u.accounts.length ? "bg-info/15 text-info" : "bg-muted text-muted-foreground"}`}>{u.accounts.length ? `Publer · ${u.accounts.length}` : "No Publer"}</span>
+                      <span className={`rounded px-1.5 text-[10px] ${u.accounts.length ? "bg-info/15 text-info" : card.publerLabel === "Publer unavailable" ? "bg-warning/15 text-warning" : "bg-muted text-muted-foreground"}`}>{card.publerLabel}</span>
                     </div>
                   </div>
                 </div>
                 <div className="grid grid-cols-3 gap-2 text-center">
-                  <div className="rounded-lg bg-muted/30 p-2"><div className="text-sm font-bold tabular-nums">{u.brand ? nf.format(fol) : "—"}</div><div className="text-[10px] text-muted-foreground">followers</div></div>
-                  <div className="rounded-lg bg-muted/30 p-2"><div className="text-sm font-bold tabular-nums text-success">{bq.queued === null ? "—" : `${bq.queued}${bq.lowerBound ? "+" : ""}`}</div><div className="text-[10px] text-muted-foreground">{bq.unknown ? `queued · ${bq.unknown} unknown` : "queued"}</div></div>
+                  <div className="rounded-lg bg-muted/30 p-2"><div className="text-sm font-bold tabular-nums">{card.followers === null ? "—" : `${nf.format(card.followers)}${card.followersLowerBound ? "+" : ""}`}</div><div className="text-[10px] text-muted-foreground">{card.unmeasured ? `followers · ${card.unmeasured} unavailable` : "followers"}</div></div>
+                  <div className="rounded-lg bg-muted/30 p-2"><div className="text-sm font-bold tabular-nums text-success">{bq.queued === null ? "—" : `${bq.queued}${bq.lowerBound ? "+" : ""}`}</div><div className="text-[10px] text-muted-foreground">{bq.unknown ? `queued · ${bq.unknown} unknown` : u.publerUnread ? "queued · accounts unreadable" : "queued"}</div></div>
                   <div className="rounded-lg bg-muted/30 p-2"><div className={`text-sm font-bold tabular-nums ${bq.empty ? "text-warning" : ""}`}>{bq.empty === null ? "—" : bq.empty}</div><div className="text-[10px] text-muted-foreground">empty queues</div></div>
                 </div>
                 {(() => {
@@ -161,7 +159,7 @@ export default function SocialPerformanceDashboard() {
               </div>
             );
           })}
-          {!all.length && <div className="text-xs text-muted-foreground">{busy ? "Loading…" : "No brands found."}</div>}
+          {!all.length && <div className="text-xs text-muted-foreground">{busy ? "Loading…" : socialEmptyText(err ? null : data, "brands")}</div>}
         </div>
       ) : view === "analytics" ? (
         <>
@@ -201,7 +199,7 @@ export default function SocialPerformanceDashboard() {
                 </div>
               </div>
             ))}
-            {!brands.length && <div className="text-xs text-muted-foreground">{busy ? "Loading…" : "No Metricool brands found."}</div>}
+            {!brands.length && <div className="text-xs text-muted-foreground">{busy ? "Loading…" : socialEmptyText(err ? null : data, "metricool")}</div>}
           </div>
         </>
       ) : view === "posts" ? (
@@ -243,7 +241,7 @@ export default function SocialPerformanceDashboard() {
                 )}
               </div>
             ))}
-            {!posts.length && <div className="text-xs text-muted-foreground">{busy ? "Loading…" : "No measured posts in this period."}</div>}
+            {!posts.length && <div className="text-xs text-muted-foreground">{busy ? "Loading…" : socialEmptyText(err ? null : data, "posts")}</div>}
             {posts.length > postLimit && (
               <button type="button" className="btn-secondary justify-self-center text-xs" onClick={() => setPostLimit((n) => n + POSTS_PAGE)}>
                 Show more ({nf.format(posts.length - postLimit)} of {nf.format(posts.length)} left)
@@ -283,7 +281,7 @@ export default function SocialPerformanceDashboard() {
                   <td className="pr-4 text-muted-foreground tabular-nums">{a.lastSync ? new Date(a.lastSync).toLocaleDateString() : "—"}</td>
                 </tr>
               ))}
-              {!pub.length && <tr><td colSpan={9} className="px-4 py-6 text-center text-muted-foreground">{busy ? "Loading…" : "No Publer accounts found."}</td></tr>}
+              {!pub.length && <tr><td colSpan={9} className="px-4 py-6 text-center text-muted-foreground">{busy ? "Loading…" : socialEmptyText(err ? null : data, "publer")}</td></tr>}
             </tbody>
           </table>
         </div>

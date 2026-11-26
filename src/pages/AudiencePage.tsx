@@ -2,7 +2,7 @@ import SocialPerformanceDashboard from "@/components/growth/SocialPerformanceDas
 import CollectorStatusPanel from "@/components/controlcenter/CollectorStatusPanel";
 import AudienceConnectionsPanel from "@/components/controlcenter/AudienceConnectionsPanel";
 import { detectAudiencePlatform, validateProfileUrl } from "@/lib/audienceEvidence";
-import { audienceMeasurementSummary, sameProviderAccounts } from "@/lib/audienceMeasurements";
+import { audienceMeasurementSummary, profileUrlChange, sameProviderAccounts } from "@/lib/audienceMeasurements";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BadgeCheck,
@@ -712,7 +712,13 @@ export default function AudiencePage() {
                         </td>
                         <td>
                           <span className="intel-pill" data-tone={current ? "success" : "warning"}>
-                            {current ? "Current <24h" : latest ? "Previous reading" : "Unavailable"}
+                            {current
+                              ? "Current <24h"
+                              : latest
+                                ? "Previous reading"
+                                : summary.setAside
+                                  ? "Not measured at this URL yet"
+                                  : "Unavailable"}
                           </span>
                           <small>
                             {account.lastAction ||
@@ -739,7 +745,7 @@ export default function AudiencePage() {
             <div className="intel-profile-grid">
               {visibleAccounts.map((account) => {
                 const summary = summaries.get(account.id)!;
-                const { latest, series, current } = summary;
+                const { latest, series, current, setAside } = summary;
                 // Rounded counts show a trend direction only when the change is outside the rounding.
                 const delta =
                   summary.delta ??
@@ -810,7 +816,9 @@ export default function AudiencePage() {
                           ? "Current · under 24h"
                           : latest
                             ? "Previous measurement"
-                            : "No valid measurement"}
+                            : setAside
+                              ? "No valid measurement for this URL yet"
+                              : "No valid measurement"}
                       </span>
                       {latest?.method === "official-api" && (
                         <span className="intel-pill">
@@ -835,31 +843,22 @@ export default function AudiencePage() {
                             toast.error(check.message, check.description ? { description: check.description } : undefined);
                             return;
                           }
+                          // A new URL keeps saved readings but sets the previous account's
+                          // aside and clears its status, so the card and the morning email
+                          // never show the old identity's numbers under the new URL.
+                          const urlChange = check?.ok ? profileUrlChange(account, check) : {};
+                          const moved = Object.keys(urlChange).length > 0;
                           void changeAccount(account.id, async () => {
                             await db.audienceAccounts.update(account.id, {
                               label: editLabel.trim(),
-                              // A new URL keeps saved readings (only the same provider
-                              // identity joins the old series) but clears the old status, so
-                              // the card never shows the previous identity's state as current.
-                              ...(check?.ok
-                                ? {
-                                    url: check.url,
-                                    handle: check.handle,
-                                    lastStatus: undefined,
-                                    lastCheckedAt: undefined,
-                                    lastSuccessAt: undefined,
-                                    lastError: undefined,
-                                    lastAction: undefined,
-                                    lastEvidence: undefined,
-                                  }
-                                : {}),
+                              ...urlChange,
                             });
                             markCloudRecordDirty("audienceAccounts", account.id);
                             queueCloudPush();
                             setEditingAccount("");
-                            toast.success(check?.ok ? "Profile updated" : "Profile label updated", {
-                              description: check?.ok
-                                ? "Refresh this profile to measure the new URL. Saved readings are kept."
+                            toast.success(moved ? "Profile updated" : "Profile label updated", {
+                              description: moved
+                                ? "Refresh this profile to measure the new URL. Readings of the previous URL are kept, and rejoin this profile only if it is the same account."
                                 : undefined,
                             });
                           });
@@ -1008,7 +1007,11 @@ export default function AudiencePage() {
                         )}
                         <p>
                           <strong>Saved history:</strong> {(byAccount.get(account.id) || []).length}{" "}
-                          readings; {series.length} comparable to the latest valid metric.
+                          readings; {series.length} comparable to the latest valid metric
+                          {setAside
+                            ? `; ${setAside} from a previous profile URL, not shown for this URL`
+                            : ""}
+                          .
                         </p>
                         {confirmRemoval === account.id ? (
                           <div className="rounded-lg border border-destructive/25 bg-destructive/5 p-3">

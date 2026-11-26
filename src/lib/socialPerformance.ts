@@ -38,25 +38,35 @@ export type TopPost = {
   /** engagement / reach, when reach > 0. */
   engagementRate?: number | null;
 };
+/** "ok" = the provider's brand or workspace list was read; "failed" = nothing usable came back. */
+export type SocialProviderState = "ok" | "not-connected" | "failed";
 export type SocialPerformance = {
   generatedAt: string; days: number; brands: SocialBrand[]; publerAccounts: PublerAccount[]; errors: string[];
   publerInsights?: PublerWorkspaceInsight[]; topPosts?: TopPost[];
+  /** Whether each provider could be read at all; a failed provider's totals are unknown, never 0. */
+  providers?: { metricool: SocialProviderState; publer: SocialProviderState };
+  /** Publer workspaces whose account list could not be read: their accounts are missing, not absent. */
+  publerUnreadWorkspaces?: string[];
 };
 
 /**
  * Queue totals that never present a Publer failure as 0. `queued`/`empty` are null when no
- * account's queue is known; `lowerBound` is set when some queues are unknown or a list was capped.
+ * account's queue is known — including when there is no account roster at all (Publer failed,
+ * is not connected, or has no accounts), since there is then no queue to sum. `lowerBound` is
+ * set when some queues are unknown, a list was capped, or a workspace's accounts could not be read.
  */
-export function publerQueueSummary(accounts: readonly PublerAccount[]) {
+export function publerQueueSummary(accounts: readonly PublerAccount[], options: { unreadWorkspaces?: number } = {}) {
   const known = accounts.filter((a) => a.scheduled !== null);
   const unknown = accounts.length - known.length;
-  const allUnknown = accounts.length > 0 && known.length === 0;
+  const unreadWorkspaces = options.unreadWorkspaces ?? 0;
+  const none = known.length === 0;
   return {
-    queued: allUnknown ? null : known.reduce((s, a) => s + (a.scheduled as number), 0),
-    lowerBound: unknown > 0 || known.some((a) => a.scheduledCapped),
-    empty: allUnknown ? null : known.filter((a) => !a.locked && a.scheduled === 0 && !a.scheduledCapped).length,
+    queued: none ? null : known.reduce((s, a) => s + (a.scheduled as number), 0),
+    lowerBound: unknown > 0 || unreadWorkspaces > 0 || known.some((a) => a.scheduledCapped),
+    empty: none ? null : known.filter((a) => !a.locked && a.scheduled === 0 && !a.scheduledCapped).length,
     known: known.length,
     unknown,
+    unreadWorkspaces,
   };
 }
 
@@ -138,14 +148,83 @@ export function growth(series: SeriesPoint[]) {
   return { latest, change, pct: first > 0 ? (change / first) * 100 : null };
 }
 
+/**
+ * Followers summed over the channels that returned a count. A channel whose Metricool read
+ * failed (or returned no readings) is counted in `unmeasured`, never added as 0, so callers can
+ * show the total as a lower bound ("N+") or as unknown when no channel was measured.
+ */
 export function totalAudience(brands: SocialBrand[]) {
-  let latest = 0, change = 0, measured = 0;
+  let latest = 0, change = 0, measured = 0, channels = 0, unmeasured = 0;
   for (const b of brands) for (const c of b.channels) {
+    channels++;
     const g = growth(c.followers);
-    latest += g.latest ?? 0;
+    if (g.latest === null) { unmeasured++; continue; }
+    latest += g.latest;
     if (g.change !== null) { change += g.change; measured++; }
   }
-  return { latest, change, measured };
+  return { latest, change, measured, channels, unmeasured };
+}
+
+/** One headline tile: `value` null = unknown ("—"); `lowerBound` = some inputs could not be read ("N+"). */
+export type SocialKpi = { value: number | null; lowerBound: boolean; hint: string };
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const providerHint = (state: SocialProviderState | undefined, name: string) =>
+  state === "not-connected" ? `${name} not connected` : state === "failed" ? `${name} unavailable` : null;
+
+/**
+ * The four headline tiles of the social dashboard. `data` is null when nothing was loaded (or the
+ * request failed): every tile is then unknown. A provider that could not be read, a failed channel
+ * or an unread queue is never presented as a real 0.
+ */
+export function socialKpis(data: SocialPerformance | null, brands: SocialBrand[], days: number) {
+  const unloaded: SocialKpi = { value: null, lowerBound: false, hint: "social data not loaded" };
+  if (!data) return { followers: { ...unloaded, change: null as number | null }, igReach: unloaded, queued: unloaded, empty: unloaded };
+  const metricoolDown = providerHint(data.providers?.metricool, "Metricool");
+
+  const tot = totalAudience(brands);
+  const followers = !tot.channels || tot.unmeasured === tot.channels
+    ? {
+      value: null, lowerBound: false, change: null,
+      hint: metricoolDown ?? (tot.channels ? `${plural(tot.channels, "channel")} unavailable` : "no Metricool channels"),
+    }
+    : {
+      value: tot.latest, lowerBound: tot.unmeasured > 0, change: tot.measured ? tot.change : null,
+      hint: tot.unmeasured
+        ? `${tot.channels - tot.unmeasured} of ${tot.channels} channels measured · ${tot.unmeasured} unavailable`
+        : plural(tot.channels, "tracked channel"),
+    };
+
+  const ig = brands.flatMap((b) => b.channels).filter((c) => c.network === "instagram");
+  // A channel whose follower read failed has no reach either, even without a reachError.
+  const igFailed = ig.filter((c) => c.error || c.reachError).length;
+  const igReach: SocialKpi = !ig.length
+    ? { value: null, lowerBound: false, hint: metricoolDown ?? "no Instagram channel" }
+    : igFailed === ig.length
+      ? { value: null, lowerBound: false, hint: `${igFailed} of ${ig.length} Instagram channels unavailable` }
+      : {
+        value: ig.filter((c) => !c.error && !c.reachError).reduce((s, c) => s + c.reach.reduce((x, p) => x + p.value, 0), 0),
+        lowerBound: igFailed > 0,
+        hint: igFailed ? `${igFailed} of ${ig.length} Instagram channels unavailable` : `sum over ${days} days`,
+      };
+
+  const pub = data.publerAccounts;
+  const publerDown = providerHint(data.providers?.publer, "Publer");
+  const unread = data.publerUnreadWorkspaces?.length ?? 0;
+  const q = publerQueueSummary(pub, { unreadWorkspaces: unread });
+  const unreadHint = unread ? `accounts of ${plural(unread, "workspace")} unreadable` : null;
+  const noQueue = publerDown
+    ?? (!pub.length ? unreadHint ?? "no Publer accounts" : `queue unknown for all ${plural(pub.length, "account")} (Publer error)`);
+  const queued: SocialKpi = q.queued === null
+    ? { value: null, lowerBound: false, hint: noQueue }
+    : {
+      value: q.queued, lowerBound: q.lowerBound,
+      hint: [q.unknown ? `queue unknown for ${q.unknown} of ${pub.length} accounts (Publer error)` : null, unreadHint]
+        .filter(Boolean).join(" · ") || "scheduled in Publer",
+    };
+  const empty: SocialKpi = q.empty === null
+    ? { value: null, lowerBound: false, hint: noQueue }
+    : { value: q.empty, lowerBound: unread > 0, hint: [`of ${q.known} Publer accounts with a known queue`, unreadHint].filter(Boolean).join(" · ") };
+  return { followers, igReach, queued, empty };
 }
 
 /**
@@ -165,10 +244,13 @@ export function audienceSeries(brands: SocialBrand[], network = "all") {
   });
 }
 
-/** One row per brand: Metricool brands plus every Publer workspace, matched by normalized name. */
-export type UnifiedBrand = { key: string; label: string; brand: SocialBrand | null; accounts: PublerAccount[]; insights: PublerWorkspaceInsight[] };
+/**
+ * One row per brand: Metricool brands plus every Publer workspace, matched by normalized name.
+ * `publerUnread` = a matching Publer workspace exists but its account list could not be read.
+ */
+export type UnifiedBrand = { key: string; label: string; brand: SocialBrand | null; accounts: PublerAccount[]; insights: PublerWorkspaceInsight[]; publerUnread?: boolean };
 export const norm = (s: string) => s.toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\.(com|net|org|io|co)(\/.*)?$/, "").replace(/[^a-z0-9]/g, "");
-export function unifiedBrands(data: Pick<SocialPerformance, "brands" | "publerAccounts" | "publerInsights">): UnifiedBrand[] {
+export function unifiedBrands(data: Pick<SocialPerformance, "brands" | "publerAccounts" | "publerInsights" | "publerUnreadWorkspaces">): UnifiedBrand[] {
   const out = new Map<string, UnifiedBrand>();
   for (const b of data.brands) {
     const k = norm(b.url ?? "") || norm(b.label);
@@ -181,7 +263,45 @@ export function unifiedBrands(data: Pick<SocialPerformance, "brands" | "publerAc
     if (!u) { u = { key: k, label: a.workspace, brand: null, accounts: [], insights: [] }; out.set(k, u); }
     u.accounts.push(a);
   }
+  for (const w of data.publerUnreadWorkspaces ?? []) {
+    const k = norm(w);
+    const u = out.get(k) ?? { key: k, label: w, brand: null, accounts: [], insights: [] };
+    u.publerUnread = true;
+    out.set(k, u);
+  }
   // Insights belong to the brand row matched by the same normalized workspace name.
   for (const i of data.publerInsights ?? []) out.get(norm(i.workspace))?.insights.push(i);
   return [...new Set(out.values())].sort((x, y) => Number(!!y.brand) - Number(!!x.brand) || x.label.localeCompare(y.label));
+}
+
+/**
+ * A brand card's headline numbers. Followers sum only the channels that returned a count
+ * (null when none did); the queue is unknown when the brand has no readable Publer roster.
+ */
+export function brandSummary(u: UnifiedBrand, publer?: SocialProviderState) {
+  const counts = (u.brand?.channels ?? []).map((c) => growth(c.followers).latest);
+  const measured = counts.filter((v): v is number => v !== null);
+  const unmeasured = counts.length - measured.length;
+  const followers = measured.length ? measured.reduce((a, b) => a + b, 0) : null;
+  const queue = publerQueueSummary(u.accounts, { unreadWorkspaces: u.publerUnread ? 1 : 0 });
+  const publerLabel = u.accounts.length
+    ? `Publer · ${u.accounts.length}`
+    : u.publerUnread || publer === "failed" ? "Publer unavailable" : "No Publer";
+  return { followers, followersLowerBound: followers !== null && unmeasured > 0, unmeasured, queue, publerLabel };
+}
+
+/** What an empty list says: a failed load or provider is never presented as "none found". */
+export function socialEmptyText(data: SocialPerformance | null, list: "brands" | "metricool" | "posts" | "publer"): string {
+  if (!data) return "Social data could not be loaded.";
+  const say = (name: string, state?: SocialProviderState) =>
+    state === "failed" ? `${name} could not be read.` : state === "not-connected" ? `${name} is not connected.` : null;
+  const metricool = say("Metricool", data.providers?.metricool);
+  const publer = say("Publer", data.providers?.publer);
+  const unread = data.publerUnreadWorkspaces?.length ?? 0;
+  const publerUnread = unread ? `Publer accounts could not be read for ${unread} workspace${unread === 1 ? "" : "s"}.` : null;
+  if (list === "metricool") return metricool ?? "No Metricool brands found.";
+  if (list === "posts") return publer ?? publerUnread ?? "No measured posts in this period.";
+  if (list === "publer") return publer ?? publerUnread ?? "No Publer accounts found.";
+  const failed = [data.providers?.metricool === "failed" ? metricool : null, data.providers?.publer === "failed" ? publer : null].filter(Boolean);
+  return failed.length ? failed.join(" ") : "No brands found.";
 }
