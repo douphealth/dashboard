@@ -11,10 +11,12 @@ export type SearchStory = {
 const strength = (story: SearchStory) => story.evidenceLevel === "high" ? 2 : story.evidenceLevel === "medium" ? 1 : 0;
 
 /**
- * Normalised headline + publisher + day identities; empty when the headline is
- * too short to be safe. Both the publisher host and the publisher name are
- * used: Google News and Bing spell the name differently for one article, while
- * the host agrees; an unresolved redirect has no host but keeps the name.
+ * Normalised headline + publisher identities; empty when the headline is too
+ * short to be safe. Both the publisher host and the publisher name are used:
+ * Google News and Bing spell the name differently for one article, while the
+ * host agrees; an unresolved redirect has no host but keeps the name. The day
+ * is not part of the key (providers can date one article either side of UTC
+ * midnight); use `samePublicationWindow` before merging on a key match.
  */
 export function titleKeys(story: SearchStory): string[] {
   const title = story.title
@@ -23,15 +25,22 @@ export function titleKeys(story: SearchStory): string[] {
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
   if (title.length < 25) return [];
-  const day = story.publishedAt ? story.publishedAt.slice(0, 10) : "";
   const host = publisherHost(story);
   const name = (story.source || "").toLowerCase().trim();
-  return [...new Set([host && `host:${host}`, name && `name:${name}`].filter(Boolean))].map((publisher) => title + "|" + publisher + "|" + day);
+  return [...new Set([host && `host:${host}`, name && `name:${name}`].filter(Boolean))].map((publisher) => title + "|" + publisher);
 }
 
-/** Normalised headline + publisher + day; null when too short to be a safe identity. */
+/** Normalised headline + publisher; null when too short to be a safe identity. */
 export function titleKey(story: SearchStory): string | null {
   return titleKeys(story)[0] ?? null;
+}
+
+/** Same rule as Mentions' article matching: dates within 36 hours, or either date unknown. */
+const SAME_ARTICLE_WINDOW_MS = 36 * 3_600_000;
+export function samePublicationWindow(left?: string, right?: string): boolean {
+  const a = Date.parse(left || "");
+  const b = Date.parse(right || "");
+  return !Number.isFinite(a) || !Number.isFinite(b) || Math.abs(a - b) <= SAME_ARTICLE_WINDOW_MS;
 }
 
 export function isSearchRedirect(url: string): boolean {
@@ -41,7 +50,9 @@ export function isSearchRedirect(url: string): boolean {
 /** Article identity, provenance and topic relevance are independent signals. */
 export function mergeResearchStories(stories: SearchStory[]): SearchStory[] {
   const merged = new Map<string, SearchStory>();
-  const titleIndex = new Map<string, string>();
+  // Every story seen under a headline key, so a copy whose date rules out the
+  // first candidate can still merge with a later one.
+  const titleIndex = new Map<string, string[]>();
   for (const story of stories) {
     // Invalid or future publish dates are not credible evidence; undated items are kept.
     if (story.publishedAt) {
@@ -49,11 +60,18 @@ export function mergeResearchStories(stories: SearchStory[]): SearchStory[] {
       if (!Number.isFinite(published) || published > Date.now() + 300_000) continue;
     }
     const urlKey = canonicalWebUrl(story.url);
-    // Syndicated copies of one story (same headline, same publisher, same day) merge too.
+    // Syndicated copies of one story (same headline and publisher, published
+    // within 36 hours) merge too.
     const tKeys = titleKeys(story);
-    const titleMatch = tKeys.map((value) => titleIndex.get(value)).find((value) => value && merged.has(value));
+    const titleMatch = tKeys
+      .flatMap((value) => titleIndex.get(value) ?? [])
+      .find((value) => merged.has(value) && samePublicationWindow(merged.get(value)!.publishedAt, story.publishedAt));
     const key = merged.has(urlKey) ? urlKey : titleMatch || urlKey;
-    for (const value of tKeys) if (!titleIndex.has(value)) titleIndex.set(value, key);
+    for (const value of tKeys) {
+      const list = titleIndex.get(value) ?? [];
+      if (!list.includes(key)) list.push(key);
+      titleIndex.set(value, list);
+    }
     const existing = merged.get(key);
     if (!existing) { merged.set(key, { ...story }); continue; }
     const stronger = strength(story) > strength(existing) ? story : existing;
