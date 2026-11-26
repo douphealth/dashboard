@@ -414,11 +414,36 @@ function headlineForms(item: ArticleRef): string[][] {
   return forms.filter((tokens) => tokens.join(" ").length >= 25);
 }
 
+/**
+ * The part of a publisher URL that names one page on its host: path and query,
+ * with AMP variants folded together (canonicalWebUrl already drops tracking
+ * parameters). Empty for an aggregator or search-redirect copy (Google News,
+ * Bing) and when there is no usable URL.
+ */
+function articlePath(url: string | undefined): string {
+  if (!url) return "";
+  try {
+    const parsed = new URL(canonicalWebUrl(url));
+    if (["news.google.com", "bing.com"].includes(parsed.hostname.replace(/^www\./, ""))) return "";
+    parsed.searchParams.delete("amp");
+    if ((parsed.searchParams.get("outputType") || "").toLowerCase() === "amp") parsed.searchParams.delete("outputType");
+    const path = parsed.pathname
+      .replace(/\/amp\/?$/i, "")
+      .replace(/^\/amp(?=\/)/i, "")
+      .replace(/\.amp(?=\.html?$|$)/i, "")
+      .replace(/\/$/, "");
+    const query = parsed.searchParams.toString();
+    return `${path || "/"}${query ? `?${query}` : ""}`;
+  } catch {
+    return "";
+  }
+}
+
 /** Precomputed comparison form of an article; build once per row when comparing many. */
-export type ArticleSignature = { host: string; time: number; title: string; forms: string[][] };
+export type ArticleSignature = { host: string; time: number; title: string; forms: string[][]; path: string };
 
 export function articleSignature(item: ArticleRef): ArticleSignature {
-  return { host: publisherHost(item), time: Date.parse(item.publishedAt || ""), title: item.title, forms: headlineForms(item) };
+  return { host: publisherHost(item), time: Date.parse(item.publishedAt || ""), title: item.title, forms: headlineForms(item), path: articlePath(item.url) };
 }
 
 function sameHeadline(left: ArticleSignature, right: ArticleSignature): boolean {
@@ -438,6 +463,10 @@ function sameHeadline(left: ArticleSignature, right: ArticleSignature): boolean 
 
 export function isSameArticleSignature(left: ArticleSignature, right: ArticleSignature): boolean {
   if (!left.host || left.host !== right.host) return false;
+  // Two direct publisher URLs are one article only when they name the same page:
+  // sites such as YouTube or Facebook reuse one title for many distinct pages.
+  // A headline match alone merges only an aggregator copy (Google News).
+  if (left.path && right.path && left.path !== right.path) return false;
   if (Number.isFinite(left.time) && Number.isFinite(right.time) && Math.abs(left.time - right.time) > 36 * 3_600_000) return false;
   return sameHeadline(left, right);
 }
@@ -445,7 +474,8 @@ export function isSameArticleSignature(left: ArticleSignature, right: ArticleSig
 /**
  * One article retrieved twice (e.g. an opaque Google News link and the publisher
  * URL from web search): same publisher host, the same headline once a trailing
- * " - Publisher" is removed, and no conflicting publication days.
+ * " - Publisher" is removed, and no conflicting publication days. Two direct
+ * publisher URLs must also name the same page (AMP variants aside).
  */
 export function isSameArticle(left: ArticleRef, right: ArticleRef): boolean {
   return isSameArticleSignature(articleSignature(left), articleSignature(right));
