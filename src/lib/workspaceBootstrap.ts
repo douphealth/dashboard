@@ -17,6 +17,7 @@ import { ensureSeededWatchTerm } from "@/lib/watchTerms";
 import { stableBootstrapId } from "@/lib/bootstrapIdentity";
 import { seedPreferenceId } from "@/lib/bootstrapPreferences";
 import { canonicalWebUrl } from "@/lib/intelligenceQuality";
+import { planStarterTopicUpgrade } from "@/lib/starterFeedSources";
 
 const now = () => new Date().toISOString();
 const today = () => now().slice(0, 10);
@@ -265,14 +266,14 @@ const FEED_SOURCES: Array<Omit<FeedSource, "id">> = [
   {
     name: "GitHub Changelog",
     url: "https://github.blog/changelog/",
-    topics: ["GitHub", "Actions", "security", "Copilot"],
+    topics: ["GitHub", "GitHub Actions", "GitHub security", "Copilot"],
     enabled: true,
     createdAt: now(),
   },
   {
     name: "Cloudflare Blog",
     url: "https://blog.cloudflare.com/",
-    topics: ["Cloudflare", "Workers", "Pages", "security"],
+    topics: ["Cloudflare", "Cloudflare Workers", "Cloudflare Pages", "Cloudflare security"],
     enabled: true,
     createdAt: now(),
   },
@@ -450,6 +451,17 @@ async function ensureSeoControlData(websites: Website[]) {
   }
 }
 
+/** Rewrites untouched starter topics in place (ids and URLs unchanged). */
+async function upgradeStarterFeedTopics() {
+  const updated = await db.transaction("rw", db.feedSources, async () => {
+    const plan = planStarterTopicUpgrade(await db.feedSources.toArray());
+    for (const row of plan) await db.feedSources.update(row.id, { topics: row.topics });
+    return plan.map((row) => row.id);
+  });
+  updated.forEach((id) => markCloudRecordDirty("feedSources", id));
+  return updated.length > 0;
+}
+
 export async function ensureWorkspaceBootstrap() {
   let changed = await ensureGitHubCatalog();
 
@@ -530,6 +542,7 @@ export async function ensureWorkspaceBootstrap() {
     }
   }
 
+  changed = (await upgradeStarterFeedTopics()) || changed;
   for (const feed of FEED_SOURCES) {
     changed =
       (await putIfMissing<FeedSource>(

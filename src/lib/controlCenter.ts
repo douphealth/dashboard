@@ -14,10 +14,11 @@ import { buildIntelligenceCapture } from "./intelligenceCapture";
 import { groupWatchTerms, watchIdentityKey } from "./watchTerms";
 import { stableBootstrapId } from "./bootstrapIdentity";
 import { groupFeedSources } from "./intelligencePresentation";
+import { buildNicheProfiles, compileTopics, scoreStory, type CompiledTopics, type NicheProfile } from "./intelligenceScore";
+import { feedSourceEvidence } from "./trendSources";
 import {
   attributedArticle,
   canonicalWebUrl,
-  containsExactPhrase,
   isTrustedAudienceReading,
   matchIdentity,
   normalizeIntelText,
@@ -82,21 +83,13 @@ function verifyMentionAgainstText(
 
 export function localScore(
   item: { title: string; summary?: string; publishedAt: string; dateBasis?: string },
-  topics: string[] = [],
+  topics: readonly string[] | CompiledTopics = [],
   now = Date.now(),
+  profiles: readonly NicheProfile[] = [],
 ): number {
-  const published = Date.parse(item.publishedAt);
-  const dated = item.dateBasis !== "discovered" && Number.isFinite(published) && published <= now + 5 * 60_000;
-  const ageDays = dated ? Math.max(0, (now - published) / 86_400_000) : Infinity;
-  const recency = dated ? 55 * Math.pow(0.5, ageDays / 4) : 0;
-  const hay = `${item.title} ${item.summary ?? ""}`;
-  const uniqueTopics = [...new Set(topics.map(normalizeIntelText).filter(Boolean))];
-  const topicHits = uniqueTopics.filter(topic => containsExactPhrase(hay, topic)).length;
-  // Duplicate configurations cannot multiply relevance. Scores describe review
-  // priority only, never credibility; stale/undated stories receive no fresh boost.
-  const relevance = Math.min(25, topicHits * 8);
-  const signal = /\b(launch(?:es|ed)?|acquisition|funding|outage|breach|update[sd]?|release[sd]?|ban(?:ned)?|lawsuit|price[sd]?)\b/i.test(item.title) ? 10 : 0;
-  return Math.max(0, Math.min(100, Math.round(10 + recency + relevance + signal)));
+  // Relevance-first review priority (see intelligenceScore.ts). Scores describe
+  // review priority only, never credibility; undated stories get no fresh boost.
+  return scoreStory(item, { topics, profiles }, now).score;
 }
 
 /** Dedupe identity of a stream row; its stream-v2 hash is the row id for new rows. */
@@ -269,8 +262,21 @@ async function aiRerank(kind: StreamKind, context?: string) {
 }
 
 let industryFlight: Promise<Awaited<ReturnType<typeof collectIndustryOnce>>> | null = null;
+const industryListeners = new Set<(running: boolean) => void>();
+/** Lets a page show the busy state of a collection started elsewhere (e.g. in the background). */
+export function onIndustryCollectorChange(listener: (running: boolean) => void): () => void {
+  industryListeners.add(listener);
+  listener(Boolean(industryFlight));
+  return () => { industryListeners.delete(listener); };
+}
 export function runIndustryCollector(useAi = false) {
-  if (!industryFlight) industryFlight = collectIndustryOnce(useAi).finally(() => { industryFlight = null; });
+  if (!industryFlight) {
+    industryFlight = collectIndustryOnce(useAi).finally(() => {
+      industryFlight = null;
+      industryListeners.forEach((listener) => listener(false));
+    });
+    industryListeners.forEach((listener) => listener(true));
+  }
   return industryFlight;
 }
 const DISCOVERY_RETRY_MS = 24 * 3_600_000;
@@ -324,7 +330,9 @@ async function collectIndustryOnce(useAi: boolean) {
   });
   for (const batch of batches) results.push(...batch);
 
-  const allTopics = sources.flatMap((s) => s.topics ?? []);
+  // Topics and niche profiles are prepared once, not per story.
+  const allTopics = compileTopics(sources.flatMap((s) => s.topics ?? []));
+  const profiles = buildNicheProfiles(await db.websites.toArray());
   const errors: string[] = [];
   const payload: any[] = [];
   const now = new Date().toISOString();
@@ -345,6 +353,8 @@ async function collectIndustryOnce(useAi: boolean) {
       }
     }
     if (r.error) errors.push(`${src?.name || r.sourceId}: ${r.error}`);
+    // Google News / Bing searches are aggregators, not direct publisher evidence.
+    const evidence = src ? feedSourceEvidence(src) : null;
     for (const item of r.items) {
       const sourcePublishedAt = item.publishedAt;
       const publishedAt = sourcePublishedAt ?? now;
@@ -357,11 +367,11 @@ async function collectIndustryOnce(useAi: boolean) {
         summary: item.summary,
         publishedAt,
         dateBasis: sourcePublishedAt ? "published" : "discovered",
-        score: localScore({ ...item, publishedAt, dateBasis: sourcePublishedAt ? "published" : "discovered" }, allTopics),
-        verification: src ? "feed" : "topic-search",
-        confidence: src ? "high" : "medium",
-        evidenceType: src
-          ? "direct-feed"
+        score: localScore({ ...item, publishedAt, dateBasis: sourcePublishedAt ? "published" : "discovered" }, allTopics, Date.now(), profiles),
+        verification: evidence ? evidence.verification : "topic-search",
+        confidence: evidence ? evidence.confidence : "medium",
+        evidenceType: evidence
+          ? evidence.evidenceType
           : Array.isArray((item as any).retrievalProviders) && (item as any).retrievalProviders.length > 1
             ? "multi-news"
             : (item as any).retrievalProvider === "bing-news"

@@ -14,6 +14,20 @@ export interface RawItem {
 import { assertFeedDocument, fetchPublicFeed, publicFeedUrl } from "./publicFeedFetch.server";
 export const httpGet = fetchPublicFeed;
 
+const NAMED_ENTITIES: Record<string, string> = {
+  rsquo: "\u2019", lsquo: "\u2018", ldquo: "\u201c", rdquo: "\u201d", sbquo: "\u201a", bdquo: "\u201e",
+  mdash: "\u2014", ndash: "\u2013", hellip: "\u2026", bull: "\u2022", middot: "\u00b7", laquo: "\u00ab", raquo: "\u00bb",
+  trade: "\u2122", copy: "\u00a9", reg: "\u00ae", deg: "\u00b0", euro: "\u20ac", pound: "\u00a3", yen: "\u00a5", cent: "\u00a2",
+  times: "\u00d7", frac12: "\u00bd", eacute: "\u00e9", egrave: "\u00e8", ecirc: "\u00ea", aacute: "\u00e1", agrave: "\u00e0",
+  acirc: "\u00e2", iacute: "\u00ed", oacute: "\u00f3", uacute: "\u00fa", ntilde: "\u00f1", ccedil: "\u00e7", uuml: "\u00fc",
+  ouml: "\u00f6", auml: "\u00e4", szlig: "\u00df", Eacute: "\u00c9", Uuml: "\u00dc", Ouml: "\u00d6", Auml: "\u00c4",
+};
+
+function codePoint(value: number, original: string): string {
+  // fromCodePoint throws on invalid values; leave such entities as written.
+  return Number.isInteger(value) && value > 0 && value <= 0x10ffff ? String.fromCodePoint(value) : original;
+}
+
 function decodeEntities(s: string): string {
   return s
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
@@ -22,14 +36,39 @@ function decodeEntities(s: string): string {
     .replace(/&quot;/g, '"')
     .replace(/&#0?39;|&apos;/g, "'")
     .replace(/&nbsp;/g, " ")
-    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
+    .replace(/&#(\d+);/g, (entity, d) => codePoint(Number(d), entity))
+    .replace(/&#x([0-9a-f]+);/gi, (entity, h) => codePoint(parseInt(h, 16), entity))
+    .replace(/&([a-z][a-z0-9]+);/gi, (entity, name) => NAMED_ENTITIES[name] ?? entity)
+    // Last, so double-escaped input (&amp;rsquo;) resolves on the next decode pass.
     .replace(/&amp;/g, "&");
 }
 
 function stripTags(s: string): string {
-  return decodeEntities(s.replace(/<[^>]*>/g, " "))
-    .replace(/\s+/g, " ")
-    .trim();
+  // Escaped HTML in descriptions resolves in a second decode after tag removal.
+  // Any "<" left is plain text, which React renders safely.
+  return decodeEntities(
+    decodeEntities(s.replace(/<[^>]*>/g, " "))
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
+}
+
+const ZONE_OFFSETS: Record<string, string> = {
+  CET: "+0100", CEST: "+0200", EET: "+0200", EEST: "+0300", WET: "+0000", WEST: "+0100",
+  BST: "+0100", AEST: "+1000", AEDT: "+1100", ACST: "+0930", AWST: "+0800", NZST: "+1200", NZDT: "+1300",
+  // IST is deliberately absent: it means both India (+0530) and Ireland (+0100).
+};
+
+/** RFC 822 dates plus common non-standard zone abbreviations publishers emit. */
+export function parseFeedDate(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const clean = raw.trim();
+  let parsed = new Date(clean);
+  if (Number.isNaN(parsed.getTime())) {
+    const zone = clean.match(/\s([A-Z]{3,4})$/)?.[1];
+    if (zone && ZONE_OFFSETS[zone]) parsed = new Date(clean.replace(/\s[A-Z]{3,4}$/, ` ${ZONE_OFFSETS[zone]}`));
+  }
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString();
 }
 
 function tag(block: string, name: string): string | undefined {
@@ -75,15 +114,15 @@ export function parseFeed(xml: string, baseUrl?: string): RawItem[] {
       tag(block, "published") ??
       tag(block, "updated") ??
       tag(block, "dc:date");
-    const parsed = dateRaw ? new Date(dateRaw) : null;
-    const desc = tag(block, "description") ?? tag(block, "summary") ?? tag(block, "content");
-    const source = stripTags(tag(block, "source") ?? "") || undefined;
+    const desc = tag(block, "description") ?? tag(block, "summary") ?? tag(block, "content") ?? tag(block, "content:encoded");
+    // Bing News names the publisher in <News:Source> rather than <source>.
+    const source = stripTags(tag(block, "source") ?? tag(block, "News:Source") ?? "") || undefined;
     const sourceTag = block.match(/<source[^>]*url=["']([^"']+)["'][^>]*>/i);
     out.push({
       title,
       url,
       summary: desc ? stripTags(desc).slice(0, 400) : undefined,
-      publishedAt: parsed && !Number.isNaN(parsed.getTime()) ? parsed.toISOString() : undefined,
+      publishedAt: parseFeedDate(dateRaw),
       source,
       sourceUrl: sourceTag ? safeArticleUrl(decodeEntities(sourceTag[1]), baseUrl) : undefined,
     });
@@ -97,6 +136,8 @@ export function knownPublisherFeed(pageUrl: string): string | null {
   const path = page.pathname.replace(/\/$/, "");
   if (page.hostname === "developers.google.com" && path === "/search/blog") return "https://feeds.feedburner.com/blogspot/amDG";
   if (page.hostname === "github.blog" && path === "/changelog") return "https://github.blog/changelog/feed/";
+  // Verified 2026-11-26: serves application/rss+xml.
+  if (page.hostname === "blog.cloudflare.com" && path === "") return "https://blog.cloudflare.com/rss/";
   return null;
 }
 
@@ -106,6 +147,7 @@ export async function discoverFeed(pageUrl: string): Promise<string | null> {
   const known = knownPublisherFeed(pageUrl);
   if (known) return known;
   const candidates: string[] = [];
+  let homepageError = "";
   try {
     const html = await httpGet(base.toString(), 6000, 0);
     try { assertFeedDocument(html); return base.toString(); } catch { /* Read advertised feed links below. */ }
@@ -122,8 +164,9 @@ export async function discoverFeed(pageUrl: string): Promise<string | null> {
       if (!href) continue;
       try { candidates.push(publicFeedUrl(new URL(decodeEntities(href), base).toString()).toString()); } catch { /* Ignore unsupported links. */ }
     }
-  } catch {
-    /* homepage may be blocked — fall through to common paths */
+  } catch (error) {
+    // The homepage may be blocked; common feed paths are still tried below.
+    homepageError = error instanceof Error ? error.message : String(error);
   }
   const basePath = base.pathname.replace(/\/$/, "");
   candidates.sort((a, b) => {
@@ -139,15 +182,26 @@ export async function discoverFeed(pageUrl: string): Promise<string | null> {
 
   ];
   candidates.push(...paths.map(path => new URL(path, base).toString()));
+  let answered = !homepageError;
   for (const url of [...new Set(candidates)].slice(0, 6)) {
+    let body: string;
     try {
-      const body = await httpGet(url, 4500, 0);
+      body = await httpGet(url, 4500, 0);
+    } catch (error) {
+      // A 404 on a guessed path means the publisher answered: the feed is just not there.
+      if (/^HTTP (?:404|410)\b/.test(error instanceof Error ? error.message : "")) answered = true;
+      continue;
+    }
+    answered = true;
+    try {
       assertFeedDocument(body);
       return url;
     } catch {
       /* try next */
     }
   }
+  // Network, timeout and access failures everywhere are not a missing feed.
+  if (!answered) throw new Error(`Publisher unreachable (${homepageError.slice(0, 140)}). Check the address or try again later.`);
   return null;
 }
 
@@ -161,24 +215,16 @@ export async function readSourceFeed(pageUrl: string, savedFeedUrl?: string): Pr
   catch (error) {
     // Known publisher links must fail honestly, never fall back to unrelated feeds.
     if (known || !savedFeedUrl) throw error;
-    const discovered = await discoverFeed(pageUrl);
+    // Keep the saved feed's own failure when rediscovery cannot help.
+    const discovered = await discoverFeed(pageUrl).catch(() => null);
     if (!discovered || discovered === savedFeedUrl) throw error;
     feedUrl = discovered;
     return { feedUrl, items: await read(feedUrl) };
   }
 }
 
-export function googleNewsUrl(
-  query: string,
-  locale?: { hl: string; gl: string; ceid: string },
-): string {
-  const resolved =
-    locale ??
-    (/[Ͱ-Ͽἀ-῿]/i.test(query)
-      ? { hl: "el", gl: "GR", ceid: "GR:el" }
-      : { hl: "en-US", gl: "US", ceid: "US:en" });
-  return `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=${encodeURIComponent(resolved.hl)}&gl=${encodeURIComponent(resolved.gl)}&ceid=${encodeURIComponent(resolved.ceid)}`;
-}
+// Shared with client code (niche source pack, "Track this topic"); see googleNews.ts.
+export { googleNewsUrl } from "./googleNews";
 
 export function hostOf(url: string): string {
   try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return ""; }

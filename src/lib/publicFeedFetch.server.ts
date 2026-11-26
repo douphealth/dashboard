@@ -32,7 +32,7 @@ export async function fetchPublicFeed(raw: string, timeoutMs = 10_000, retries =
         if (!r.ok) { await r.body?.cancel(); if ([429, 503].includes(r.status)) { if (cooldown.size > 100) cooldown.clear(); const retry = Number(r.headers.get("retry-after")); cooldown.set(initial.host, Date.now() + Math.max(60_000, Number.isFinite(retry) ? retry * 1000 : 0)); } throw new Error(`HTTP ${r.status}. ${r.status === 403 ? "Publisher blocked access." : "Source did not return readable data."}`); }
         return await limitedText(r);
       }
-    } catch (e) { const error = e instanceof Error ? e : new Error("Request failed."); if (attempt >= attempts || !/HTTP (500|502|504)|abort/i.test(`${error.name} ${error.message}`)) { if (error.name === "AbortError") throw new Error("Source timed out. Other sources can still refresh."); throw error; } }
+    } catch (e) { const error = e instanceof Error ? e : new Error("Request failed."); if (attempt >= attempts || !/HTTP (500|502|504)|abort/i.test(`${error.name} ${error.message}`)) { if (error.name === "AbortError") throw new Error("Source timed out. Other sources can still refresh."); if (error.name === "TypeError" && /fetch failed|network|failed to fetch/i.test(error.message)) throw new Error(`Network error reaching ${initial.host} (DNS, TLS or connection refused).`); throw error; } }
     finally { clearTimeout(timer); }
   }
   throw new Error("Request failed.");

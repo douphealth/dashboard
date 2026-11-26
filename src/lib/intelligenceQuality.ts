@@ -58,6 +58,40 @@ function meaningfulTokens(value: string): string[] {
   return intelTokens(value).filter((token) => token.length >= 2 && !STOP_WORDS.has(token));
 }
 
+/** English function words that carry no topic meaning in a research query. */
+const RELEVANCE_STOP = new Set([
+  "how", "to", "in", "of", "on", "at", "by", "is", "are", "a", "an", "what", "why", "when",
+  "does", "do", "your", "my", "vs", "or", "as", "it", "its", "be", "was", "were", "will", "can",
+]);
+
+/**
+ * Light English suffix folding for relevance only (shoes/shoe, growing/grow,
+ * tomatoes/tomato). Identity matching and title similarity keep exact tokens.
+ */
+export function stemToken(token: string): string {
+  let s = token;
+  if (s.length > 4) {
+    if (s.endsWith("ies")) s = s.slice(0, -3) + "y";
+    else if (/(?:sses|shes|ches|xes)$/.test(s)) s = s.slice(0, -2);
+    else if (s.endsWith("s") && !/(?:ss|us|is)$/.test(s)) s = s.slice(0, -1);
+  }
+  if (s.length > 5) {
+    const before = s;
+    if (s.endsWith("ing")) s = s.slice(0, -3);
+    else if (s.endsWith("ed")) s = s.slice(0, -2);
+    if (s !== before && /([b-df-hj-np-tv-z])\1$/.test(s) && !/(?:ll|ss|zz)$/.test(s)) s = s.slice(0, -1);
+  }
+  if (s.length > 4 && s.endsWith("e")) s = s.slice(0, -1);
+  return s;
+}
+
+/** Stemmed topic tokens for relevance scoring; function words are dropped. */
+export function relevanceTokens(value: string): string[] {
+  return intelTokens(value)
+    .filter((token) => token.length >= 2 && !STOP_WORDS.has(token) && !RELEVANCE_STOP.has(token))
+    .map(stemToken);
+}
+
 export function containsExactPhrase(text: string, phrase: string): boolean {
   const haystack = intelTokens(text);
   const needle = intelTokens(phrase.replace(/^@/, ""));
@@ -183,11 +217,11 @@ export function matchIdentity(input: {
 }
 
 export function queryRelevance(query: string, title: string, summary = ""): number {
-  const queryTokens = [...new Set(meaningfulTokens(query))];
+  const queryTokens = [...new Set(relevanceTokens(query))];
   if (!queryTokens.length) return 0;
 
-  const titleTokens = new Set(meaningfulTokens(title));
-  const bodyTokens = new Set(meaningfulTokens(title + " " + summary));
+  const titleTokens = new Set(relevanceTokens(title));
+  const bodyTokens = new Set(relevanceTokens(title + " " + summary));
   const titleHits = queryTokens.filter((token) => titleTokens.has(token)).length;
   const bodyHits = queryTokens.filter((token) => bodyTokens.has(token)).length;
   const titleCoverage = titleHits / queryTokens.length;

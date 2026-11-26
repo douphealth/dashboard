@@ -11,6 +11,7 @@ import WorkspaceNavigationEffects from "@/components/WorkspaceNavigationEffects"
 import NavigationAccountSync from "@/components/NavigationAccountSync";
 import DeletedResourcesAccountSync from "@/components/DeletedResourcesAccountSync";
 import { DeviceStatusRecorder } from "@/components/DataSafetyPanels";
+import { BackgroundIntelligence } from "@/hooks/useBackgroundIntelligence";
 
 import { DashboardProvider, useDashboardOptional } from "@/contexts/DashboardContext";
 import { useNavigationStore } from "@/stores/navigationStore";
@@ -216,6 +217,7 @@ export default function DashboardLayout() {
       <NavigationAccountSync />
       <DeletedResourcesAccountSync />
       <DeviceStatusRecorder />
+      <BackgroundIntelligence />
       <div className="v10-aurora-bg" aria-hidden />
       <a href="#main-content" className="a11y-skip-link">
         Skip to content
