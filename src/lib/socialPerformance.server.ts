@@ -87,9 +87,13 @@ async function publer(env: Env, days: number): Promise<{ accounts: SocialPerform
   const lists = await Promise.all(ws.map(async (w) => {
     const h = { ...auth, "Publer-Workspace-Id": w.id };
     const [acc, sched, chart] = await Promise.all([
+      // A timeout or network error degrades only this workspace, never the whole roster.
       fetch("https://app.publer.com/api/v1/accounts", { headers: h, signal: timed() }).then((x) => {
         if (x.ok) return x.json();
         failures.push(`${w.name}: accounts HTTP ${x.status}`);
+        return [];
+      }, (e) => {
+        failures.push(`${w.name}: accounts ${(e as Error).message}`);
         return [];
       }),
       // A failed queue read is unknown (null), never an empty queue.
@@ -104,6 +108,9 @@ async function publer(env: Env, days: number): Promise<{ accounts: SocialPerform
       fetch(`https://app.publer.com/api/v1/analytics/chart_data?chart_ids[]=followers&chart_ids[]=post_reach&chart_ids[]=post_engagement&chart_ids[]=video_views&chart_ids[]=link_clicks&${range}`, { headers: h, signal: timed() }).then((x) => {
         if (x.ok) return x.json();
         failures.push(`${w.name}: analytics HTTP ${x.status}`);
+        return null;
+      }, (e) => {
+        failures.push(`${w.name}: analytics ${(e as Error).message}`);
         return null;
       }),
     ]) as [Record<string, unknown>[], { posts?: { account_id?: string; scheduled_at?: string }[] } | null, { current?: Record<string, ChartPoint[]>; previous?: Record<string, { value?: number | null } | undefined> } | null];
@@ -190,6 +197,17 @@ async function publer(env: Env, days: number): Promise<{ accounts: SocialPerform
   };
 }
 
+/**
+ * Only a result with no provider failure anywhere may be cached: no top-level error other than
+ * the constant "not connected" messages, no Metricool channel or reach error, and no Publer
+ * account whose queue or insights could not be read (locked accounts have no insights by design).
+ */
+function isCacheable(value: SocialPerformance): boolean {
+  if (!value.errors.every(isConfigurationError)) return false;
+  if (value.brands.some((b) => b.channels.some((c) => c.error || c.reachError))) return false;
+  return !value.publerAccounts.some((a) => a.scheduled === null || (!a.locked && a.stats === null));
+}
+
 export async function collectSocialPerformance(env: Env, days: number, options: { force?: boolean } = {}): Promise<SocialPerformance> {
   const hit = cache.get(days);
   if (!options.force && hit && Date.now() - hit.at < CACHE_MS) return hit.value;
@@ -203,7 +221,7 @@ export async function collectSocialPerformance(env: Env, days: number, options: 
     errors: [m.error, p.error].filter(Boolean) as string[],
   };
   // A provider failure is never cached: the next load or Refresh retries it.
-  if (value.errors.every(isConfigurationError)) cache.set(days, { at: Date.now(), value });
+  if (isCacheable(value)) cache.set(days, { at: Date.now(), value });
   else cache.delete(days);
   return value;
 }
