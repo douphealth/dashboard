@@ -14,7 +14,8 @@ export interface MatchedMention extends RawItem {
   matchedAnchors: string[]; verification: 'exact-domain' | 'exact-handle' | 'anchored-name' | 'exact-brand' | 'search-only';
   verificationReason: string; confidence: 'high' | 'medium' | 'low'; corroborationCount: number;
   retrievalProviders: string[];
-
+  /** Other URLs of the same article (see MentionSearchItem); stored so the copy is recognised later. */
+  alternateUrls?: string[];
 }
 export async function collectMentionCoverage(terms: MentionTerm[], options: { ownedHosts?: string[] } = {}) {
   const ownedHosts = options.ownedHosts || [];

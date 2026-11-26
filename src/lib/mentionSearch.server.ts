@@ -4,6 +4,8 @@ import { mapLimited } from './intelligenceRunQuality';
 
 export interface MentionSearchItem extends RawItem {
   retrievalProviders: string[];
+  /** Canonical URLs of other copies of this article that were merged into it. */
+  alternateUrls?: string[];
 }
 export interface MentionCoverage {
   items: MentionSearchItem[];
@@ -144,8 +146,14 @@ async function organic(query: string): Promise<RawItem[]> {
       };
     });
 }
-/** Fold a second copy of one article into the first, preferring the publisher URL. */
+const MAX_ALTERNATE_URLS = 5;
+/**
+ * Fold a second copy of one article into the first, preferring the publisher URL.
+ * Every URL the article was found under is kept, so a later scan that finds it
+ * only through another provider is still recognised as the same stored mention.
+ */
 function mergeArticle(target: MentionSearchItem, other: MentionSearchItem) {
+  const urls = [target.url, ...(target.alternateUrls ?? []), other.url, ...(other.alternateUrls ?? [])].map(canonicalWebUrl);
   for (const name of other.retrievalProviders) if (!target.retrievalProviders.includes(name)) target.retrievalProviders.push(name);
   if (isGoogleNewsUrl(target.url) && !isGoogleNewsUrl(other.url)) {
     target.url = other.url;
@@ -157,6 +165,10 @@ function mergeArticle(target: MentionSearchItem, other: MentionSearchItem) {
   if (!target.publishedAt && other.publishedAt) target.publishedAt = other.publishedAt;
   if (!target.source && other.source) target.source = other.source;
   if (!target.sourceUrl && other.sourceUrl) target.sourceUrl = other.sourceUrl;
+  const own = canonicalWebUrl(target.url);
+  const alternates = [...new Set(urls)].filter(url => url && url !== own).slice(0, MAX_ALTERNATE_URLS);
+  if (alternates.length) target.alternateUrls = alternates;
+  else delete target.alternateUrls;
 }
 export async function searchExternalMentions(query: string, options: { allowPaid?: boolean } = {}): Promise<MentionCoverage> {
   const memo = cache.get(query);

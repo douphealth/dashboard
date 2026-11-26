@@ -21,3 +21,17 @@ export function staleCollectors(input: {
     audience: input.audienceAccounts.some((row) => stale(row, input.now, maxAge)),
   };
 }
+
+/**
+ * Audience profiles to refresh in the background: only the stale or
+ * never-checked ones, as the Audience page's own auto-refresh does, so one
+ * stale profile does not refresh every profile.
+ */
+export function staleAudienceIds(input: {
+  now: number;
+  audienceAccounts: ReadonlyArray<Checked & { id: string }>;
+  maxAgeMs?: number;
+}): string[] {
+  const maxAge = input.maxAgeMs ?? BACKGROUND_STALE_MS;
+  return input.audienceAccounts.filter((row) => stale(row, input.now, maxAge)).map((row) => row.id);
+}

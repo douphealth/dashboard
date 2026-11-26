@@ -19,7 +19,7 @@ import {
 } from "@/lib/controlCenter.functions";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 import { buildIntelligenceCapture } from "./intelligenceCapture";
-import { groupWatchTerms, watchIdentityKey } from "./watchTerms";
+import { groupWatchTerms, watchIdentityKey, watchSubjectKey } from "./watchTerms";
 import { stableBootstrapId } from "./bootstrapIdentity";
 import { groupFeedSources } from "./intelligencePresentation";
 import { buildNicheProfiles, compileTopics, mentionIdentityRelevance, scoreStory, type CompiledTopics, type NicheProfile } from "./intelligenceScore";
@@ -111,65 +111,113 @@ function streamKeyOf(watches: WatchTerm[]) {
 }
 
 /**
+ * Retention-only identity of a mention under its rule's subject (term and type,
+ * without anchors or exclusions). A pruned mention is tombstoned under this key
+ * as well, so editing the rule's anchors or exclusions cannot bring it back.
+ */
+function subjectKeyOf(watches: WatchTerm[]) {
+  const subjects = new Map(watches.map(watch => [watch.id, watchSubjectKey(watch)]));
+  return (item: { url: string; sourceId?: string; matchedTerm?: string }) =>
+    JSON.stringify(["mention", canonicalUrl(item.url), subjects.get(item.sourceId || "") || item.sourceId || item.matchedTerm || ""]);
+}
+
+type StreamIdentity = { url: string; alternateUrls?: string[]; sourceId?: string; matchedTerm?: string };
+const MAX_ALTERNATE_URLS = 5;
+/** The item's own URL and the URLs of other copies of the same article merged into it. */
+function urlsOf(item: StreamIdentity): string[] {
+  return [...new Set([item.url, ...(item.alternateUrls ?? []).slice(0, MAX_ALTERNATE_URLS)].filter(Boolean))];
+}
+
+/** Every tombstone id an item is blocked under: each of its URLs, and for a mention also under its rule's subject. */
+async function tombstoneIdsOf(
+  kind: StreamKind,
+  item: StreamIdentity,
+  streamKey: ReturnType<typeof streamKeyOf>,
+  subjectKey: ReturnType<typeof subjectKeyOf>,
+): Promise<string[]> {
+  const ids: string[] = [];
+  for (const url of urlsOf(item)) {
+    ids.push(await stableBootstrapId("stream-v2", streamKey(kind, { ...item, url })));
+    if (kind === "mention") ids.push(await stableBootstrapId("stream-v2-subject", subjectKey({ ...item, url })));
+  }
+  return ids;
+}
+
+/**
  * Tombstones live in two synced settings rows so Trends churn can never evict
  * a mention the owner archived. Mention (and other non-trend) tombstones are
- * permanent: id → prunedAt. Trend tombstones map id → the last time a feed
- * still listed the story, and are dropped only once no feed has listed it for
- * STREAM_RETENTION.trendTombstoneUnseenDays.
+ * permanent: id → prunedAt. Trend tombstones map id → a time they are held
+ * until: the last time a feed still listed the story, or for a dated story the
+ * point where the collector's own retention window starts skipping it. They
+ * are dropped once that time is STREAM_RETENTION.trendTombstoneUnseenDays old.
  */
 const STREAM_TOMBSTONE_ROW = "intelligence-stream-tombstones";
 const TREND_TOMBSTONE_ROW = "intelligence-trend-tombstones";
 const tombstoneRowFor = (kind: StreamKind) => (kind === "industry" ? TREND_TOMBSTONE_ROW : STREAM_TOMBSTONE_ROW);
 
+/**
+ * `revive` is for an explicit owner save (Research "Save to Monitor" or
+ * "Capture"): it lifts a retention tombstone on the item and stores it again
+ * with a fresh discovery time. Collectors never pass it, so a feed or search
+ * provider that still lists a pruned row cannot bring it back.
+ */
 export async function persistCollectedItems(
   kind: StreamKind,
   incoming: Omit<StreamItem, "id" | "kind" | "status" | "discoveredAt">[],
+  options: { revive?: boolean } = {},
 ) {
   if (!incoming.length) return 0;
   const watches = kind === "mention" ? await db.watchTerms.toArray() : [];
   const streamKey = streamKeyOf(watches);
+  const subjectKey = subjectKeyOf(watches);
   const keyOf = (item: { url: string; sourceId?: string; matchedTerm?: string }) => streamKey(kind, item);
+  const keysOf = (item: StreamIdentity) => urlsOf(item).map(url => keyOf({ ...item, url }));
   // Finish cryptographic identities before opening a transaction; a native
   // promise inside IndexedDB could otherwise close its transaction early.
   const prepared = await Promise.all(incoming.filter(item => item.title && item.url).map(async raw => {
-    const item = attributedArticle(raw), key = keyOf(item);
-    return { item, key, id: await stableBootstrapId("stream-v2", key) };
+    const item = attributedArticle(raw);
+    const blockers = await tombstoneIdsOf(kind, item, streamKey, subjectKey);
+    // The first blocker is the stream-v2 id of the item's own URL: its row id.
+    return { item, keys: keysOf(item), id: blockers[0], blockers };
   }));
   const now = Date.now();
-  const { added: fresh, refreshed } = await db.transaction("rw", db.streamItems, db.settings, async () => {
+  const { added: fresh, wrote } = await db.transaction("rw", db.streamItems, db.settings, async () => {
     // Rows removed by retention stay removed: a feed or search provider that
     // still lists them must not bring them back as new.
     const tombstoneRow = await db.settings.get(tombstoneRowFor(kind));
     const tombstones = tombstoneRow?.streamTombstones ?? {};
     const existing = await db.streamItems.where("kind").equals(kind).toArray();
-    const seen = new Set(existing.map(keyOf));
+    // Every URL of a stored row counts, so a copy of the same article found
+    // later through another provider is not stored as a new row.
+    const seen = new Set(existing.flatMap(keysOf));
     const added: StreamItem[] = [];
     const stillListed: string[] = [];
-    for (const { item, key, id } of prepared) {
-      if (tombstones[id]) { stillListed.push(id); continue; }
-      if (seen.has(key)) continue;
-      seen.add(key);
+    const revived: string[] = [];
+    for (const { item, keys, id, blockers } of prepared) {
+      const blocked = blockers.filter(blocker => tombstones[blocker]);
+      if (blocked.length) {
+        if (!options.revive) { stillListed.push(...blocked); continue; }
+        revived.push(...blocked);
+      }
+      if (keys.some(key => seen.has(key))) continue;
+      keys.forEach(key => seen.add(key));
       added.push({ ...item, id, kind, status: "active", discoveredAt: new Date(now).toISOString() });
     }
     if (added.length) await db.streamItems.bulkAdd(added);
     // A trend tombstone is kept while a feed still lists its story; record that
     // at most once a week so a refresh does not rewrite the synced row each time.
     const refreshBefore = new Date(now - STREAM_RETENTION.trendTombstoneSeenRefreshDays * DAY_MS).toISOString();
-    const refresh = kind === "industry" ? stillListed.filter(id => tombstones[id] < refreshBefore) : [];
-    if (refresh.length) {
-      const listedAt = new Date(now).toISOString();
-      const merged = { ...tombstones };
-      for (const id of refresh) merged[id] = listedAt;
-      await db.settings.put({ ...(tombstoneRow ?? {}), id: TREND_TOMBSTONE_ROW, streamTombstones: merged } as UserSettings);
-    }
-    return { added, refreshed: refresh.length > 0 };
+    const refresh = kind === "industry" ? [...new Set(stillListed)].filter(id => tombstones[id] < refreshBefore) : [];
+    if (!refresh.length && !revived.length) return { added, wrote: false };
+    const listedAt = new Date(now).toISOString();
+    const merged = { ...tombstones };
+    for (const id of refresh) merged[id] = listedAt;
+    for (const id of revived) delete merged[id];
+    await db.settings.put({ ...(tombstoneRow ?? {}), id: tombstoneRowFor(kind), streamTombstones: merged } as UserSettings);
+    return { added, wrote: true };
   });
-  if (!fresh.length) {
-    if (refreshed) queueCloudPush();
-    return 0;
-  }
-  // The cloud-sync database hook already journals each added row.
-  queueCloudPush();
+  // The cloud-sync database hook already journals each added row and the tombstone row.
+  if (fresh.length || wrote) queueCloudPush();
   return fresh.length;
 }
 
@@ -186,7 +234,12 @@ export const STREAM_RETENTION = {
    * tombstone row is not rewritten on every refresh.
    */
   maxIndustryItems: 2_000,
-  /** A trend tombstone is dropped once no feed has listed its story for this long. */
+  /**
+   * A trend tombstone is dropped once no feed has listed its story for this
+   * long. A dated story's tombstone is also held until its publication date
+   * leaves the staleTrendDays window, where the collector skips it anyway, so a
+   * feed that was paused or failing while the time passed cannot bring it back.
+   */
   trendTombstoneUnseenDays: 30,
   /** "Still listed" is recorded at most this often per trend tombstone. */
   trendTombstoneSeenRefreshDays: 7,
@@ -195,6 +248,35 @@ export const STREAM_RETENTION = {
   /** Audience readings older than this are kept at one per account, provider and day. */
   audienceDetailDays: 30,
 } as const;
+
+/**
+ * Time a pruned trend story's tombstone is held until (before the unseen
+ * window starts counting). An undated story is held from its pruning; a dated
+ * one until publishedAt + (staleTrendDays - trendTombstoneUnseenDays), so it is
+ * released exactly when beyondIndustryRetention starts skipping it at the
+ * collector. Time a feed was paused or failing therefore never counts.
+ */
+function trendHeldUntil(row: StreamItem, now: number): string {
+  const published = row.dateBasis === "published" ? Date.parse(row.publishedAt) : NaN;
+  const holdMs = (STREAM_RETENTION.staleTrendDays - STREAM_RETENTION.trendTombstoneUnseenDays) * DAY_MS;
+  // A future publication date (bad feed data) is clamped to now.
+  const until = Number.isFinite(published) ? Math.min(published, now) + holdMs : now;
+  return new Date(Math.max(until, now)).toISOString();
+}
+
+/** Canonical source URLs recorded on intelligence capture tasks ("Source: <url>"), read once per prune. */
+function capturedSourceLookup() {
+  let sources: Promise<Set<string>> | null = null;
+  return async (row: StreamItem) => {
+    sources ??= db.tasks.toArray().then(tasks => new Set(tasks.flatMap(task => {
+      if (!task.tags?.includes("intelligence")) return [];
+      const source = /^Source: (\S+)/m.exec(task.description || "")?.[1];
+      return source ? [canonicalUrl(source)] : [];
+    })));
+    const captured = await sources;
+    return urlsOf(row).some(url => captured.has(canonicalUrl(url)));
+  };
+}
 
 let pruneFlight: Promise<{ removed: number }> | null = null;
 /**
@@ -223,22 +305,28 @@ async function pruneOnce({ now = Date.now(), maxIndustryItems = STREAM_RETENTION
       .sort((a, b) => b.discoveredAt.localeCompare(a.discoveredAt) || a.id.localeCompare(b.id));
     for (const row of trends.slice(maxIndustryItems)) doomed.set(row.id, row);
   }
+  const prunedAt = new Date(now).toISOString();
   const permanentIds: string[] = [];
-  const trendIds: string[] = [];
+  const trendIds: Array<[id: string, heldUntil: string]> = [];
   if (doomed.size) {
     const linked = new Set((await db.decisions.toArray()).map(decision => decision.sourceRef).filter(Boolean));
     const watches = await db.watchTerms.toArray();
     const watchIdentities = new Map(watches.map(watch => [watch.id, watchIdentityKey(watch)]));
     const streamKey = streamKeyOf(watches);
+    const subjectKey = subjectKeyOf(watches);
+    const capturedSource = capturedSourceLookup();
     for (const row of doomed.values()) {
       const captureIds = [await stableBootstrapId("intel-capture-v2", captureIdentityOf(watchIdentities, row)), `intel-capture-${row.id}`];
-      const captured = (await db.tasks.bulkGet(captureIds)).some(Boolean);
+      // A mention's capture id includes its rule's anchors and exclusions, so
+      // after a rule edit the capture is found by its recorded source URL.
+      const captured = (await db.tasks.bulkGet(captureIds)).some(Boolean) || (row.kind === "mention" && await capturedSource(row));
       if (linked.has(row.id) || captured) { doomed.delete(row.id); continue; }
-      (row.kind === "industry" ? trendIds : permanentIds).push(await stableBootstrapId("stream-v2", streamKey(row.kind, row)));
+      const ids = await tombstoneIdsOf(row.kind, row, streamKey, subjectKey);
+      if (row.kind !== "industry") permanentIds.push(...ids);
+      else for (const id of ids) trendIds.push([id, trendHeldUntil(row, now)]);
     }
   }
 
-  const prunedAt = new Date(now).toISOString();
   const unseenCutoff = new Date(now - STREAM_RETENTION.trendTombstoneUnseenDays * DAY_MS).toISOString();
   const wrote = await db.transaction("rw", db.streamItems, db.settings, async () => {
     if (doomed.size) await db.streamItems.bulkDelete([...doomed.keys()]);
@@ -257,7 +345,7 @@ async function pruneOnce({ now = Date.now(), maxIndustryItems = STREAM_RETENTION
     const row = await db.settings.get(TREND_TOMBSTONE_ROW);
     const before = row?.streamTombstones ?? {};
     const merged: Record<string, string> = { ...before };
-    for (const id of trendIds) merged[id] = prunedAt;
+    for (const [id, heldUntil] of trendIds) if (!(merged[id] >= heldUntil)) merged[id] = heldUntil;
     const kept = Object.entries(merged).filter(([, listedAt]) => listedAt >= unseenCutoff)
       .sort((a, b) => b[1].localeCompare(a[1]) || a[0].localeCompare(b[0])).slice(0, STREAM_RETENTION.maxTrendTombstones);
     if (trendIds.length || kept.length !== Object.keys(before).length) {
@@ -364,6 +452,8 @@ async function collectIndustryOnce(useAi: boolean, retryDiscovery = false) {
     return failedAt ? failedAt + DISCOVERY_RETRY_MS : 0;
   };
   const paused = new Set<string>();
+  // Sources in a batch that Cloudflare Access refused: no provider was contacted.
+  const refused = new Set<string>();
   for (const source of retryDiscovery ? [] : sources) {
     const until = discoveryPausedUntil(source);
     if (until <= Date.now()) continue;
@@ -388,8 +478,12 @@ async function collectIndustryOnce(useAi: boolean, retryDiscovery = false) {
       });
       return response.results;
     } catch (error) {
-      accessBlocked = accessBlockedMessage(error) ?? accessBlocked;
-      return batch.map(source => ({ sourceId: source.id, feedUrl: null, items: [], error: accessBlockedMessage(error) ?? "Feed service unavailable. Other batches can still refresh." }));
+      const blocked = accessBlockedMessage(error);
+      if (blocked) {
+        accessBlocked = blocked;
+        batch.forEach(source => refused.add(source.id));
+      }
+      return batch.map(source => ({ sourceId: source.id, feedUrl: null, items: [], error: blocked ?? "Feed service unavailable. Other batches can still refresh." }));
     }
   });
   for (const batch of batches) results.push(...batch);
@@ -403,7 +497,10 @@ async function collectIndustryOnce(useAi: boolean, retryDiscovery = false) {
 
   for (const r of results) {
     const src = sources.find((s) => s.id === r.sourceId);
-    if (src) {
+    // A refused call is not a check: stamping it would mark the feed fresh on
+    // every synced device and stop background collection for six hours. The
+    // refusal is recorded only in this device's collector health.
+    if (src && !refused.has(src.id)) {
       const discoveryFailed = !r.feedUrl && !src.feedUrl && !!r.error && DISCOVERY_FAILED.test(r.error);
       for (const id of src.memberIds) {
         await db.feedSources.update(id, {
@@ -494,6 +591,7 @@ async function collectMentionsOnce(_useAi: boolean, options: { staleOnly?: boole
   // Six rules per call, two calls at a time (the server runs three rules at once and
   // limits each RSS host to two requests in flight).
   let accessBlocked: string | null = null;
+  const refused = new Set<string>();
   const batches = await mapLimited(chunksOf(terms, 6), 2, async (batch): Promise<MentionResult[]> => {
     try {
       const response = await collectMentions({ data: { ownedHosts, terms: batch.map(t => ({ id: t.id, term: t.term, type: t.type,
@@ -502,7 +600,10 @@ async function collectMentionsOnce(_useAi: boolean, options: { staleOnly?: boole
       return response.results;
     } catch (error) {
       const blocked = accessBlockedMessage(error);
-      accessBlocked = blocked ?? accessBlocked;
+      if (blocked) {
+        accessBlocked = blocked;
+        batch.forEach(t => refused.add(t.id));
+      }
       return batch.map(t => ({ termId: t.id, term: t.term, items: [], checked: false,
         candidates: 0, excludedOwned: 0, rejected: 0, unverified: 0, muted: 0, rejectedSamples: [], partial: true, providers: [],
         fetchedAt: new Date().toISOString(), cached: false, cacheAgeMinutes: 0, paidUsed: false,
@@ -514,7 +615,8 @@ async function collectMentionsOnce(_useAi: boolean, options: { staleOnly?: boole
   const payload: Omit<StreamItem, "id" | "kind" | "status" | "discoveredAt">[] = [];
   for (const result of results) {
     const watch = terms.find(t => t.id === result.termId);
-    for (const id of watch?.memberIds || [result.termId]) {
+    // A refused call is not a check (see collectIndustryOnce); keep the rule stale.
+    for (const id of refused.has(result.termId) ? [] : watch?.memberIds || [result.termId]) {
       await db.watchTerms.update(id, { lastCheckedAt: now,
         lastSuccessAt: result.checked ? result.fetchedAt : watch?.lastSuccessAt, lastError: result.error || undefined,
         ...(result.paidUsed ? { lastPaidAt: now } : {}) });
@@ -594,18 +696,25 @@ async function collectAudienceOnce(ids?: string[]) {
   const wanted = ids ? new Set(ids) : null;
   const accounts = (await db.audienceAccounts.toArray()).filter(a => !wanted || wanted.has(a.id));
   let accessBlocked: string | null = null;
+  const refused = new Set<string>();
   const batches = await mapLimited(chunksOf(accounts, AUDIENCE_BATCH_SIZE), AUDIENCE_PARALLEL_CALLS, async batch => {
     try {
       return (await collectAudience({ data: { accounts: batch.map(a => ({ id: a.id, platform: a.platform, url: a.url })) } })).readings;
     } catch (error) {
       const blocked = accessBlockedMessage(error);
-      accessBlocked = blocked ?? accessBlocked;
+      if (blocked) {
+        accessBlocked = blocked;
+        batch.forEach(account => refused.add(account.id));
+      }
       return batch.map(account => ({ accountId: account.id, followers: null, posts: null, status: "unavailable" as const, method: "none" as const, provider: "Audience service", confidence: "low" as const, evidence: blocked ? `${blocked} Previous verified readings are retained.` : "Audience service did not respond. Previous verified readings are retained.", action: blocked ? "Open Mission Control through its Cloudflare Access URL, or unlock with the owner passcode, then refresh." : "Retry and inspect provider configuration.", errorCode: blocked ? "access-required" : "service-unavailable", approximate: false, identityVerified: false, capturedAt: new Date().toISOString(), sourceUrl: account.url, metricSemantics: "unavailable" as const }));
     }
   });
   const readings: Awaited<ReturnType<typeof collectAudience>>["readings"] = batches.flat();
   let succeeded = 0;
   for (const reading of readings) {
+    // A refused call is not a check (see collectIndustryOnce): the profile keeps
+    // its last real status and stays due for a refresh.
+    if (refused.has(reading.accountId)) continue;
     const trusted = isTrustedAudienceReading(reading);
     const account = accounts.find(a => a.id === reading.accountId);
     if (trusted) {
@@ -636,7 +745,17 @@ async function collectAudienceOnce(ids?: string[]) {
   const unavailable = readings.length - succeeded;
   const details = readings.map(r => ({ ...r, label: accounts.find(a => a.id === r.accountId)?.handle || r.accountId }));
   if (!succeeded && accessBlocked) await writeCollectorHealth("audience", "Audience", "error", accessBlocked, accessBlocked);
-  else await writeCollectorHealth("audience", "Audience", !accounts.length ? "not-configured" : !succeeded ? "error" : unavailable ? "stale" : "ok",
+  else if (wanted) {
+    // A refresh of some profiles (one card, or only the stale ones) says nothing
+    // about the others, so the collector's state covers every profile: it is ok,
+    // and records a complete success, only when every profile is current.
+    const all = await db.audienceAccounts.toArray();
+    const failing = all.filter(a => a.lastStatus !== "ok");
+    const current = all.length - failing.length;
+    await writeCollectorHealth("audience", "Audience", !all.length ? "not-configured" : !current ? "error" : failing.length ? "stale" : "ok",
+      `${current}/${all.length} profiles have a current verified metric; this refresh checked ${readings.length}.`,
+      failing.length ? failing.map(a => `${a.handle || a.id}: ${a.lastEvidence || (a.lastCheckedAt ? "Metric unavailable." : "Not checked yet.")}`).join(" · ") : undefined);
+  } else await writeCollectorHealth("audience", "Audience", !accounts.length ? "not-configured" : !succeeded ? "error" : unavailable ? "stale" : "ok",
     `${succeeded}/${readings.length} profiles returned a current verified metric.`, unavailable ? details.filter(r => !isTrustedAudienceReading(r)).map(r => `${r.label}: ${r.evidence}`).join(" · ") : undefined);
   queueCloudPush();
   return { updated: readings.length, succeeded, unavailable, details };
