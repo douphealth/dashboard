@@ -15,6 +15,7 @@ import { DeviceStatusRecorder } from "@/components/DataSafetyPanels";
 import { DashboardProvider, useDashboardOptional } from "@/contexts/DashboardContext";
 import { useNavigationStore } from "@/stores/navigationStore";
 import { useSettingsStore } from "@/stores/settingsStore";
+import { sectionFromHash } from "@/lib/workspaceCatalog";
 
 import React, { Suspense, useEffect } from "react";
 import { useA11yStore } from "@/stores/a11yStore";
@@ -96,6 +97,17 @@ const sectionMap: Record<string, React.ComponentType<any> | React.LazyExoticComp
   reminders: RemindersPage,
   demo: DemoPage,
 };
+
+// A bookmarked #section=… link selects its section before the first render
+// (client only). Otherwise the persisted section, usually Today, is downloaded
+// and started first and WorkspaceNavigationEffects switches away afterwards.
+// The same validation (catalog id or custom module) as readLocation applies.
+if (typeof window !== "undefined") {
+  const fromHash = sectionFromHash(window.location.hash);
+  if (fromHash && fromHash !== useNavigationStore.getState().activeSection) {
+    useNavigationStore.getState().setActiveSection(fromHash);
+  }
+}
 
 function LoadingSkeleton() {
   return (

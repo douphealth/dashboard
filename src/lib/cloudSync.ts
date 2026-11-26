@@ -10,7 +10,7 @@ import { GDRIVE_APPDATA_SCOPE, GOOGLE_SCOPES, clearGoogleToken, fetchGoogleEmail
 import { capturedChangeIsCurrent, mergeRemoteRecords, parseBackup, resolvePendingChange, revisionOf,
   type RemoteBackup, type RemoteRecords } from '@/lib/cloudSyncProtocol';
 import { applyAndConfirm, createCommittedMutationBuffer } from '@/lib/syncTransactionSafety';
-import { readDurableJournal, persistJournalChanges, acknowledgeJournalChanges } from '@/lib/syncJournal';
+import { readDurableJournal, persistJournalChanges, acknowledgeJournalChanges, newerJournalChange } from '@/lib/syncJournal';
 import { addTombstone } from '@/lib/googleSyncState';
 
 export type CloudStatus = 'signed-out' | 'connecting' | 'syncing' | 'synced' | 'offline' | 'error';
@@ -89,6 +89,9 @@ async function flushJournal() {
 function persistChanges(changes: DirtyRecordMap) {
   journalWrites = journalWrites.catch(() => undefined).then(() => persistJournalChanges(changes)).then(() => {
     for (const [k,v] of Object.entries(changes)) {
+      // Durable now: keep it visible to readers (pending count, field unions)
+      // until the next full journal read replaces the cache.
+      dirtyCache[k] = dirtyCache[k] ? newerJournalChange(dirtyCache[k], v) : v;
       if (sameChange(unsavedMutations[k],v)) delete unsavedMutations[k];
     }
     journalError = false;
@@ -146,7 +149,10 @@ function sameChange(a?: DirtyRecord, b?: DirtyRecord) {
   return !!a && !!b && (a.revision || a.changedAt) === (b.revision || b.changedAt);
 }
 const mutationBuffer = createCommittedMutationBuffer((changes, fields) => {
-  const next = { ...readDirty() };
+  // Journal only what this transaction changed. Every earlier pending change is
+  // already queued by its own persistChanges call; re-sending them made a burst
+  // of n single-record writes cost about n²/2 journal writes.
+  const next: DirtyRecordMap = {};
   for (const [recordKey, operation] of changes) {
     const change = nextChange(recordKey, operation, fields.get(recordKey));
     next[recordKey] = change;

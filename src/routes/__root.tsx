@@ -15,8 +15,6 @@ import premiumCss from "../premium-ui.css?url";
 import lumaCss from "../luma-ui.css?url";
 import obsidianAtelierCss from "../obsidian-atelier.css?url";
 import midnightAuroraCss from "../midnight-aurora.css?url";
-import todayWowCss from "../today-wow.css?url";
-import todayLuxCss from "../today-lux.css?url";
 import mcDesignSystemCss from "../mc-design-system.css?url";
 import printCss from "../print.css?url";
 
@@ -116,15 +114,9 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
         rel: "stylesheet",
         href: midnightAuroraCss,
       },
-      {
-        rel: "stylesheet",
-        href: todayWowCss,
-      },
-      {
-        rel: "stylesheet",
-        href: todayLuxCss,
-      },
-      { rel: "stylesheet", href: printCss },
+      // Today's stylesheets (today-wow, today-lux) load with the Today page and DayClose.
+      // print.css applies only when printing, so it does not block first paint.
+      { rel: "stylesheet", href: printCss, media: "print" },
       {
         rel: "stylesheet",
         href: mcDesignSystemCss,

@@ -7,11 +7,13 @@ vi.mock("@/lib/db", () => ({
   db: {
     streamItems: {
       toArray: async () => structuredClone([...state.rows.values()]),
+      where: (field: string) => ({ equals: (value: unknown) => ({ toArray: async () => structuredClone([...state.rows.values()].filter(row => row[field] === value)) }) }),
       get: async (id: string) => structuredClone(state.rows.get(id)),
       update: async (id: string, patch: any) => { const row = state.rows.get(id); if (!row) return 0; state.rows.set(id, { ...row, ...patch }); return 1; },
       bulkAdd: async (rows: any[]) => { for (const row of rows) { if (state.rows.has(row.id)) throw new Error("Duplicate key"); state.rows.set(row.id, structuredClone(row)); } },
     },
     watchTerms: { toArray: async () => [] },
+    settings: { get: async () => undefined },
     tasks: {
       get: async (id: string) => structuredClone(state.tasks.get(id)),
       add: async (task: any) => { if (state.tasks.has(task.id)) throw new Error("Duplicate task"); state.tasks.set(task.id, structuredClone(task)); },

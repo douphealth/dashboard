@@ -9,6 +9,33 @@
  *  - Status is a pill, not a raw word.
  */
 
+/* ─── 0 · Print controls on screen ──────────────────────────────────────── */
+/* Moved from print.css, which now loads with media="print". Kept first so the
+   cascade position (right after print.css) is unchanged. */
+@media screen {
+  .mc-print-only, .mc-print-document-head, .mc-print-document-footer,
+  .mc-print-data { display: none !important; }
+  .mc-print-toolbar {
+    display: flex; align-items: center; justify-content: flex-end; gap: .65rem;
+    flex-wrap: wrap; padding: .2rem 0;
+  }
+  .mc-print-toolbar-label { font-size: .72rem; color: hsl(var(--muted-foreground)); }
+  .mc-print-toolbar select {
+    color: hsl(var(--foreground)); background: hsl(var(--card));
+    border: 1px solid hsl(var(--border)); border-radius: .7rem;
+    min-height: 40px; padding: .45rem .7rem; font-size: .75rem;
+  }
+  .mc-print-toolbar button {
+    display: inline-flex; align-items: center; justify-content: center;
+    gap: .5rem; min-height: 40px; padding: .5rem .9rem; border-radius: .75rem;
+    background: hsl(var(--primary)); color: hsl(var(--primary-foreground));
+    font-size: .78rem; font-weight: 750;
+  }
+  .mc-print-toolbar button:focus-visible, .mc-print-toolbar select:focus-visible {
+    outline: 3px solid hsl(var(--ring)); outline-offset: 2px;
+  }
+}
+
 /* ─── 1 · Tokens ──────────────────────────────────────────────────────────── */
 
 :root {
@@ -277,7 +304,6 @@
   font-size: 11px;
 }
 
-:root .mc13-live-pill,
 :root .mc13-day-kicker,
 :root .revenue-card-kicker,
 :root .revenue-status,
@@ -357,12 +383,8 @@ select:focus-visible {
 /* ─── 18 · Small labels in older stylesheets, lifted to the 10px floor ───── */
 /* Generated from every rule that sets a font-size under 10px. */
 :root .se-pill,
-:root .mc-home-toolbar-action kbd,
 :root .mc-kpi-copy small,
-:root .mc13-live-pill,
-:root .mc13-eyebrow,
 :root .mc13-day-kicker,
-:root .mc13-mini-card span,
 :root #main-content th,
 :root .revenue-card-kicker,
 :root .revenue-status,
@@ -401,13 +423,10 @@ select:focus-visible {
 :root .mc20-sync-meta,
 :root .mc20-sync-action,
 :root .mc20-sync-error,
-:root .mc13-date,
 :root .mc16-control-kicker,
 :root .mc16-control-hint,
 :root .se-label,
-:root .mc21-capture-deck-head span,
 :root .mc21-utility-head span,
-:root .mc21-capture-deck-head small,
 :root .mc21-utility-head small,
 :root .mc21-outcomes-head > span,
 :root .mc21-tasks-eyebrow,
@@ -426,14 +445,8 @@ select:focus-visible {
 :root .mc21-bulkbar select,
 :root .mc21-bulkbar > span,
 :root .mc20-sync-title,
-:root thead th,
-:root .mc37-hero-quote em {
+:root thead th {
   font-size: 10px;
-}
-@media (max-width: 639px) {
-  :root .mc13-live-pill {
-    font-size: 10px;
-  }
 }
 @media (max-width: 430px) {
   :root .mc21-smartview-copy strong {
@@ -441,7 +454,6 @@ select:focus-visible {
   }
 }
 @media (max-width: 420px) {
-  :root .mc13-live-pill,
   :root .mc36-workspace-grid .mc-launch-detail {
     font-size: 10px;
   }
@@ -875,15 +887,13 @@ select:focus-visible {
 /* ─── 25 · Phone: Today headings and KPI cards say their whole sentence ───── */
 
 @media (max-width: 1023px) {
-  :root .mc21-utility-head > div,
-  :root .mc21-capture-deck-head > div {
+  :root .mc21-utility-head > div {
     flex-direction: column;
     align-items: flex-start;
     gap: 2px;
   }
 
-  :root .mc21-utility-head strong,
-  :root .mc21-capture-deck-head strong {
+  :root .mc21-utility-head strong {
     overflow: visible;
     white-space: normal;
     text-overflow: clip;
@@ -2152,141 +2162,9 @@ select:focus-visible {
   }
 
   /* Today: actual priorities occupy the first viewport, without decorative posters. */
-  .mc-workspace-shell .mc38-today-page {
-    gap: 20px !important;
-  }
-  .mc-workspace-shell .mc38-today-page .mc-home-toolbar {
-    min-height: 38px !important;
-  }
-  .mc-workspace-shell .mc38-today-page .mc-home-toolbar-label {
-    font-size: 28px !important;
-    font-weight: 650 !important;
-    text-transform: none;
-  }
-  .mc-workspace-shell .mc37-today-sun {
-    display: none !important;
-  }
-  .mc-workspace-shell .mc38-hero {
-    border-radius: 18px !important;
-    border-color: hsl(var(--border)) !important;
-    padding: 0 !important;
-    box-shadow: var(--shadow-sm) !important;
-  }
-  .mc-workspace-shell .mc38-hero::before,
-  .mc-workspace-shell .mc38-hero::after,
   .mc-workspace-shell .mc13-hero-mesh,
   .mc-workspace-shell .mc13-hero-glow {
     display: none !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-hero-top {
-    padding: 16px 22px !important;
-    border-bottom: 1px solid hsl(var(--border) / 0.6);
-  }
-  .mc-workspace-shell .mc13-live-pill {
-    border-radius: 6px;
-    background: hsl(var(--primary) / 0.08);
-    border: 1px solid hsl(var(--primary) / 0.18);
-    font-size: 10px !important;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-hero-grid {
-    grid-template-columns: minmax(0, 1.4fr) minmax(260px, 0.8fr) !important;
-    gap: 0 !important;
-    padding: 0 !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-now-panel {
-    display: block !important;
-    min-height: 260px !important;
-    border: 0 !important;
-    border-radius: 0 !important;
-    background: none !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc37-priority-copy {
-    padding: 27px !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-now-title {
-    max-width: 34ch !important;
-    font-size: clamp(26px, 3.1cqw, 40px) !important;
-    font-weight: 600 !important;
-    line-height: 1.2 !important;
-    letter-spacing: -0.04em !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-eyebrow {
-    font-size: 10px !important;
-    color: hsl(var(--primary));
-    letter-spacing: 0.09em !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-now-subtitle {
-    margin-top: 12px;
-    max-width: 58ch;
-  }
-  .mc-workspace-shell .mc37-hero-art {
-    display: none !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-day-panel {
-    border: 0 !important;
-    border-left: 1px solid hsl(var(--border)) !important;
-    border-radius: 0 !important;
-    padding: 22px !important;
-    background: hsl(var(--secondary) / 0.35) !important;
-    box-shadow: none !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-day-head > div > strong {
-    font-size: 16px !important;
-    font-weight: 600;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-mini-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-    gap: 8px !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-mini-card {
-    border-radius: 9px !important;
-    border: 1px solid hsl(var(--border)) !important;
-    padding: 12px !important;
-  }
-  .mc-workspace-shell .mc13-primary-action {
-    background: hsl(var(--primary)) !important;
-    color: hsl(var(--primary-foreground)) !important;
-    border-radius: 9px !important;
-    box-shadow: none !important;
-    min-height: 42px !important;
-    font-size: 12px !important;
-  }
-  .mc-workspace-shell .mc13-secondary-action {
-    background: hsl(var(--secondary)) !important;
-    border-radius: 9px !important;
-    box-shadow: none !important;
-    min-height: 42px !important;
-    font-size: 12px !important;
-  }
-  .mc-workspace-shell .mc38-capture-ribbon {
-    margin: 12px 0 0 !important;
-    border-radius: 12px !important;
-    border-color: hsl(var(--border)) !important;
-    padding: 10px !important;
-    background: hsl(var(--card)) !important;
-    box-shadow: none !important;
-  }
-  .mc-workspace-shell .mc38-capture-ribbon .mc21-capture-deck-head {
-    display: none;
-  }
-  .mc-workspace-shell .mc38-capture-ribbon .mc13-capture {
-    background: transparent !important;
-    border: 0 !important;
-    box-shadow: none !important;
-    min-height: 54px !important;
-  }
-  .mc-workspace-shell .mc38-plan-card,
-  .mc-workspace-shell .mc38-timeline-card {
-    border-radius: 14px !important;
-    box-shadow: var(--shadow-sm) !important;
-    padding: 22px !important;
-  }
-  .mc-workspace-shell .mc38-plan-card h2,
-  .mc-workspace-shell .mc38-timeline-card h3 {
-    font-size: 21px !important;
-    font-weight: 600;
   }
   .mc-workspace-shell .mc36-launchpad {
     border-radius: 14px !important;
@@ -2430,15 +2308,6 @@ select:focus-visible {
     width: 100%;
     flex-basis: 100%;
   }
-  .mc-workspace-shell .mc38-hero .mc13-hero-grid {
-    grid-template-columns: minmax(0, 1fr) minmax(235px, 0.7fr) !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc37-priority-copy {
-    padding: 20px !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-day-panel {
-    padding: 16px !important;
-  }
   .mc-pagehead-stats {
     order: 3;
     width: 100%;
@@ -2533,36 +2402,6 @@ select:focus-visible {
   .mc-directory input {
     font-size: 16px;
   }
-  .mc-workspace-shell .mc38-hero .mc13-hero-grid {
-    grid-template-columns: minmax(0, 1fr) !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-now-panel {
-    min-height: 0 !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-day-panel {
-    border-left: 0 !important;
-    border-top: 1px solid hsl(var(--border)) !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-mini-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-now-title {
-    font-size: 28px !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-hero-top {
-    padding: 12px 16px !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-date span {
-    display: inline;
-    font-size: 10px;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-date strong {
-    display: none;
-  }
-  .mc-workspace-shell .mc38-plan-card,
-  .mc-workspace-shell .mc38-timeline-card {
-    padding: 16px !important;
-  }
   .mc-workspace-shell[data-density="compact"] .mc-nav-link {
     min-height: 44px;
   }
@@ -2633,8 +2472,7 @@ select:focus-visible {
   .mc13-main { overflow: visible !important; flex-shrink: 0; }
   .mc-topbar { position: relative; z-index: 20; }
   .mc20-syncbar { flex-shrink: 0; }
-  .mc-pagehead-title, .cc-header h1, .mc-home-toolbar-label,
-  .mc13-now-title, .mc-directory-title { font-family: var(--font-display); }
+  .mc-pagehead-title, .cc-header h1, .mc-directory-title { font-family: var(--font-display); }
   .mc-pagehead-title { text-wrap: balance; }
   .mc-pagehead-subtitle { max-width: 74ch; font-size: 14px; }
   .mc-pagehead-eyebrow { font-size: 11px; color: hsl(var(--primary)); }
@@ -2691,36 +2529,12 @@ select:focus-visible {
   .cc-stream-actions > :first-child { margin-right: auto; }
   .cc-source-label { font-size: 11px; font-weight: 600; color: hsl(var(--muted-foreground)); }
   .cc-source-label[data-evidence="direct-feed"], .cc-source-label[data-evidence="tracked-feed"] { color: hsl(var(--success)); }
-  .mc-workspace-shell .mc38-hero {
-    --foreground: 230 24% 95%; --muted-foreground: 228 22% 74%;
-    --secondary: 230 28% 21%; --border: 230 23% 29%; --card: 230 32% 15%;
-    --primary: 239 88% 81%; --primary-foreground: 232 36% 14%;
-    background: #1b2038 !important; color: hsl(var(--foreground));
-    border-radius: 18px !important; border-color: #30354f !important;
-    box-shadow: 0 9px 25px hsl(230 30% 15% / .12) !important;
-  }
-  .mc-workspace-shell .mc38-hero .mc13-hero-top { padding: 15px 26px !important; }
-  .mc-workspace-shell .mc38-hero .mc37-priority-copy { padding: 28px !important; }
-  .mc-workspace-shell .mc38-hero .mc13-now-panel { min-height: 260px !important; }
-  .mc-workspace-shell .mc38-hero .mc13-now-title { color: hsl(var(--foreground)) !important; text-shadow: none !important; background: none !important; -webkit-text-fill-color: currentColor !important; text-wrap: balance; overflow-wrap: anywhere; }
-  .mc-workspace-shell .mc38-hero .mc36-context-copy { color: hsl(var(--muted-foreground)) !important; font-size: 13px; margin-top: 14px; }
-  .mc-workspace-shell .mc38-hero .mc13-date { color: #c8cce1; }
-  .mc-workspace-shell .mc38-hero .mc13-date strong { color: #f3f4ff; }
-  .mc-workspace-shell .mc38-hero .mc13-day-panel { background: #222740 !important; }
-  .mc-workspace-shell .mc38-hero .mc13-mini-card { background: #282e49 !important; }
-  .mc-workspace-shell .mc38-hero .mc13-mini-card strong { color: #f0f1ff !important; }
-  .mc-workspace-shell .mc38-hero .mc13-secondary-action { color: #e3e5fb !important; border-color: #454a68 !important; }
-  .mc-workspace-shell .mc38-hero .mc13-ring-value strong { color: #f0f1ff !important; }
-  .mc-workspace-shell .mc38-hero .mc13-day-head strong { color: #f0f1ff !important; }
   .mc-priority-links { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
   .mc-priority-links a { display: inline-flex; align-items: center; gap: 6px; padding: 6px 9px; font-size: 12px; border: 1px solid #464b6d; color: #d5d4ff; background: #2c3150; border-radius: 6px; max-width: 100%; overflow-wrap: anywhere; }
   .mc-priority-links a:hover { background: #3a3e64; }
   .mc-priority-open { display: inline-flex; align-items: center; justify-content: center; gap: 6px; color: #dcddf2; min-height: 44px; padding: 8px 10px; font-size: 12px; }
   .mc-priority-open:hover { text-decoration: underline; }
-  .mc-workspace-shell .mc13-actions { flex-wrap: wrap; }
   .mc-workspace-shell .mc13-ring-fill { stroke: hsl(var(--primary)); }
-  .mc-workspace-shell .mc38-today-page .mc-home-toolbar-label { font-family: var(--font-display); font-size: 32px !important; letter-spacing: -.04em; }
-  .mc-workspace-shell .mc38-plan-card h2, .mc-workspace-shell .mc38-timeline-card h3 { font-family: var(--font-display); letter-spacing: -.025em; }
   .mc-workspace-shell[data-density="compact"] .mc13-page { padding-inline: 26px !important; }
   .mc-workspace-shell[data-density="compact"] .mc-nav-link { min-height: 36px; }
 }
@@ -2728,8 +2542,6 @@ select:focus-visible {
   .mc13-main-wrap { scrollbar-gutter: auto; }
   .mc-section-nav { flex-basis: auto; width: auto; max-width: 100%; }
   .mc-print-toolbar { margin-left: auto !important; }
-  .mc-workspace-shell .mc38-hero .mc13-now-panel { min-height: 0 !important; }
-  .mc-workspace-shell .mc38-hero .mc37-priority-copy { padding: 22px !important; }
   .mc-topbar-actions { gap: 2px; }
   .mc20-syncbar button { min-height: 40px; }
 }
@@ -2744,9 +2556,6 @@ select:focus-visible {
   .mc-pagehead-subtitle { font-size: 13px; }
   .mc-pagehead-icon { display: none; }
   .mc-workspace-toolbar { margin-bottom: 20px; }
-  .mc-workspace-shell .mc38-hero .mc37-priority-copy { padding: 22px 20px !important; }
-  .mc-workspace-shell .mc38-hero .mc13-hero-top { padding: 13px 20px !important; }
-  .mc-workspace-shell .mc38-hero .mc13-now-title { font-size: 29px !important; }
   .cc-stream-priority { min-width: 38px; padding-inline: 6px; }
   .cc-stream-priority small { font-size: 10px; }
   .cc-stream-row-title { font-size: 15px; }
@@ -3198,7 +3007,6 @@ select:focus-visible {
     -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
   }
   .mc-mobile-nav button, .mc-capture-sheet button { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
-  .mc21-timeline-card .se-tl-row > div:last-child { margin-left: auto; }
 }
 @media screen and (max-width: 1023px) {
   /* Pop-up messages sit above the bottom bar instead of covering it. */

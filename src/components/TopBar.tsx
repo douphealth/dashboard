@@ -343,7 +343,7 @@ const TopBar = forwardRef<HTMLElement>(function TopBar(_props, ref) {
         {importModalOpen && <BulkImportModal open onClose={() => setImportModalOpen(false)} />}
         {versionsOpen && <VersionsModal open onClose={() => setVersionsOpen(false)} />}
         {smartFindOpen && <SmartFindDialog open onClose={() => setSmartFindOpen(false)} />}
-        <HouseholdChecklistDialog open={householdOpen} onClose={() => setHouseholdOpen(false)} />
+        {householdOpen && <HouseholdChecklistDialog open onClose={() => setHouseholdOpen(false)} />}
       </Suspense>
     </>
   );

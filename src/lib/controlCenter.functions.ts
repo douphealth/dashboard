@@ -1,7 +1,7 @@
 import { collectMentionCoverage, collectAudienceMetrics } from "./intelligenceCollectors.server";
 import { createServerFn } from "@tanstack/react-start";
 import { getRequest } from "@tanstack/react-start/server";
-import { readIntelligenceConfiguration } from "./intelligenceConfiguration.server";
+import { readIntelligenceConfiguration, requireIntelligenceViewer } from "./intelligenceConfiguration.server";
 import { z } from "zod";
 import {
   hostOf,
@@ -55,16 +55,17 @@ function evidenceStrength(input: {
 // ─── Industry / feed collection ───────────────────────────────────────────────
 
 const SourceSchema = z.object({
-  id: z.string(),
-  name: z.string(),
+  id: z.string().max(128),
+  name: z.string().max(200),
   url: z.string().url(),
   feedUrl: z.string().url().optional(),
-  topics: z.array(z.string()).max(20).optional(),
+  topics: z.array(z.string().max(120)).max(20).optional(),
 });
 
 export const collectIndustry = createServerFn({ method: "POST" })
   .inputValidator((d) => z.object({ sources: z.array(SourceSchema).max(4) }).parse(d))
   .handler(async ({ data }) => {
+    await requireIntelligenceViewer();
     const results = await Promise.all(
       data.sources.map(async (src) => {
         try {
@@ -102,6 +103,7 @@ export const searchIndustryTopic = createServerFn({ method: "POST" })
     }).parse(d),
   )
   .handler(async ({ data }) => {
+    await requireIntelligenceViewer();
     const query = data.query.trim();
     const coverage = await searchNewsCoverage(query, data.days);
 
@@ -183,16 +185,19 @@ export const searchIndustryTopic = createServerFn({ method: "POST" })
 // ─── Brand mentions ───────────────────────────────────────────────────────────
 
 const TermSchema = z.object({
-  id: z.string(),
+  id: z.string().max(128),
   term: z.string().trim().min(1).max(180),
   type: z.enum(["name", "brand", "handle", "domain"]),
-  anchors: z.array(z.string()).max(24).optional(),
-  negatives: z.array(z.string()).max(24).optional(),
+  anchors: z.array(z.string().max(120)).max(24).optional(),
+  negatives: z.array(z.string().max(120)).max(24).optional(),
 });
 
 export const collectMentions = createServerFn({ method: "POST" })
   .inputValidator((d) => z.object({ terms: z.array(TermSchema).max(12) }).parse(d))
-  .handler(async ({ data }) => collectMentionCoverage(data.terms));
+  .handler(async ({ data }) => {
+    await requireIntelligenceViewer();
+    return collectMentionCoverage(data.terms);
+  });
 
 // ─── Audience metrics ─────────────────────────────────────────────────────────
 
@@ -203,7 +208,7 @@ export const collectAudience = createServerFn({ method: "POST" })
         accounts: z
           .array(
             z.object({
-              id: z.string(),
+              id: z.string().max(128),
               platform: z.enum([
                 "youtube",
                 "x",
@@ -222,7 +227,10 @@ export const collectAudience = createServerFn({ method: "POST" })
       })
       .parse(d),
   )
-  .handler(async ({ data }) => collectAudienceMetrics(data.accounts));
+  .handler(async ({ data }) => {
+    await requireIntelligenceViewer();
+    return collectAudienceMetrics(data.accounts);
+  });
 
 // ─── Optional AI ranking / summarising (no user API key needed) ───────────────
 
@@ -234,10 +242,10 @@ export const rankStories = createServerFn({ method: "POST" })
         stories: z
           .array(
             z.object({
-              id: z.string(),
-              title: z.string(),
-              source: z.string().optional(),
-              summary: z.string().optional(),
+              id: z.string().max(128),
+              title: z.string().max(300),
+              source: z.string().max(200).optional(),
+              summary: z.string().max(600).optional(),
             }),
           )
           .max(40),
@@ -245,6 +253,8 @@ export const rankStories = createServerFn({ method: "POST" })
       .parse(d),
   )
   .handler(async ({ data }) => {
+    // Gate before the paid-mode check so an unauthenticated caller cannot probe it.
+    await requireIntelligenceViewer();
     if (!data.stories.length)
       return { ranked: [] as { id: string; score: number; summary: string }[] };
     if (process.env.MC_ALLOW_PAID_INTELLIGENCE !== "true" || !isAnthropicAvailable())
