@@ -3,7 +3,7 @@
 // morning email do not depend on visiting each page.
 import { useEffect } from "react";
 import { db } from "@/lib/db";
-import { BACKGROUND_STALE_MS, staleCollectors } from "@/lib/backgroundCollection";
+import { BACKGROUND_STALE_MS, staleAudienceIds, staleCollectors } from "@/lib/backgroundCollection";
 
 /** Let the first screen settle before any network work starts. */
 const START_DELAY_MS = 15_000;
@@ -18,17 +18,20 @@ async function collectIfStale() {
     db.watchTerms.toArray(),
     db.audienceAccounts.toArray(),
   ]);
-  const stale = staleCollectors({ now: Date.now(), feedSources, watchTerms, audienceAccounts });
+  const now = Date.now();
+  const stale = staleCollectors({ now, feedSources, watchTerms, audienceAccounts });
   if (!stale.industry && !stale.mentions && !stale.audience) return;
   // Loaded on demand so the collectors stay out of the shell's first bundle.
   const { runAudienceCollector, runIndustryCollector, runMentionCollector } =
     await import("@/lib/controlCenter");
   // One collector at a time. Each is single-flight, so a page refresh that is
   // already running is joined rather than repeated. Failures are recorded in
-  // collector health by the collectors themselves.
+  // collector health by the collectors themselves. Like the Mentions and
+  // Audience pages' own auto-refresh, only stale rules and profiles are checked.
   if (stale.industry) await runIndustryCollector(false).catch(() => undefined);
-  if (stale.mentions) await runMentionCollector(false).catch(() => undefined);
-  if (stale.audience) await runAudienceCollector().catch(() => undefined);
+  if (stale.mentions) await runMentionCollector(false, { staleOnly: true }).catch(() => undefined);
+  const audienceIds = stale.audience ? staleAudienceIds({ now, audienceAccounts }) : [];
+  if (audienceIds.length) await runAudienceCollector(audienceIds).catch(() => undefined);
 }
 
 function whenIdle(task: () => void) {
