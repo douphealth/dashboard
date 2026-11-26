@@ -51,8 +51,9 @@ export function mergeResearchStories(stories: SearchStory[]): SearchStory[] {
     const urlKey = canonicalWebUrl(story.url);
     // Syndicated copies of one story (same headline, same publisher, same day) merge too.
     const tKeys = titleKeys(story);
-    const key = merged.has(urlKey) ? urlKey : tKeys.map((tKey) => titleIndex.get(tKey)).find(Boolean) || urlKey;
-    for (const tKey of tKeys) if (!titleIndex.has(tKey)) titleIndex.set(tKey, key);
+    const titleMatch = tKeys.map((value) => titleIndex.get(value)).find((value) => value && merged.has(value));
+    const key = merged.has(urlKey) ? urlKey : titleMatch || urlKey;
+    for (const value of tKeys) if (!titleIndex.has(value)) titleIndex.set(value, key);
     const existing = merged.get(key);
     if (!existing) { merged.set(key, { ...story }); continue; }
     const stronger = strength(story) > strength(existing) ? story : existing;

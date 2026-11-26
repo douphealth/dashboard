@@ -1,5 +1,5 @@
 import CollectorStatusPanel from "@/components/controlcenter/CollectorStatusPanel";
-import { isMutedCoverage, isOwnedDomainCoverage } from "@/lib/intelligenceRunQuality";
+import { bareHost, isMutedCoverage, isOwnedDomainCoverage } from "@/lib/intelligenceRunQuality";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -140,17 +140,9 @@ export default function MentionsPage() {
   }, [savedReportJson]);
   const shownReport = report ?? savedReport;
   const websites = useWebsites();
+  // Same scheme-tolerant host normalisation as the collector, so both agree.
   const ownedHosts = useMemo(
-    () =>
-      websites
-        .map((site) => {
-          try {
-            return new URL(site.url).hostname.replace(/^www\./, "").toLowerCase();
-          } catch {
-            return "";
-          }
-        })
-        .filter(Boolean),
+    () => websites.map((site) => bareHost(site.url || "")).filter(Boolean),
     [websites],
   );
   const [showUnverified, setShowUnverified] = useState(false);
@@ -173,7 +165,8 @@ export default function MentionsPage() {
       ),
     [items, watchById, watchIdentities, ownedHosts],
   );
-  // Low confidence = Google News hit whose headline does not show the identity.
+  // Low confidence = unverified search hit: a Google News hit whose headline does not
+  // show the identity, or a name written as separate words with no identity anchor.
   const verifiedMentions = useMemo(
     () => externalMentions.filter((item) => item.confidence !== "low"),
     [externalMentions],
@@ -755,7 +748,7 @@ export default function MentionsPage() {
               aria-pressed={showUnverified}
               onClick={() => setShowUnverified((v) => !v)}
               disabled={!unverifiedCount && !showUnverified}
-              title="Google News returned these for the exact search, but the headline does not show the identity. Open the article to confirm."
+              title="Search hits that could not be verified: Google News results whose headline does not show the identity, and names written as separate words (which ordinary headlines also produce) with no identity anchor. Open the article to confirm."
               className={showUnverified ? "btn-primary" : "btn-secondary"}
             >
               Show unverified search hits · {unverifiedCount}
@@ -977,7 +970,8 @@ export default function MentionsPage() {
                     />
                     <small>
                       Up to 4 comma-separated names people write instead. Used to search and match;
-                      the rule itself does not change.
+                      the rule itself does not change. A name written as separate words stays an
+                      unverified search hit unless an identity anchor also appears.
                     </small>
                   </label>
                 )}

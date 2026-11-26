@@ -58,6 +58,17 @@ export async function collectMentionCoverage(terms: MentionTerm[], options: { ow
           continue;
         }
 
+        // A spaced brand name with no identity anchor is recall only: keep it as an
+        // unverified search hit, outside the verified counts.
+        if (identity.confidence === 'low') {
+          unverified++;
+          items.push({
+            ...item, matchedAnchors: [], verification: 'search-only', confidence: 'low', corroborationCount: 0,
+            verificationReason: identity.reason, retrievalProviders: item.retrievalProviders || [],
+          });
+          continue;
+        }
+
         // Search-index evidence proves discoverability, not every claim in the source article.
         // Exact domain/handle identities remain high confidence; brand/name matches remain
         // medium until a trusted tracked feed supplies direct publisher evidence.

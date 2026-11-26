@@ -15,30 +15,44 @@ describe("domain rules match brands the way people write them (MN-1, IN-2)", () 
         sourceUrl: "https://independent.example/",
       });
       expect(match, site.name).not.toBeNull();
-      expect(match?.verification).toBe("exact-brand");
-      expect(match?.confidence).toBe("medium");
+      // A one-word or hyphen-joined name is a written brand; separate words need an
+      // identity anchor and are otherwise kept only as unverified search hits.
+      // ("BorderCover Atlas" still contains the joined stem "bordercover").
+      const stem = hostOf(site.url).split(".")[0].replace(/-/g, "");
+      const joinedStem = site.name.toLowerCase().split(/[^a-z0-9]+/).includes(stem);
+      const spaced = /\s/.test(site.name.trim()) && !joinedStem;
+      expect(match, site.name).toMatchObject(
+        spaced
+          ? { verification: "search-only", confidence: "low" }
+          : { verification: "exact-brand", confidence: "medium" },
+      );
     }
   });
 
-  it("matches spaced and hyphenated forms of the domain stem without an alias", () => {
-    const cases: Array<[string, string]> = [
+  it("finds spaced and hyphenated forms of the domain stem without an alias", () => {
+    const spaced: Array<[string, string]> = [
       ["plantastichaven.com", "Plantastic Haven shares tips for houseplants"],
       ["gearuptofit.com", "Gear Up To Fit reviewed the best treadmills"],
       ["gearuptofit.com", "Gear Up to Fit reviewed the best treadmills"],
-      ["openclaw-skillshub.com", "openclaw-skillshub is a directory of skills"],
       ["openclaw-skillshub.com", "The OpenClaw Skills Hub lists 300 skills"],
       ["micegoneguide.com", "Mice Gone Guide explains peppermint myths"],
       ["mysticaldigits.com", "According to Mystical Digits, 7 is lucky"],
     ];
-    for (const [term, text] of cases) {
+    for (const [term, text] of spaced) {
+      // Found, but unverified until an identity anchor corroborates it.
       expect(
         matchIdentity({ term, type: "domain", text, sourceUrl: "https://independent.example/" }),
         text,
-      ).toMatchObject({
-        verification: "exact-brand",
-        confidence: "medium",
-      });
+      ).toMatchObject({ verification: "search-only", confidence: "low" });
     }
+    expect(
+      matchIdentity({
+        term: "openclaw-skillshub.com",
+        type: "domain",
+        text: "openclaw-skillshub is a directory of skills",
+        sourceUrl: "https://independent.example/",
+      }),
+    ).toMatchObject({ verification: "exact-brand", confidence: "medium" });
   });
 
   it("keeps ordinary lowercase phrases and partial windows from matching", () => {

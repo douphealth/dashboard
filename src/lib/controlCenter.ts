@@ -1,4 +1,5 @@
 import {
+  bareHost,
   coverageOutcome,
   isMutedCoverage,
   isOwnedDomainCoverage,
@@ -472,10 +473,6 @@ export function runMentionCollector(useAi = false, options: { staleOnly?: boolea
 }
 const MENTION_STALE_MS = 6 * 3_600_000;
 const PAID_LOOKUP_INTERVAL_MS = 24 * 3_600_000;
-function siteHost(url: string): string {
-  try { return new URL(/^https?:\/\//i.test(url) ? url : `https://${url}`).hostname.toLowerCase().replace(/^www\./, ""); }
-  catch { return ""; }
-}
 async function collectMentionsOnce(_useAi: boolean, options: { staleOnly?: boolean } = {}) {
   const startedAt = Date.now();
   const enabled = groupWatchTerms(await db.watchTerms.toArray()).filter(t => t.enabled);
@@ -487,7 +484,7 @@ async function collectMentionsOnce(_useAi: boolean, options: { staleOnly?: boole
       outcome: "complete" as ReturnType<typeof coverageOutcome>, details: [] };
   }
   // Every portfolio site is owned: its pages are never external coverage.
-  const ownedHosts = [...new Set((await db.websites.toArray()).map(site => siteHost(site.url || "")).filter(Boolean))].slice(0, 100);
+  const ownedHosts = [...new Set((await db.websites.toArray()).map(site => bareHost(site.url || "")).filter(Boolean))].slice(0, 100);
   const lastPaid = (t: (typeof terms)[number]) =>
     t.records.map(r => r.lastPaidAt || "").filter(Boolean).sort().at(-1);
   // At most one paid lookup per rule per day, whichever isolate serves it.
@@ -534,7 +531,8 @@ async function collectMentionsOnce(_useAi: boolean, options: { staleOnly?: boole
   for (const term of terms) for (const story of stories) {
     if (isOwnedDomainCoverage(term, story, ownedHosts) || isMutedCoverage(story, term.mutedHosts)) continue;
     const identity = verifyMentionAgainstText(term, `${story.title} ${story.summary || ""}`, story.sourceUrl);
-    if (!identity) continue;
+    // Niche feeds are full of descriptive Title Case headlines; unverified spaced names stay out.
+    if (!identity || identity.confidence === "low") continue;
     payload.push({ title: story.title, url: story.url, source: story.source, sourceUrl: story.sourceUrl,
       sourceId: term.id, matchedTerm: term.term, summary: story.summary, publishedAt: story.publishedAt,
       dateBasis: "published", score: localScore(story, [], Date.now(), [], mentionIdentityRelevance(identity)), verification: identity.verification,

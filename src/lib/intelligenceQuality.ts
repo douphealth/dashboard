@@ -3,11 +3,13 @@ export type IdentityVerification =
   | "exact-domain"
   | "exact-handle"
   | "anchored-name"
-  | "exact-brand";
+  | "exact-brand"
+  /** A spaced brand window with no identity anchor: kept only as an unverified search hit. */
+  | "search-only";
 
 export type IdentityMatch = {
   verification: IdentityVerification;
-  confidence: "high" | "medium";
+  confidence: "high" | "medium" | "low";
   matchedAnchors: string[];
   reason: string;
 };
@@ -160,48 +162,82 @@ function positionedTokens(text: string): { source: string; tokens: PositionedTok
 const BRAND_CONNECTORS = new Set(["a", "an", "and", "for", "in", "of", "on", "or", "the", "to", "my", "your"]);
 
 /**
- * A multi-word window is a brand reference only when it is joined by hyphens
- * ("openclaw-skillshub") or written with brand casing ("Plantastic Haven",
- * "STOP THAT"). Ordinary lowercase prose ("stop that autoplay") is not a brand.
+ * How a window of adjacent words is written:
+ * - "joined": one word ("PlantasticHaven") or hyphen-joined ("openclaw-skillshub"),
+ *   which ordinary prose rarely produces by accident;
+ * - "spaced": separate words in brand casing ("Plantastic Haven", "STOP THAT"). A
+ *   Title Case headline produces the same shape for descriptive names ("Best Outdoor
+ *   Misting Systems"), so a spaced window alone does not prove identity;
+ * - null: ordinary lowercase prose ("stop that autoplay") or other punctuation.
  */
-function isBrandWindow(source: string, window: PositionedToken[]): boolean {
-  if (window.length === 1) return true;
+type BrandWindow = "joined" | "spaced";
+
+function brandWindowKind(source: string, window: PositionedToken[]): BrandWindow | null {
+  if (window.length === 1) return "joined";
   const separators = window.slice(1).map((token, index) => source.slice(window[index].end, token.start));
-  if (separators.every((separator) => /^[-\u2010\u2011]$/.test(separator))) return true;
-  if (!separators.every((separator) => /^[\s\u00a0]+$/.test(separator))) return false;
-  return window.every(
+  if (separators.every((separator) => /^[-\u2010\u2011]$/.test(separator))) return "joined";
+  if (!separators.every((separator) => /^[\s\u00a0]+$/.test(separator))) return null;
+  const cased = window.every(
     (token, index) => /^[\p{Lu}\p{N}]/u.test(token.raw) || (index > 0 && BRAND_CONNECTORS.has(token.lower)),
   );
+  return cased ? "spaced" : null;
 }
 
+const strongerWindow = (a: BrandWindow | null, b: BrandWindow | null): BrandWindow | null =>
+  a === "joined" || b === "joined" ? "joined" : a || b;
+
 /** The concatenated domain stem written as 1-6 adjacent words ("Gear Up To Fit" → gearuptofit). */
-function containsCompactBrand(text: string, stem: string): boolean {
+function compactBrandWindow(text: string, stem: string): BrandWindow | null {
   const compact = stem.toLocaleLowerCase().replace(/-/g, "");
-  if (compact.length < 7) return false;
+  if (compact.length < 7) return null;
   const { source, tokens } = positionedTokens(text);
-  for (let start = 0; start < tokens.length; start += 1) {
+  let best: BrandWindow | null = null;
+  for (let start = 0; start < tokens.length && best !== "joined"; start += 1) {
     let joined = "";
     for (let size = 1; size <= 6 && start + size <= tokens.length; size += 1) {
       joined += tokens[start + size - 1].lower;
       if (joined.length > compact.length || !compact.startsWith(joined)) break;
-      if (joined === compact && isBrandWindow(source, tokens.slice(start, start + size))) return true;
+      if (joined === compact) best = strongerWindow(best, brandWindowKind(source, tokens.slice(start, start + size)));
     }
   }
-  return false;
+  return best;
 }
 
-/** An alias ("Plantastic Haven") appears as a written brand, not as ordinary prose. */
-function containsBrandAlias(text: string, alias: string): boolean {
+/** An alias ("Plantastic Haven") written as a brand, not as ordinary prose. */
+function brandAliasWindow(text: string, alias: string): BrandWindow | null {
   const needle = intelTokens(alias);
-  if (!needle.length) return false;
+  if (!needle.length) return null;
   const { source, tokens } = positionedTokens(text);
-  outer: for (let start = 0; start + needle.length <= tokens.length; start += 1) {
+  let best: BrandWindow | null = null;
+  outer: for (let start = 0; start + needle.length <= tokens.length && best !== "joined"; start += 1) {
     for (let offset = 0; offset < needle.length; offset += 1) {
       if (tokens[start + offset].lower !== needle[offset]) continue outer;
     }
-    if (isBrandWindow(source, tokens.slice(start, start + needle.length))) return true;
+    best = strongerWindow(best, brandWindowKind(source, tokens.slice(start, start + needle.length)));
   }
-  return false;
+  return best;
+}
+
+/** The best-written alias match: a joined form beats a spaced one. */
+function bestAliasMatch(text: string, aliases: string[]): { alias: string; window: BrandWindow } | null {
+  let found: { alias: string; window: BrandWindow } | null = null;
+  for (const alias of aliases) {
+    const window = brandAliasWindow(text, alias);
+    if (!window) continue;
+    if (window === "joined") return { alias, window };
+    found ??= { alias, window };
+  }
+  return found;
+}
+
+/** A spaced name with no identity anchor: recall only, never a verified match. */
+function unverifiedSpacedName(name: string): IdentityMatch {
+  return {
+    verification: "search-only",
+    confidence: "low",
+    matchedAnchors: [],
+    reason: `"${name}" appears as separate words, which ordinary headlines can also produce. No identity anchor corroborates it, so this is an unverified search hit; add an identity anchor to the rule to verify such hits.`,
+  };
 }
 
 export function matchIdentity(input: {
@@ -229,19 +265,23 @@ export function matchIdentity(input: {
     const exactSource =
       sourceHost === domain || (domain.length > 0 && sourceHost.endsWith("." + domain));
     if (!exactSource && !containsExactDomain(input.text, domain)) {
-      const alias = aliases.find((value) => containsBrandAlias(input.text, value));
-      if (alias) {
+      const stem = domainStem(domain);
+      const stemWindow = stem ? compactBrandWindow(input.text, stem) : null;
+      const aliasMatch = bestAliasMatch(input.text, aliases);
+      const anchored = matchedAnchors.length > 0;
+      // A spaced window needs an anchor; a joined one keeps its confidence.
+      if (aliasMatch && (aliasMatch.window === "joined" || anchored)) {
         return {
           verification: "exact-brand",
-          confidence: matchedAnchors.length ? "high" : "medium",
+          confidence: anchored ? "high" : "medium",
           matchedAnchors,
-          reason: matchedAnchors.length
-            ? `The brand name "${alias}" and at least one configured identity anchor co-occur.`
-            : `The brand name "${alias}" for the watched domain appears in the coverage.`,
+          reason: anchored
+            ? `The brand name "${aliasMatch.alias}" and at least one configured identity anchor co-occur.`
+            : `The brand name "${aliasMatch.alias}" for the watched domain appears in the coverage.`,
         };
       }
-      const stem = domainStem(domain);
-      if (!stem || !containsCompactBrand(input.text, stem)) return null;
+      if (!stem || !stemWindow) return aliasMatch ? unverifiedSpacedName(aliasMatch.alias) : null;
+      if (stemWindow === "spaced" && !anchored) return unverifiedSpacedName(aliasMatch?.alias ?? stem);
       return {
         verification: "exact-brand",
         confidence: "medium",
@@ -269,11 +309,13 @@ export function matchIdentity(input: {
     };
   }
 
-  if (
-    !containsExactPhrase(input.text, term) &&
-    !(input.type === "brand" && aliases.some((alias) => containsBrandAlias(input.text, alias)))
-  )
-    return null;
+  if (!containsExactPhrase(input.text, term)) {
+    // A brand rule's own phrase is the owner's explicit choice; its aliases are
+    // recall aids, so a spaced alias needs an anchor like a domain alias does.
+    const aliasMatch = input.type === "brand" ? bestAliasMatch(input.text, aliases) : null;
+    if (!aliasMatch) return null;
+    if (aliasMatch.window === "spaced" && !matchedAnchors.length) return unverifiedSpacedName(aliasMatch.alias);
+  }
 
   if (input.type === "name") {
     if (!matchedAnchors.length) return null;
@@ -351,18 +393,41 @@ export function stripPublisherSuffix(title: string): string {
   return (title || "").replace(PUBLISHER_SUFFIX, "").trim();
 }
 
-function headlineForms(title: string): string[][] {
-  const forms = [intelTokens(title), intelTokens(stripPublisherSuffix(title))];
+type ArticleRef = { title: string; url?: string; sourceUrl?: string; source?: string; publishedAt?: string };
+
+/**
+ * A trailing " - X" is a publisher label only on an aggregator copy (Google News)
+ * or when X is that item's own source label. On an ordinary web page it can be
+ * part of the headline ("Weekly roundup - January"), so it is kept.
+ */
+function hasPublisherSuffix(item: ArticleRef): boolean {
+  const suffix = (item.title || "").match(PUBLISHER_SUFFIX)?.[0];
+  if (!suffix) return false;
+  if (isGoogleNewsUrl(item.url)) return true;
+  const label = intelTokens(item.source || "").join(" ");
+  return Boolean(label) && intelTokens(suffix).join(" ") === label;
+}
+
+function headlineForms(item: ArticleRef): string[][] {
+  const forms = [intelTokens(item.title)];
+  if (hasPublisherSuffix(item)) forms.push(intelTokens(stripPublisherSuffix(item.title)));
   return forms.filter((tokens) => tokens.join(" ").length >= 25);
 }
 
-function sameHeadline(left: string, right: string): boolean {
+/** Precomputed comparison form of an article; build once per row when comparing many. */
+export type ArticleSignature = { host: string; time: number; title: string; forms: string[][] };
+
+export function articleSignature(item: ArticleRef): ArticleSignature {
+  return { host: publisherHost(item), time: Date.parse(item.publishedAt || ""), title: item.title, forms: headlineForms(item) };
+}
+
+function sameHeadline(left: ArticleSignature, right: ArticleSignature): boolean {
   const truncated = (title: string) => /(?:\.\.\.|…)\s*$/.test(title.trim());
-  for (const a of headlineForms(left)) {
-    for (const b of headlineForms(right)) {
+  for (const a of left.forms) {
+    for (const b of right.forms) {
       if (a.join(" ") === b.join(" ")) return true;
       // Search snippets truncate long headlines with an ellipsis.
-      const [short, long, shortTitle] = a.length <= b.length ? [a, b, left] : [b, a, right];
+      const [short, long, shortTitle] = a.length <= b.length ? [a, b, left.title] : [b, a, right.title];
       if (!truncated(shortTitle) || short.length < 6) continue;
       const head = short.slice(0, -1);
       if (head.every((token, index) => token === long[index]) && long[short.length - 1]?.startsWith(short.at(-1) ?? "")) return true;
@@ -371,20 +436,19 @@ function sameHeadline(left: string, right: string): boolean {
   return false;
 }
 
+export function isSameArticleSignature(left: ArticleSignature, right: ArticleSignature): boolean {
+  if (!left.host || left.host !== right.host) return false;
+  if (Number.isFinite(left.time) && Number.isFinite(right.time) && Math.abs(left.time - right.time) > 36 * 3_600_000) return false;
+  return sameHeadline(left, right);
+}
+
 /**
  * One article retrieved twice (e.g. an opaque Google News link and the publisher
  * URL from web search): same publisher host, the same headline once a trailing
  * " - Publisher" is removed, and no conflicting publication days.
  */
-export function isSameArticle(
-  left: { title: string; url?: string; sourceUrl?: string; publishedAt?: string },
-  right: { title: string; url?: string; sourceUrl?: string; publishedAt?: string },
-): boolean {
-  const host = publisherHost(left);
-  if (!host || host !== publisherHost(right)) return false;
-  const a = Date.parse(left.publishedAt || ""), b = Date.parse(right.publishedAt || "");
-  if (Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) > 36 * 3_600_000) return false;
-  return sameHeadline(left.title, right.title);
+export function isSameArticle(left: ArticleRef, right: ArticleRef): boolean {
+  return isSameArticleSignature(articleSignature(left), articleSignature(right));
 }
 
 export function isGoogleNewsUrl(url: string | undefined): boolean {

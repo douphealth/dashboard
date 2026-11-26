@@ -7,6 +7,7 @@ import PageHeader from "@/components/PageHeader";
 import { workspaceById } from "@/lib/workspaceCatalog";
 import type { StreamItem } from "@/lib/db";
 import { archiveStreamItems, captureStreamItem, restoreStreamItems } from "@/lib/controlCenter";
+import { evidenceLabel } from "@/lib/mentionsVisit";
 
 export function CCHeader({
   title,
@@ -203,9 +204,11 @@ export function StreamRow({
                     : "Search-attributed"}
               </span>
             )}
-            {item.evidenceType && (
+            {(item.kind === "mention" || item.evidenceType) && (
               <span className="rounded-full border border-border bg-background px-2.5 py-1 text-muted-foreground">
-                {item.evidenceType.replaceAll("-", " ")}
+                {item.kind === "mention"
+                  ? evidenceLabel(item.evidenceType)
+                  : item.evidenceType?.replaceAll("-", " ")}
               </span>
             )}
             {!!item.duplicateCount && (
