@@ -132,6 +132,8 @@ function changeLabel(summary: Summary): string | null {
   const rounded = summary.roundedDelta;
   if (!rounded) return null;
   if (rounded.withinRounding) return "Within rounding";
+  // Both counts below YouTube's rounding threshold: the change is exact, so no "~".
+  if (rounded.low === rounded.high) return signed(rounded.value);
   return `~${signed(rounded.value)}`;
 }
 function changeDetail(summary: Summary): string | null {

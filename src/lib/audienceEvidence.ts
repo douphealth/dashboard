@@ -29,6 +29,8 @@ const PROFILE_TABS: Record<string, readonly string[]> = {
   tiktok: [], github: [],
 };
 const LINKEDIN_TABS = ['about', 'posts', 'people', 'jobs', 'life', 'videos', 'events', 'insights', 'recent-activity', 'details'];
+/** Channel tabs that may follow /@handle or /channel/UC...; dropped from the saved URL. */
+const YOUTUBE_TABS = ['videos', 'featured', 'shorts', 'streams', 'playlists', 'community', 'about', 'podcasts', 'releases', 'posts'];
 const YOUTUBE_RESERVED = ['watch', 'shorts', 'playlist', 'results', 'feed', 'embed', 'live', 'post', 'hashtag'];
 export function audienceProfile(platform: string, input: string) {
   const u = new URL(input);
@@ -42,8 +44,9 @@ export function audienceProfile(platform: string, input: string) {
   /** Keep only the first `n` path segments (drops a trailing profile tab). */
   const keep = (n: number) => { if (raw.length > n) u.pathname = '/' + raw.slice(0, n).join('/'); };
   if (platform === 'youtube') {
-    if (parts[0] === 'channel' && /^UC[\w-]{20,}$/.test(parts[1] || '')) channelId = parts[1];
-    else if (parts[0]?.startsWith('@')) handle = parts[0].slice(1);
+    const tab = (i: number) => parts.length === i + 1 && YOUTUBE_TABS.includes(parts[i].toLowerCase());
+    if (parts[0] === 'channel' && /^UC[\w-]{20,}$/.test(parts[1] || '')) { channelId = parts[1]; if (tab(2)) keep(2); }
+    else if (parts[0]?.startsWith('@')) { handle = parts[0].slice(1); if (tab(1)) keep(1); }
     else if (parts[0] === 'user' && parts[1]) { handle = parts[1]; legacyUsername = true; }
     else if (parts[0] === 'c' || (parts.length === 1 && !YOUTUBE_RESERVED.includes(parts[0].toLowerCase())))
       throw new Error('YouTube custom URLs (/c/Name or youtube.com/Name) cannot be looked up by the YouTube Data API. Open the channel and copy its @handle URL.');
