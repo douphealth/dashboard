@@ -1,28 +1,7 @@
-/* Mission Control print design — loaded last, no changes to screen layouts. */
+/* Mission Control print design — loaded with media="print", so it never blocks
+   rendering. Its screen-only rules (print toolbar, hidden print elements) live at
+   the top of mc-design-system.css, the sheet that followed this one. */
 @page { size: A4 portrait; margin: 13mm 12mm 16mm; }
-@media screen {
-  .mc-print-only, .mc-print-document-head, .mc-print-document-footer,
-  .mc-print-data { display: none !important; }
-  .mc-print-toolbar {
-    display: flex; align-items: center; justify-content: flex-end; gap: .65rem;
-    flex-wrap: wrap; padding: .2rem 0;
-  }
-  .mc-print-toolbar-label { font-size: .72rem; color: hsl(var(--muted-foreground)); }
-  .mc-print-toolbar select {
-    color: hsl(var(--foreground)); background: hsl(var(--card));
-    border: 1px solid hsl(var(--border)); border-radius: .7rem;
-    min-height: 40px; padding: .45rem .7rem; font-size: .75rem;
-  }
-  .mc-print-toolbar button {
-    display: inline-flex; align-items: center; justify-content: center;
-    gap: .5rem; min-height: 40px; padding: .5rem .9rem; border-radius: .75rem;
-    background: hsl(var(--primary)); color: hsl(var(--primary-foreground));
-    font-size: .78rem; font-weight: 750;
-  }
-  .mc-print-toolbar button:focus-visible, .mc-print-toolbar select:focus-visible {
-    outline: 3px solid hsl(var(--ring)); outline-offset: 2px;
-  }
-}
 @media print {
   :root {
     --background: 0 0% 100%; --foreground: 220 22% 13%;
