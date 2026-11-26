@@ -26,7 +26,7 @@ import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 import { accessBlockedMessage, localScore, onIndustryCollectorChange, runIndustryCollector } from "@/lib/controlCenter";
 import { buildNicheProfiles, compileTopics, effectiveStoryTime } from "@/lib/intelligenceScore";
 import { saveResearchStory } from "@/lib/researchCapture";
-import { nicheStarterSources, trackTopicSource, tradePressSources } from "@/lib/trendSources";
+import { feedTopics, nicheStarterSources, trackTopicSource, tradePressSources } from "@/lib/trendSources";
 import { ensureFeedSource } from "@/lib/intelligenceSources";
 import { removeFeedSources, restoreFeedSources } from "@/lib/intelligenceSourceManagement";
 import { deduplicateStreamItems, groupFeedSources } from "@/lib/intelligencePresentation";
@@ -261,10 +261,8 @@ export default function IndustryPage() {
     const record = {
       name: name.trim() || host,
       url: normalised,
-      topics: topics
-        .split(",")
-        .map((topic) => topic.trim())
-        .filter(Boolean),
+      // Up to 20 topics of 120 characters, the limits the feed service accepts.
+      topics: feedTopics(topics.split(",")),
       enabled: true,
       createdAt: new Date().toISOString(),
     };
@@ -1060,8 +1058,8 @@ export default function IndustryPage() {
                     placeholder="AI search, technical SEO, running technology"
                   />
                   <small>
-                    Comma-separated phrases. Topic matches influence priority, not source
-                    credibility.
+                    Up to 20 comma-separated phrases of 120 characters. Topic matches
+                    influence priority, not source credibility.
                   </small>
                 </label>
               </div>
@@ -1160,14 +1158,7 @@ export default function IndustryPage() {
                           void mutateSource(source.id, async () => {
                             const patch = {
                               name: editName.trim() || source.name,
-                              topics: [
-                                ...new Set(
-                                  editTopics
-                                    .split(",")
-                                    .map((value) => value.trim())
-                                    .filter(Boolean),
-                                ),
-                              ],
+                              topics: feedTopics(editTopics.split(",")),
                             };
                             await db.transaction("rw", db.feedSources, async () => {
                               for (const id of source.memberIds)

@@ -23,7 +23,7 @@ import { groupWatchTerms, watchIdentityKey } from "./watchTerms";
 import { stableBootstrapId } from "./bootstrapIdentity";
 import { groupFeedSources } from "./intelligencePresentation";
 import { buildNicheProfiles, compileTopics, mentionIdentityRelevance, scoreStory, type CompiledTopics, type NicheProfile } from "./intelligenceScore";
-import { feedSourceEvidence } from "./trendSources";
+import { feedSourceEvidence, feedTopics } from "./trendSources";
 import { beyondIndustryRetention, INDUSTRY_RETENTION_DAYS } from "./trendRetention";
 import {
   attributedArticle,
@@ -382,7 +382,7 @@ async function collectIndustryOnce(useAi: boolean, retryDiscovery = false) {
             name: source.name,
             url: source.url,
             feedUrl: source.feedUrl,
-            topics: source.topics,
+            topics: feedTopics(source.topics),
           })),
         },
       });

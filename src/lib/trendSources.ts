@@ -126,6 +126,32 @@ export function tradePressSources(
   ];
 }
 
+/** The feed service accepts at most this many topics per source, each this long. */
+export const FEED_TOPIC_LIMIT = 20;
+export const FEED_TOPIC_MAX_LENGTH = 120;
+
+/**
+ * Topics in the shape the feed service accepts: trimmed, without blanks or
+ * repeats, at most 20, each cut to 120 characters at a word boundary. One
+ * over-long topic would otherwise make the refresh of its whole batch fail.
+ */
+export function feedTopics(topics: readonly unknown[] = []): string[] {
+  const out: string[] = [];
+  for (const raw of topics) {
+    if (typeof raw !== "string") continue;
+    let topic = raw.trim().replace(/\s+/g, " ");
+    if (topic.length > FEED_TOPIC_MAX_LENGTH) {
+      const cut = topic.slice(0, FEED_TOPIC_MAX_LENGTH + 1);
+      const space = cut.lastIndexOf(" ");
+      topic = (space > 0 ? cut.slice(0, space) : cut.slice(0, FEED_TOPIC_MAX_LENGTH)).trim();
+    }
+    if (!topic || out.includes(topic)) continue;
+    out.push(topic);
+    if (out.length === FEED_TOPIC_LIMIT) break;
+  }
+  return out;
+}
+
 /** "Track this topic": the researched query as a 7-day Google News search source. */
 export function trackTopicSource(
   query: string,
@@ -134,8 +160,9 @@ export function trackTopicSource(
   const clean = query.trim().replace(/\s+/g, " ");
   return {
     name: `Topic · ${clean}`.slice(0, 120),
+    // The search uses the whole query; the URL is also the source's identity.
     url: googleNewsUrl(`${clean} when:7d`),
-    topics: [clean],
+    topics: feedTopics([clean]),
     enabled: true,
     createdAt,
   };
