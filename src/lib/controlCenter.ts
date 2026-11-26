@@ -745,7 +745,17 @@ async function collectAudienceOnce(ids?: string[]) {
   const unavailable = readings.length - succeeded;
   const details = readings.map(r => ({ ...r, label: accounts.find(a => a.id === r.accountId)?.handle || r.accountId }));
   if (!succeeded && accessBlocked) await writeCollectorHealth("audience", "Audience", "error", accessBlocked, accessBlocked);
-  else await writeCollectorHealth("audience", "Audience", !accounts.length ? "not-configured" : !succeeded ? "error" : unavailable ? "stale" : "ok",
+  else if (wanted) {
+    // A refresh of some profiles (one card, or only the stale ones) says nothing
+    // about the others, so the collector's state covers every profile: it is ok,
+    // and records a complete success, only when every profile is current.
+    const all = await db.audienceAccounts.toArray();
+    const failing = all.filter(a => a.lastStatus !== "ok");
+    const current = all.length - failing.length;
+    await writeCollectorHealth("audience", "Audience", !all.length ? "not-configured" : !current ? "error" : failing.length ? "stale" : "ok",
+      `${current}/${all.length} profiles have a current verified metric; this refresh checked ${readings.length}.`,
+      failing.length ? failing.map(a => `${a.handle || a.id}: ${a.lastEvidence || (a.lastCheckedAt ? "Metric unavailable." : "Not checked yet.")}`).join(" · ") : undefined);
+  } else await writeCollectorHealth("audience", "Audience", !accounts.length ? "not-configured" : !succeeded ? "error" : unavailable ? "stale" : "ok",
     `${succeeded}/${readings.length} profiles returned a current verified metric.`, unavailable ? details.filter(r => !isTrustedAudienceReading(r)).map(r => `${r.label}: ${r.evidence}`).join(" · ") : undefined);
   queueCloudPush();
   return { updated: readings.length, succeeded, unavailable, details };
