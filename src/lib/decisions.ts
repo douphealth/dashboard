@@ -12,6 +12,8 @@ import {
   type Task,
   type SyncHealth,
   type Payment,
+  type WatchTerm,
+  type Website,
 } from "@/lib/db";
 import { logAudit } from "@/lib/audit";
 import { todayISO, addDaysLocal } from "@/lib/overdue";
@@ -20,6 +22,9 @@ import { isRecentIso } from "@/lib/intelligenceQuality";
 import { dueState } from "@/lib/financeLedger";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 import { fingerprint, isSuppressed, isRegression, cooldownFrom } from "@/lib/fingerprint";
+import { externalMentionFilter } from "@/lib/mentionVisibility";
+import { deduplicateStreamItems } from "@/lib/intelligencePresentation";
+import { groupWatchTerms, watchIdentityKey } from "@/lib/watchTerms";
 
 function nowISO() {
   return new Date().toISOString();
@@ -249,6 +254,9 @@ export async function generateDecisions(input: {
   tasks?: Task[];
   health?: SyncHealth[];
   payments?: Payment[];
+  /** Portfolio sites and watch rules, so mentions hidden on Mentions are skipped here too. */
+  websites?: Website[];
+  watchTerms?: WatchTerm[];
 }): Promise<number> {
   let created = 0;
   const before = await db.decisions.count();
@@ -268,26 +276,52 @@ export async function generateDecisions(input: {
     });
   }
 
-  const actionableMentions = (input.mentions ?? [])
-    .filter(
-      (m) =>
-        m.kind === "mention" &&
-        m.status === "active" &&
-        ["exact-domain", "exact-handle", "anchored-name", "exact-brand"].includes(
-          m.verification || "",
-        ) &&
-        isRecentIso(m.dateBasis === "published" ? m.publishedAt : m.discoveredAt, 30),
-    )
+  // Same rule as the Mentions page: own-site pages and muted publishers are not
+  // external coverage, and copies of one article (e.g. a Google News link and the
+  // publisher URL) are one finding.
+  const external = externalMentionFilter({
+    websites: input.websites ?? [],
+    watchTerms: input.watchTerms,
+  });
+  const watchIdentities = new Map(
+    groupWatchTerms(input.watchTerms ?? []).flatMap((watch) =>
+      watch.memberIds.map((id) => [id, watchIdentityKey(watch)] as const),
+    ),
+  );
+  const candidates = (input.mentions ?? []).filter(
+    (m) =>
+      m.kind === "mention" &&
+      m.status === "active" &&
+      ["exact-domain", "exact-handle", "anchored-name", "exact-brand"].includes(
+        m.verification || "",
+      ) &&
+      isRecentIso(m.dateBasis === "published" ? m.publishedAt : m.discoveredAt, 30) &&
+      external(m),
+  );
+  const byId = new Map(candidates.map((m) => [m.id, m]));
+  const actionableMentions = deduplicateStreamItems(candidates, watchIdentities)
     .sort((a, b) => b.discoveredAt.localeCompare(a.discoveredAt))
     .slice(0, 40);
   for (const m of actionableMentions) {
+    // A finding saved earlier for any stored copy keeps its identity.
+    const copyKeys = m.memberIds.map((id) => {
+      const copy = byId.get(id);
+      return `mention|${copy?.url ?? id}`;
+    });
+    let groupKey = `mention|${m.url ?? m.id}`;
+    for (const key of [groupKey, ...copyKeys]) {
+      if (await db.decisions.where("groupKey").equals(key).first()) {
+        groupKey = key;
+        break;
+      }
+    }
     await upsertDecision({
       title: `Respond to mention: ${m.title.slice(0, 80)}`,
       context: `${m.source ?? "Web"} — ${m.url ?? ""}`,
       source: "mention",
       severity: "medium",
       sourceRef: m.id,
-      groupKey: `mention|${m.url ?? m.id}`,
+      groupKey,
       recommendation: "Review the mention and decide whether to reply, amplify, or ignore.",
       options: ["Reply", "Amplify", "Ignore"],
     });

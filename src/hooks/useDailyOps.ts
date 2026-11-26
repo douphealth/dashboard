@@ -17,6 +17,7 @@ import {
   useActiveStreamItems,
   useValidations,
   useFeedSources,
+  useWatchTerms,
 } from "@/hooks/useTableData";
 import { buildWorkQueue, splitQueue, type WorkItem } from "@/lib/workQueue";
 import { buildAttention } from "@/lib/whyNow";
@@ -51,6 +52,7 @@ export function useDailyOps() {
   const seoSnapshots = useSEOSnapshots();
   const stream = useActiveStreamItems();
   const feedSources = useFeedSources();
+  const watchTerms = useWatchTerms();
   const validations = useValidations();
   const { area, workdayStart, workdayEnd } = usePlanStore();
   const { today, nowHHMM } = useMinuteClock();
@@ -84,8 +86,8 @@ export function useDailyOps() {
     [validations, today],
   );
   const intelligence = useMemo(
-    () => selectIntelligence({ stream, websites, tasks, feedSources }),
-    [stream, websites, tasks, feedSources],
+    () => selectIntelligence({ stream, websites, tasks, feedSources, watchTerms }),
+    [stream, websites, tasks, feedSources, watchTerms],
   );
   const briefing = useMemo(() => buildBriefing(tasks, today), [tasks, today]);
   const isEmpty =

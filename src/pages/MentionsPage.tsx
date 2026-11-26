@@ -1,5 +1,5 @@
 import CollectorStatusPanel from "@/components/controlcenter/CollectorStatusPanel";
-import { bareHost, isMutedCoverage, isOwnedDomainCoverage } from "@/lib/intelligenceRunQuality";
+import { isExternalMention, portfolioHosts } from "@/lib/mentionVisibility";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -141,10 +141,7 @@ export default function MentionsPage() {
   const shownReport = report ?? savedReport;
   const websites = useWebsites();
   // Same scheme-tolerant host normalisation as the collector, so both agree.
-  const ownedHosts = useMemo(
-    () => websites.map((site) => bareHost(site.url || "")).filter(Boolean),
-    [websites],
-  );
+  const ownedHosts = useMemo(() => portfolioHosts(websites), [websites]);
   const [showUnverified, setShowUnverified] = useState(false);
   const [cursor, setCursor] = useState(-1);
 
@@ -153,14 +150,11 @@ export default function MentionsPage() {
       deduplicateStreamItems(
         items
           .filter((item) => item.kind === "mention")
-          .filter((item) => {
-            // Portfolio pages and publishers muted for the rule are not external coverage.
-            const watch = watchById.get(item.sourceId || "");
-            return (
-              !isOwnedDomainCoverage(watch || { type: "", term: "" }, item, ownedHosts) &&
-              !isMutedCoverage(item, watch?.mutedHosts)
-            );
-          }),
+          // Portfolio pages and publishers muted for the rule are not external
+          // coverage; Home, Findings and the morning email use the same rule.
+          .filter((item) =>
+            isExternalMention(item, watchById.get(item.sourceId || ""), ownedHosts),
+          ),
         watchIdentities,
       ),
     [items, watchById, watchIdentities, ownedHosts],

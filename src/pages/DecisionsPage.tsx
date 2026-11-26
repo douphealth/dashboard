@@ -22,6 +22,8 @@ import {
   useAuditLog,
   usePayments,
   useUpdateItem,
+  useWatchTerms,
+  useWebsites,
 } from "@/hooks/useTableData";
 import {
   generateDecisions,
@@ -66,6 +68,9 @@ export default function DecisionsPage() {
   const tasks = useTasks();
   const health = useSyncHealth();
   const payments = usePayments();
+  // Mention findings skip own-site pages and muted publishers, as Mentions does.
+  const websites = useWebsites();
+  const watchTerms = useWatchTerms();
   const audit = useAuditLog(40);
   const updateItem = useUpdateItem();
   const navigate = useNavigationStore((state) => state.setActiveSection);
@@ -141,6 +146,8 @@ export default function DecisionsPage() {
         tasks,
         health,
         payments,
+        websites,
+        watchTerms,
       });
       setLastScan(new Date().toISOString());
       toast.success(`${created} new findings · ${reopened} due for review`, {

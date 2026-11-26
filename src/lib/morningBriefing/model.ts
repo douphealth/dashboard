@@ -22,6 +22,7 @@ import { canonicalWebUrl, isTrustedAudienceReading } from "../intelligenceQualit
 import { comparableAudienceReadings, roundingUnit } from "../audienceMeasurements";
 import type { AudienceReading } from "../db";
 import { buildNicheProfiles, compileTopics, effectiveStoryTime, HIGH_PRIORITY, mentionIdentityRelevance, scoreStory } from "../intelligenceScore";
+import { externalMentionFilter } from "../mentionVisibility";
 
 type Rec = Record<string, unknown>;
 
@@ -37,6 +38,8 @@ export interface BriefingSource {
   streamItems: Rec[];
   /** Trend sources, so the server can score stories against the owner's topics. */
   feedSources?: Rec[];
+  /** Watch rules, so publishers muted on Mentions stay out of the email too. */
+  watchTerms?: Rec[];
   /** Tracked social profiles and their readings, for the weekly audience line. */
   audienceAccounts?: Rec[];
   audienceReadings?: Rec[];
@@ -211,7 +214,7 @@ export function briefingDue(
 // ─── Backup → source ─────────────────────────────────────────────────────────
 
 const TABLES: (keyof BriefingSource)[] = [
-  "tasks", "payments", "reminders", "habits", "decisions", "validations", "websites", "seoIssues", "streamItems", "feedSources",
+  "tasks", "payments", "reminders", "habits", "decisions", "validations", "websites", "seoIssues", "streamItems", "feedSources", "watchTerms",
   "audienceAccounts", "audienceReadings",
 ];
 
@@ -469,7 +472,9 @@ export function buildMorningBriefing(
   const profiles = buildNicheProfiles(source.websites.filter((w) => str(w.id)) as never);
   const isActive = (n: Rec) => (str(n.status) || "active") === "active";
   const identityRelevance = (n: Rec) => mentionIdentityRelevance({ verification: str(n.verification), confidence: str(n.confidence) });
-  const verifiedMention = (n: Rec) => identityRelevance(n) > 0;
+  // Same rule as the Mentions page: own-site pages and muted publishers are not mentions.
+  const externalMention = externalMentionFilter({ websites: source.websites, watchTerms: source.watchTerms });
+  const verifiedMention = (n: Rec) => identityRelevance(n) > 0 && externalMention(n);
   const storedUrls = new Set(source.streamItems.map((n) => canonicalWebUrl(str(n.url))).filter(Boolean));
   const transient = (opts.extraNews || []).filter((n) => !storedUrls.has(canonicalWebUrl(str(n.url))));
   const seenNews = new Set<string>();
