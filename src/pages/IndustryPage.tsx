@@ -16,7 +16,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { useFeedSources, useStreamItems } from "@/hooks/useTableData";
+import { useFeedSources, useStreamByKind } from "@/hooks/useTableData";
 import { db } from "@/lib/db";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 import { localScore, runIndustryCollector } from "@/lib/controlCenter";
@@ -40,7 +40,7 @@ import { Button } from "@/components/ui/button";
 export default function IndustryPage() {
   const savedSources = useFeedSources();
   const sources = useMemo(() => groupFeedSources(savedSources), [savedSources]);
-  const items = useStreamItems();
+  const items = useStreamByKind("industry");
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
   const [topics, setTopics] = useState("");

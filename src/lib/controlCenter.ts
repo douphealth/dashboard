@@ -2,7 +2,7 @@ import { coverageOutcome, isOwnedDomainCoverage, mapLimited } from "./intelligen
 // Client-side orchestration for the Control Center collectors.
 // Deterministic ranking always works; AI reranking is a bonus layer.
 
-import { db, genId, type StreamItem, type StreamKind } from "@/lib/db";
+import { db, genId, type AudienceReading, type StreamItem, type StreamKind, type UserSettings, type WatchTerm } from "@/lib/db";
 import {
   collectAudience,
   collectIndustry,
@@ -99,15 +99,29 @@ export function localScore(
   return Math.max(0, Math.min(100, Math.round(10 + recency + relevance + signal)));
 }
 
+/** Dedupe identity of a stream row; its stream-v2 hash is the row id for new rows. */
+function streamKeyOf(watches: WatchTerm[]) {
+  const identities = new Map(watches.map(watch => [watch.id, watchIdentityKey(watch)]));
+  const mentionIdentity = (item: { sourceId?: string; matchedTerm?: string }) => identities.get(item.sourceId || "") || item.sourceId || item.matchedTerm || "";
+  return (kind: StreamKind, item: { url: string; sourceId?: string; matchedTerm?: string }) => JSON.stringify([kind, canonicalUrl(item.url), kind === "mention" ? mentionIdentity(item) : ""]);
+}
+
+const STREAM_TOMBSTONE_ROW = "intelligence-stream-tombstones";
+async function readStreamTombstones(): Promise<Record<string, string>> {
+  return (await db.settings.get(STREAM_TOMBSTONE_ROW))?.streamTombstones ?? {};
+}
+
 export async function persistCollectedItems(
   kind: StreamKind,
   incoming: Omit<StreamItem, "id" | "kind" | "status" | "discoveredAt">[],
 ) {
   if (!incoming.length) return 0;
   const watches = kind === "mention" ? await db.watchTerms.toArray() : [];
-  const identities = new Map(watches.map(watch => [watch.id, watchIdentityKey(watch)]));
-  const mentionIdentity = (item: { sourceId?: string; matchedTerm?: string }) => identities.get(item.sourceId || "") || item.sourceId || item.matchedTerm || "";
-  const keyOf = (item: { url: string; sourceId?: string; matchedTerm?: string }) => JSON.stringify([kind, canonicalUrl(item.url), kind === "mention" ? mentionIdentity(item) : ""]);
+  const streamKey = streamKeyOf(watches);
+  const keyOf = (item: { url: string; sourceId?: string; matchedTerm?: string }) => streamKey(kind, item);
+  // Rows removed by retention stay removed: a feed or search provider that
+  // still lists them must not bring them back as new.
+  const tombstones = await readStreamTombstones();
   // Finish cryptographic identities before opening a transaction; a native
   // promise inside IndexedDB could otherwise close its transaction early.
   const prepared = await Promise.all(incoming.filter(item => item.title && item.url).map(async raw => {
@@ -115,11 +129,11 @@ export async function persistCollectedItems(
     return { item, key, id: await stableBootstrapId("stream-v2", key) };
   }));
   const fresh = await db.transaction("rw", db.streamItems, async () => {
-    const existing = (await db.streamItems.toArray()).filter(item => item.kind === kind);
+    const existing = await db.streamItems.where("kind").equals(kind).toArray();
     const seen = new Set(existing.map(keyOf));
     const added: StreamItem[] = [];
     for (const { item, key, id } of prepared) {
-      if (seen.has(key)) continue;
+      if (seen.has(key) || tombstones[id]) continue;
       seen.add(key);
       added.push({ ...item, id, kind, status: "active", discoveredAt: new Date().toISOString() });
     }
@@ -130,6 +144,96 @@ export async function persistCollectedItems(
   // The cloud-sync database hook already journals each added row.
   queueCloudPush();
   return fresh.length;
+}
+
+// ─── Retention ────────────────────────────────────────────────────────────────
+const DAY_MS = 86_400_000;
+export const STREAM_RETENTION = {
+  /** Archived rows, and trend stories already read, are kept this long after discovery. */
+  reviewedDays: 90,
+  /** Unreviewed trend stories older than this are no longer news. Mentions are never aged out. */
+  staleTrendDays: 180,
+  /** At most this many trend stories are kept; the oldest beyond it are pruned. */
+  maxIndustryItems: 2_000,
+  /** Tombstones expire after this long, and at most this many are kept. */
+  tombstoneDays: 400,
+  maxTombstones: 5_000,
+  /** Audience readings older than this are kept at one per account, provider and day. */
+  audienceDetailDays: 30,
+} as const;
+
+let pruneFlight: Promise<{ removed: number }> | null = null;
+/**
+ * Bound streamItems without losing anything the owner acted on: rows linked to
+ * a finding (Decision.sourceRef) or captured as a task are never pruned. Ages
+ * use discoveredAt, never publishedAt. Each pruned identity is tombstoned in a
+ * synced settings row so a provider that still returns it cannot re-add it,
+ * and the deletes reach other devices through the cloud-sync journal hook.
+ */
+export function pruneIntelligenceHistory(options: { now?: number; maxIndustryItems?: number } = {}) {
+  if (!pruneFlight) pruneFlight = pruneOnce(options).finally(() => { pruneFlight = null; });
+  return pruneFlight;
+}
+async function pruneOnce({ now = Date.now(), maxIndustryItems = STREAM_RETENTION.maxIndustryItems }: { now?: number; maxIndustryItems?: number }) {
+  const reviewedCutoff = new Date(now - STREAM_RETENTION.reviewedDays * DAY_MS).toISOString();
+  const staleCutoff = new Date(now - STREAM_RETENTION.staleTrendDays * DAY_MS).toISOString();
+  const old = await db.streamItems.where("discoveredAt").below(reviewedCutoff).toArray();
+  const doomed = new Map<string, StreamItem>();
+  for (const row of old) {
+    const reviewed = row.status === "archived" || (row.kind !== "mention" && row.read === true);
+    const staleTrend = row.kind !== "mention" && row.discoveredAt < staleCutoff;
+    if (reviewed || staleTrend) doomed.set(row.id, row);
+  }
+  if (await db.streamItems.where("kind").equals("industry").count() > maxIndustryItems) {
+    const trends = (await db.streamItems.where("kind").equals("industry").toArray())
+      .sort((a, b) => b.discoveredAt.localeCompare(a.discoveredAt) || a.id.localeCompare(b.id));
+    for (const row of trends.slice(maxIndustryItems)) doomed.set(row.id, row);
+  }
+  if (!doomed.size) return { removed: 0 };
+
+  const linked = new Set((await db.decisions.toArray()).map(decision => decision.sourceRef).filter(Boolean));
+  const watches = await db.watchTerms.toArray();
+  const watchIdentities = new Map(watches.map(watch => [watch.id, watchIdentityKey(watch)]));
+  const streamKey = streamKeyOf(watches);
+  const tombstoneIds = new Map<string, string>();
+  for (const row of doomed.values()) {
+    const captureIds = [await stableBootstrapId("intel-capture-v2", captureIdentityOf(watchIdentities, row)), `intel-capture-${row.id}`];
+    const captured = (await db.tasks.bulkGet(captureIds)).some(Boolean);
+    if (linked.has(row.id) || captured) { doomed.delete(row.id); continue; }
+    tombstoneIds.set(row.id, await stableBootstrapId("stream-v2", streamKey(row.kind, row)));
+  }
+  if (!doomed.size) return { removed: 0 };
+
+  const prunedAt = new Date(now).toISOString();
+  const tombstoneCutoff = new Date(now - STREAM_RETENTION.tombstoneDays * DAY_MS).toISOString();
+  await db.transaction("rw", db.streamItems, db.settings, async () => {
+    await db.streamItems.bulkDelete([...doomed.keys()]);
+    const row = await db.settings.get(STREAM_TOMBSTONE_ROW);
+    const merged: Record<string, string> = { ...(row?.streamTombstones ?? {}) };
+    for (const id of tombstoneIds.values()) merged[id] = prunedAt;
+    const kept = Object.entries(merged).filter(([, at]) => at >= tombstoneCutoff)
+      .sort((a, b) => b[1].localeCompare(a[1])).slice(0, STREAM_RETENTION.maxTombstones);
+    await db.settings.put({ ...(row ?? {}), id: STREAM_TOMBSTONE_ROW, streamTombstones: Object.fromEntries(kept) } as UserSettings);
+  });
+  queueCloudPush();
+  return { removed: doomed.size };
+}
+
+/** Older audience history keeps one like-for-like reading per account and day (the latest). */
+export async function downsampleAudienceReadings(now = Date.now()): Promise<number> {
+  const cutoff = new Date(now - STREAM_RETENTION.audienceDetailDays * DAY_MS).toISOString();
+  const old = await db.audienceReadings.where("capturedAt").below(cutoff).toArray();
+  const latest = new Map<string, AudienceReading>();
+  const extra: string[] = [];
+  for (const reading of old.sort((a, b) => b.capturedAt.localeCompare(a.capturedAt) || a.id.localeCompare(b.id))) {
+    const day = JSON.stringify([reading.accountId, reading.capturedAt.slice(0, 10), reading.provider ?? "", reading.providerAccountId ?? "", reading.metricSemantics ?? "", reading.status]);
+    if (latest.has(day)) extra.push(reading.id);
+    else latest.set(day, reading);
+  }
+  if (!extra.length) return 0;
+  await db.audienceReadings.bulkDelete(extra);
+  queueCloudPush();
+  return extra.length;
 }
 
 async function aiRerank(kind: StreamKind, context?: string) {
@@ -271,6 +375,7 @@ async function collectIndustryOnce(useAi: boolean) {
 
   const added = await persistCollectedItems("industry", payload);
   if (useAi && added) await aiRerank("industry");
+  await pruneIntelligenceHistory().catch(() => undefined);
   const checked = results.filter(r => !r.error && sources.some(s => s.id === r.sourceId)).length;
   if (!checked && accessBlocked) await writeCollectorHealth("feeds", "Trends", "error", accessBlocked, accessBlocked);
   else await writeCollectorHealth(
@@ -335,6 +440,7 @@ async function collectMentionsOnce(_useAi: boolean) {
       verificationReason: identity.reason, confidence: identity.confidence, matchedAnchors: identity.matchedAnchors, evidenceType: "tracked-feed" });
   }
   const added = await persistCollectedItems("mention", payload);
+  await pruneIntelligenceHistory().catch(() => undefined);
   const checked = results.filter(r => r.checked).length;
   const matched = new Set(payload.map(i => `${i.sourceId}:${canonicalUrl(i.url)}`)).size;
   const failed = terms.length - checked;
@@ -384,6 +490,7 @@ async function collectAudienceOnce() {
       lastSuccessAt: trusted ? reading.capturedAt : account?.lastSuccessAt });
     markCloudRecordDirty("audienceAccounts", reading.accountId);
   }
+  await downsampleAudienceReadings().catch(() => undefined);
   const unavailable = readings.length - succeeded;
   const details = readings.map(r => ({ ...r, label: accounts.find(a => a.id === r.accountId)?.handle || r.accountId }));
   if (!succeeded && accessBlocked) await writeCollectorHealth("audience", "Audience", "error", accessBlocked, accessBlocked);
@@ -435,16 +542,20 @@ export const restoreStreamItems = (ids: string[]) => setStreamItemsStatus(ids, "
 export const archiveStreamItem = (id: string) => archiveStreamItems([id]);
 export const restoreStreamItem = (id: string) => restoreStreamItems([id]);
 
+function captureIdentityOf(watchIdentities: ReadonlyMap<string, string>, item: StreamItem) {
+  return JSON.stringify([
+    item.kind, canonicalUrl(item.url), item.kind === "mention"
+      ? watchIdentities.get(item.sourceId || "") || item.sourceId || normalizeIntelText(item.matchedTerm || "")
+      : "",
+  ]);
+}
+
 export async function captureStreamItem(id: string, memberIds: string[] = [id]): Promise<"created" | "exists" | "trash"> {
   const saved = await db.streamItems.get(id);
   if (!saved) throw new Error("This story is no longer saved. Refresh the stream before capturing it.");
   const watches = saved.kind === "mention" ? await db.watchTerms.toArray() : [];
   const watchIdentities = new Map(watches.map(watch => [watch.id, watchIdentityKey(watch)]));
-  const identityOf = (item: StreamItem) => JSON.stringify([
-    item.kind, canonicalUrl(item.url), item.kind === "mention"
-      ? watchIdentities.get(item.sourceId || "") || item.sourceId || normalizeIntelText(item.matchedTerm || "")
-      : "",
-  ]);
+  const identityOf = (item: StreamItem) => captureIdentityOf(watchIdentities, item);
   const captureIdentity = identityOf(saved);
   const stableId = await stableBootstrapId("intel-capture-v2", captureIdentity);
   const result = await db.transaction("rw", db.streamItems, db.tasks, async () => {
@@ -454,7 +565,8 @@ export async function captureStreamItem(id: string, memberIds: string[] = [id]):
     // Legacy duplicates can have different archive states, so the visible group's
     // aliases alone cannot prove whether this article was already captured.
     // Match the full mention-rule identity to retain distinct branded follow-ups.
-    const historicalAliases = (await db.streamItems.toArray())
+    // The identity includes the kind, so only rows of the same kind can match.
+    const historicalAliases = (await db.streamItems.where("kind").equals(item.kind).toArray())
       .filter(row => identityOf(row) === captureIdentity).map(row => row.id);
     const aliases = [...new Set([id, ...memberIds, ...historicalAliases])];
     for (const captureId of [stableId, ...aliases.map(value => `intel-capture-${value}`)]) {

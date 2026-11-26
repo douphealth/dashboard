@@ -84,6 +84,14 @@ export const useFeedSources = () =>
   useLiveQuery(() => db.feedSources.toArray(), []) ?? (EMPTY as FeedSource[]);
 export const useStreamItems = () =>
   useLiveQuery(() => db.streamItems.toArray(), []) ?? (EMPTY as StreamItem[]);
+/** One stream kind (all statuses) through the kind index; other kinds' writes do not re-render it. */
+export const useStreamByKind = (kind: StreamItem["kind"]) =>
+  useLiveQuery(() => db.streamItems.where("kind").equals(kind).toArray(), [kind]) ??
+  (EMPTY as StreamItem[]);
+/** Active stream items only, through the status index (archived history is not loaded). */
+export const useActiveStreamItems = () =>
+  useLiveQuery(() => db.streamItems.where("status").equals("active").toArray(), []) ??
+  (EMPTY as StreamItem[]);
 export const useWatchTerms = () =>
   useLiveQuery(() => db.watchTerms.toArray(), []) ?? (EMPTY as WatchTerm[]);
 export const useAudienceAccounts = () =>

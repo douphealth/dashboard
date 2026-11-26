@@ -14,7 +14,7 @@ import {
   useSEOProfiles,
   useSEOIssues,
   useSEOSnapshots,
-  useStreamItems,
+  useActiveStreamItems,
   useValidations,
 } from "@/hooks/useTableData";
 import { buildWorkQueue, splitQueue, type WorkItem } from "@/lib/workQueue";
@@ -48,7 +48,7 @@ export function useDailyOps() {
   const seoProfiles = useSEOProfiles();
   const seoIssues = useSEOIssues();
   const seoSnapshots = useSEOSnapshots();
-  const stream = useStreamItems();
+  const stream = useActiveStreamItems();
   const validations = useValidations();
   const { area, workdayStart, workdayEnd } = usePlanStore();
   const { today, nowHHMM } = useMinuteClock();

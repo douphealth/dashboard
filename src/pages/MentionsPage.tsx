@@ -17,7 +17,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { useStreamItems, useWatchTerms } from "@/hooks/useTableData";
+import { useStreamByKind, useWatchTerms } from "@/hooks/useTableData";
 import { ensureWatchTerm, groupWatchTerms, watchIdentityKey } from "@/lib/watchTerms";
 import { db, type WatchTermType } from "@/lib/db";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
@@ -62,7 +62,7 @@ export default function MentionsPage() {
       ),
     [terms],
   );
-  const items = useStreamItems();
+  const items = useStreamByKind("mention");
   const streamById = useMemo(() => new Map(items.map((item) => [item.id, item])), [items]);
   const watchById = useMemo(
     () => new Map(savedTerms.map((watch) => [watch.id, watch])),
