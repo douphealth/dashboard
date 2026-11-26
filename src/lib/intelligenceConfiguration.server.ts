@@ -1,3 +1,4 @@
+import { getRequest, setResponseHeader } from "@tanstack/react-start/server";
 import { audienceCapabilities } from "./audienceProviders.server";
 import { CloudflareAccessError, requireCloudflareViewer } from "./cloudflareAccess.server";
 import { readCloudflareRuntimeEnv } from "./cloudflareRuntimeEnv.server";
@@ -24,6 +25,20 @@ export function audienceConnectionSetup(capabilities: AudienceCapabilities): Aud
     { platform: "tiktok", label: "TikTok", state: capabilities.tiktok ? "configured" : "missing", fallback: "Exact-profile structured public data may be readable. The official token must authorize the tracked profile and follower statistics.", setup: "TIKTOK_ACCESS_TOKEN with user.info.profile + user.info.stats scopes" },
     { platform: "linkedin", label: "LinkedIn companies", state: capabilities.linkedin ? "configured" : "missing", fallback: "Company followers require authorized Organization API access. Personal LinkedIn follower counts are not supported.", setup: "LINKEDIN_ACCESS_TOKEN" },
   ];
+}
+
+/**
+ * Origin gate for every Trends, Mentions, Audience and AI-ranking server
+ * function, matching growthData and the other infrastructure endpoints. Edge
+ * Access alone does not cover *.pages.dev preview aliases or a policy gap.
+ * Fails closed where neither Cloudflare Access nor MC_OWNER_PASSCODE is
+ * configured (for example local dev or the Lovable preview): live collection
+ * is then refused instead of spending the owner's provider quota.
+ */
+export async function requireIntelligenceViewer(): Promise<void> {
+  const env = await readCloudflareRuntimeEnv();
+  await requireCloudflareViewer(getRequest(), env);
+  setResponseHeader("Cache-Control", "private, no-store");
 }
 
 /** Uses the same cryptographic Access verification as the existing infrastructure endpoints. */

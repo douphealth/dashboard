@@ -54,6 +54,19 @@ async function writeCollectorHealth(
   markCloudRecordDirty("syncHealth", id);
 }
 
+/**
+ * Intelligence server functions verify Cloudflare Access at the origin. A
+ * refused call means no provider was contacted, so say so instead of reporting
+ * a generic outage. Without Access or MC_OWNER_PASSCODE (local dev, Lovable
+ * preview) collection fails closed by design.
+ */
+export function accessBlockedMessage(error: unknown): string | null {
+  if (!(error instanceof Error) || !/Cloudflare Access/.test(error.message)) return null;
+  return /not configured/i.test(error.message)
+    ? "Sign in through Cloudflare Access to refresh. Access is not configured for this deployment, so no provider was contacted."
+    : "Sign in through Cloudflare Access to refresh. No provider was contacted.";
+}
+
 export function canonicalUrl(raw: string): string {
   return canonicalWebUrl(raw);
 }
@@ -165,6 +178,7 @@ async function collectIndustryOnce(useAi: boolean) {
     return { added: 0, errors: [] as string[], checked: 0, total: 0 };
   }
   const results: Awaited<ReturnType<typeof collectIndustry>>["results"] = [];
+  let accessBlocked: string | null = null;
   for (const batch of chunksOf(sources, 4)) {
     try {
     const response = await collectIndustry({
@@ -179,7 +193,10 @@ async function collectIndustryOnce(useAi: boolean) {
       },
     });
     results.push(...response.results);
-    } catch { for (const source of batch) results.push({ sourceId: source.id, feedUrl: null, items: [], error: "Feed service unavailable. Other batches can still refresh." }); }
+    } catch (error) {
+      accessBlocked = accessBlockedMessage(error) ?? accessBlocked;
+      for (const source of batch) results.push({ sourceId: source.id, feedUrl: null, items: [], error: accessBlockedMessage(error) ?? "Feed service unavailable. Other batches can still refresh." });
+    }
   }
 
   const allTopics = sources.flatMap((s) => s.topics ?? []);
@@ -231,7 +248,8 @@ async function collectIndustryOnce(useAi: boolean) {
   const added = await persistCollectedItems("industry", payload);
   if (useAi && added) await aiRerank("industry");
   const checked = results.filter(r => !r.error && sources.some(s => s.id === r.sourceId)).length;
-  await writeCollectorHealth(
+  if (!checked && accessBlocked) await writeCollectorHealth("feeds", "Trends", "error", accessBlocked, accessBlocked);
+  else await writeCollectorHealth(
     "feeds",
     "Trends",
     !checked ? "error" : errors.length ? "stale" : "ok",
@@ -251,14 +269,16 @@ async function collectMentionsOnce(_useAi: boolean) {
   const terms = groupWatchTerms(await db.watchTerms.toArray()).filter(t => t.enabled);
   const errors: string[] = [];
   const results: Awaited<ReturnType<typeof collectMentions>>["results"] = [];
+  let accessBlocked: string | null = null;
   for (const batch of chunksOf(terms, 3)) {
     try {
       const response = await collectMentions({ data: { terms: batch.map(t => ({ id: t.id, term: t.term, type: t.type, anchors: t.anchors, negatives: t.negatives })) } });
       results.push(...response.results);
     } catch (error) {
+      accessBlocked = accessBlockedMessage(error) ?? accessBlocked;
       for (const t of batch) results.push({ termId: t.id, term: t.term, items: [], checked: false,
         candidates: 0, excludedOwned: 0, rejected: 0, partial: true, providers: [], fetchedAt: new Date().toISOString(), cached: false,
-        error: error instanceof Error ? error.message : "Coverage service unavailable" });
+        error: accessBlockedMessage(error) ?? (error instanceof Error ? error.message : "Coverage service unavailable") });
     }
   }
   const now = new Date().toISOString();
@@ -296,7 +316,8 @@ async function collectMentionsOnce(_useAi: boolean) {
   const failed = terms.length - checked;
   const outcome = coverageOutcome(terms.length, failed, matched);
   const partial = errors.length > 0 && checked > 0;
-  await writeCollectorHealth("mentions", "Mentions", outcome === "not-configured" ? "not-configured" : outcome === "unavailable" ? "error" : partial || outcome === "partial" ? "stale" : "ok",
+  if (!checked && accessBlocked) await writeCollectorHealth("mentions", "Mentions", "error", accessBlocked, accessBlocked);
+  else await writeCollectorHealth("mentions", "Mentions", outcome === "not-configured" ? "not-configured" : outcome === "unavailable" ? "error" : partial || outcome === "partial" ? "stale" : "ok",
     `${checked}/${terms.length} watch terms checked; ${matched} matching results; ${added} newly stored. Identity matching is not fact-checking.`, errors.join(" · ") || undefined);
   queueCloudPush();
   return { added, errors, checked, failed, matched, total: terms.length, partial, outcome, details: results.map(r => ({ termId: r.termId, term: r.term, checked: r.checked, matches: r.items.length, candidates: r.candidates, excludedOwned: r.excludedOwned, error: r.error, cached: r.cached, providers: r.providers })) };
@@ -310,11 +331,16 @@ export function runAudienceCollector() {
 async function collectAudienceOnce() {
   const accounts = await db.audienceAccounts.toArray();
   const readings: Awaited<ReturnType<typeof collectAudience>>["readings"] = [];
+  let accessBlocked: string | null = null;
   for (const batch of chunksOf(accounts, 3)) {
     try {
     const response = await collectAudience({ data: { accounts: batch.map(a => ({ id: a.id, platform: a.platform, url: a.url })) } });
     readings.push(...response.readings);
-    } catch { for (const account of batch) readings.push({ accountId: account.id, followers: null, posts: null, status: "unavailable", method: "none", provider: "Audience service", confidence: "low", evidence: "Audience service did not respond. Previous verified readings are retained.", action: "Retry and inspect provider configuration.", errorCode: "service-unavailable", approximate: false, identityVerified: false, capturedAt: new Date().toISOString(), sourceUrl: account.url, metricSemantics: "unavailable" }); }
+    } catch (error) {
+      const blocked = accessBlockedMessage(error);
+      accessBlocked = blocked ?? accessBlocked;
+      for (const account of batch) readings.push({ accountId: account.id, followers: null, posts: null, status: "unavailable", method: "none", provider: "Audience service", confidence: "low", evidence: blocked ? `${blocked} Previous verified readings are retained.` : "Audience service did not respond. Previous verified readings are retained.", action: blocked ? "Open Mission Control through its Cloudflare Access URL, or unlock with the owner passcode, then refresh." : "Retry and inspect provider configuration.", errorCode: blocked ? "access-required" : "service-unavailable", approximate: false, identityVerified: false, capturedAt: new Date().toISOString(), sourceUrl: account.url, metricSemantics: "unavailable" });
+    }
   }
   let succeeded = 0;
   for (const reading of readings) {
@@ -336,7 +362,8 @@ async function collectAudienceOnce() {
   }
   const unavailable = readings.length - succeeded;
   const details = readings.map(r => ({ ...r, label: accounts.find(a => a.id === r.accountId)?.handle || r.accountId }));
-  await writeCollectorHealth("audience", "Audience", !accounts.length ? "not-configured" : !succeeded ? "error" : unavailable ? "stale" : "ok",
+  if (!succeeded && accessBlocked) await writeCollectorHealth("audience", "Audience", "error", accessBlocked, accessBlocked);
+  else await writeCollectorHealth("audience", "Audience", !accounts.length ? "not-configured" : !succeeded ? "error" : unavailable ? "stale" : "ok",
     `${succeeded}/${readings.length} profiles returned a current verified metric.`, unavailable ? details.filter(r => !isTrustedAudienceReading(r)).map(r => `${r.label}: ${r.evidence}`).join(" · ") : undefined);
   queueCloudPush();
   return { updated: readings.length, succeeded, unavailable, details };
