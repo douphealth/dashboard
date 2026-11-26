@@ -48,6 +48,9 @@ import type { Task, Website } from "@/lib/db";
 import { toast } from "sonner";
 import { deduplicateTable } from "@/lib/dedup";
 import { ensurePortfolioBootstrap } from "@/lib/portfolioBootstrap";
+import { db } from "@/lib/db";
+import { ensurePortfolioWatchTerms } from "@/lib/watchTerms";
+import { queueCloudPush } from "@/lib/cloudSync";
 import { useNavigationStore } from "@/stores/navigationStore";
 import {
   completeness,
@@ -302,11 +305,19 @@ export default function WebsitesPage() {
           : undefined,
       lastUpdated: today(),
     };
+    // Every portfolio site gets its Mentions watch rule as soon as it is saved
+    // (idempotent; the app-open bootstrap does the same for other devices).
+    const syncWatchRules = () =>
+      db.websites
+        .toArray()
+        .then((sites) => ensurePortfolioWatchTerms(sites))
+        .then((changed) => changed && queueCloudPush())
+        .catch(() => undefined);
     if (editId) {
-      void updateItem<Website>("websites", editId, payload);
+      void updateItem<Website>("websites", editId, payload).then(syncWatchRules);
       toast.success("Website updated");
     } else {
-      void addItem("websites", { ...payload, dateAdded: today() } as any);
+      void addItem("websites", { ...payload, dateAdded: today() } as any).then(syncWatchRules);
       toast.success("Website added");
     }
     setModalOpen(false);

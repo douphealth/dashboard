@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { clearSeoWebsiteFocus, peekSeoWebsiteFocus } from "@/lib/sectionFocus";
 import SearchPerformanceDashboard from "@/components/growth/SearchPerformanceDashboard";
 import {
   Activity,
@@ -493,7 +494,9 @@ export default function SEOPage() {
   const updateItem = useUpdateItem();
   const { setActiveSection } = useNavigationStore();
 
-  const [scope, setScope] = useState("all");
+  // A Home card can open this page scoped to one website (read once, then cleared).
+  const [scope, setScope] = useState(() => peekSeoWebsiteFocus() ?? "all");
+  useEffect(() => clearSeoWebsiteFocus(), []);
   const [tab, setTab] = useState<"overview" | "changes" | "queue" | "data">("overview");
   const [search, setSearch] = useState("");
   const [sourceFilter, setSourceFilter] = useState<SEODataSource | "all">("all");

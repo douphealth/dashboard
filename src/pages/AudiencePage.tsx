@@ -42,42 +42,36 @@ const PLATFORMS: {
   id: AudiencePlatform;
   label: string;
   hint: string;
-  hosts: string[];
 }[] = [
   {
     id: "youtube",
     label: "YouTube",
     hint: "https://youtube.com/@handle",
-    hosts: ["youtube.com"],
   },
-  { id: "x", label: "X", hint: "https://x.com/handle", hosts: ["x.com", "twitter.com"] },
+  { id: "x", label: "X", hint: "https://x.com/handle" },
   {
     id: "instagram",
     label: "Instagram",
     hint: "https://instagram.com/handle",
-    hosts: ["instagram.com"],
   },
   {
     id: "facebook",
     label: "Facebook",
     hint: "https://facebook.com/page",
-    hosts: ["facebook.com", "fb.com"],
   },
   {
     id: "linkedin",
     label: "LinkedIn",
     hint: "https://linkedin.com/company/x",
-    hosts: ["linkedin.com"],
   },
   {
     id: "threads",
     label: "Threads",
     hint: "https://threads.net/@handle",
-    hosts: ["threads.net", "threads.com"],
   },
-  { id: "tiktok", label: "TikTok", hint: "https://tiktok.com/@handle", hosts: ["tiktok.com"] },
-  { id: "github", label: "GitHub", hint: "https://github.com/username", hosts: ["github.com"] },
-  { id: "bluesky", label: "Bluesky", hint: "https://bsky.app/profile/handle", hosts: ["bsky.app"] },
+  { id: "tiktok", label: "TikTok", hint: "https://tiktok.com/@handle" },
+  { id: "github", label: "GitHub", hint: "https://github.com/username" },
+  { id: "bluesky", label: "Bluesky", hint: "https://bsky.app/profile/handle" },
 ];
 
 const nf = new Intl.NumberFormat("en-US");

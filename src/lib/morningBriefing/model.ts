@@ -18,7 +18,9 @@ export const BRIEFING_APP_URL = "https://mission-control-21072026.pages.dev";
 export const BRIEFING_RETRY_HOURS = 5;
 export const BRIEFING_MAX_ATTEMPTS_PER_DAY = 6;
 
-import { canonicalWebUrl } from "../intelligenceQuality";
+import { canonicalWebUrl, isTrustedAudienceReading } from "../intelligenceQuality";
+import { comparableAudienceReadings, roundingUnit } from "../audienceMeasurements";
+import type { AudienceReading } from "../db";
 import { buildNicheProfiles, compileTopics, effectiveStoryTime, HIGH_PRIORITY, mentionIdentityRelevance, scoreStory } from "../intelligenceScore";
 
 type Rec = Record<string, unknown>;
@@ -35,6 +37,9 @@ export interface BriefingSource {
   streamItems: Rec[];
   /** Trend sources, so the server can score stories against the owner's topics. */
   feedSources?: Rec[];
+  /** Tracked social profiles and their readings, for the weekly audience line. */
+  audienceAccounts?: Rec[];
+  audienceReadings?: Rec[];
 }
 
 export interface BriefingCalendarEvent {
@@ -207,6 +212,7 @@ export function briefingDue(
 
 const TABLES: (keyof BriefingSource)[] = [
   "tasks", "payments", "reminders", "habits", "decisions", "validations", "websites", "seoIssues", "streamItems", "feedSources",
+  "audienceAccounts", "audienceReadings",
 ];
 
 /** Turn merged Drive backup records (`table::id` → record) into briefing rows. */
@@ -509,6 +515,17 @@ export function buildMorningBriefing(
     tone: "blue",
   });
 
+  const audience = audienceWeek(source.audienceAccounts || [], source.audienceReadings || [], nowMs);
+  if (audience.length) {
+    const total = audience.reduce((sum, move) => sum + move.delta, 0);
+    const approx = audience.some((move) => move.approximate) ? "~" : "";
+    watch.push({
+      label: `Audience: ${approx}${signed(total)} follower${Math.abs(total) === 1 ? "" : "s"} vs a week ago`,
+      detail: audience.slice(0, 3).map((move) => `${move.label} ${move.approximate ? "~" : ""}${signed(move.delta)}`).join(" · ").slice(0, 200),
+      tone: total < 0 ? "amber" : "blue",
+    });
+  }
+
   const doneDays = tasks.filter((t) => t.status === "done" && str(t.completedAt)).map((t) => ({ t, day: localDayOf(t.completedAt) }));
   const doneYesterday = doneDays.filter((x) => x.day === yesterday);
   const momentum = {
@@ -618,6 +635,56 @@ export function buildMorningBriefing(
     tomorrowEvents,
     dataAsOfLabel,
   };
+}
+
+const DAY_MS = 86_400_000;
+const signed = (value: number) => `${value > 0 ? "+" : value < 0 ? "-" : ""}${Math.abs(value).toLocaleString("en-GB")}`;
+
+/**
+ * Follower change per tracked profile against a reading about a week older,
+ * using the Audience page's rules: identity-verified readings only, compared
+ * like for like (same provider, account and metric). A profile with no reading
+ * in the last 3 days, no baseline 6.5–10 days before its latest reading, or a
+ * change that YouTube's rounding could hide is left out rather than guessed.
+ * Two tracked profiles that resolve to one provider account count once.
+ */
+export function audienceWeek(accounts: Rec[], readings: Rec[], nowMs: number) {
+  const byAccount = new Map<string, AudienceReading[]>();
+  for (const row of readings) {
+    const reading = row as unknown as AudienceReading;
+    const at = Date.parse(str(reading.capturedAt));
+    if (!str(reading.accountId) || !Number.isFinite(at) || at > nowMs + 5 * 60_000 || !isTrustedAudienceReading(reading)) continue;
+    byAccount.set(reading.accountId, [...(byAccount.get(reading.accountId) || []), reading]);
+  }
+  const seen = new Set<string>();
+  const moves: { label: string; delta: number; approximate: boolean }[] = [];
+  for (const account of accounts) {
+    const series = (byAccount.get(str(account.id)) || []).sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt));
+    const latest = series.at(-1);
+    if (!latest) continue;
+    const latestAt = Date.parse(latest.capturedAt);
+    if (nowMs - latestAt > 3 * DAY_MS) continue;
+    const base = series.filter((reading) => {
+      const age = latestAt - Date.parse(reading.capturedAt);
+      return age >= 6.5 * DAY_MS && age <= 10 * DAY_MS && comparableAudienceReadings(reading, latest);
+    }).at(-1);
+    if (!base) continue;
+    const identity = `${latest.provider || ""}|${latest.providerAccountId || latest.verifiedHandle?.toLowerCase() || str(account.id)}`;
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    const now = latest.followers as number, before = base.followers as number;
+    const value = now - before;
+    let approximate = false;
+    if (latest.metricSemantics === "rounded") {
+      if (value - roundingUnit(before) < 0 && value + roundingUnit(now) > 0) continue;
+      approximate = roundingUnit(before) + roundingUnit(now) > 0;
+    } else if (latest.metricSemantics !== "exact") continue;
+    if (!value) continue;
+    const name = str(account.label) || str(account.handle) || "Profile";
+    const platform = str(account.platform);
+    moves.push({ label: `${name}${platform ? ` (${platform})` : ""}`.slice(0, 80), delta: value, approximate });
+  }
+  return moves.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta) || a.label.localeCompare(b.label));
 }
 
 export function briefingSubject(b: MorningBriefing): string {

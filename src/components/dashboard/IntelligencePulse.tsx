@@ -1,8 +1,10 @@
-import { Radar, ExternalLink, Scale, EyeOff } from "lucide-react";
+import { Radar, ExternalLink, Scale, EyeOff, Globe } from "lucide-react";
 import { toast } from "sonner";
 import type { IntelItem } from "@/lib/intelligence";
 import { db } from "@/lib/db";
 import { upsertDecision } from "@/lib/decisions";
+import { focusSeoWebsite } from "@/lib/sectionFocus";
+import { useNavigationStore } from "@/stores/navigationStore";
 
 function freshness(iso: string): string {
   const d = new Date(iso).getTime();
@@ -14,6 +16,7 @@ function freshness(iso: string): string {
 }
 
 export default function IntelligencePulse({ items }: { items: IntelItem[] }) {
+  const setActiveSection = useNavigationStore((s) => s.setActiveSection);
   return (
     <section className="enterprise-card rounded-[28px] p-5 sm:p-6">
       <div className="mb-4 flex items-center gap-2">
@@ -50,7 +53,19 @@ export default function IntelligencePulse({ items }: { items: IntelItem[] }) {
               <div className="mt-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground/70">
                 {i.source} · {freshness(i.publishedAt)}
               </div>
-              <div className="mt-2 flex gap-2">
+              <div className="mt-2 flex flex-wrap gap-2">
+                {i.website && (
+                  <button
+                    onClick={() => {
+                      focusSeoWebsite(i.website!.id);
+                      setActiveSection("seo");
+                    }}
+                    title={`Open ${i.website.name} in SEO`}
+                    className="inline-flex items-center gap-1 rounded-xl bg-secondary px-2.5 py-1.5 text-[11px] font-bold text-foreground"
+                  >
+                    <Globe size={12} /> {i.website.name}
+                  </button>
+                )}
                 <button
                   onClick={async () => {
                     await upsertDecision({

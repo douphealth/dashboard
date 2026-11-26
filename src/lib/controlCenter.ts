@@ -10,7 +10,7 @@ import { audienceReadingIdentity, duplicateAudienceReadingIds } from "./audience
 // Client-side orchestration for the Control Center collectors.
 // Deterministic ranking always works; AI reranking is a bonus layer.
 
-import { db, genId, type AudienceReading, type StreamItem, type StreamKind, type UserSettings, type WatchTerm } from "@/lib/db";
+import { db, type AudienceReading, type StreamItem, type StreamKind, type UserSettings, type WatchTerm } from "@/lib/db";
 import {
   collectAudience,
   collectIndustry,
