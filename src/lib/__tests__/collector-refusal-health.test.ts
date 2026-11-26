@@ -72,6 +72,7 @@ describe("a refused (locked) collection never counts as a check (E2E-1)", () => 
     expect(industry.accessBlocked).toMatch(/Cloudflare Access/);
     expect(mentions.checked).toBe(0);
     expect(audience.succeeded).toBe(0);
+    expect(audience.accessBlocked).toMatch(/Cloudflare Access/);
 
     const [feedSources, watchTerms, audienceAccounts] = await Promise.all([
       db.feedSources.toArray(), db.watchTerms.toArray(), db.audienceAccounts.toArray()]);

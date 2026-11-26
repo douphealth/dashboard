@@ -758,7 +758,8 @@ async function collectAudienceOnce(ids?: string[]) {
   } else await writeCollectorHealth("audience", "Audience", !accounts.length ? "not-configured" : !succeeded ? "error" : unavailable ? "stale" : "ok",
     `${succeeded}/${readings.length} profiles returned a current verified metric.`, unavailable ? details.filter(r => !isTrustedAudienceReading(r)).map(r => `${r.label}: ${r.evidence}`).join(" · ") : undefined);
   queueCloudPush();
-  return { updated: readings.length, succeeded, unavailable, details };
+  // Like Trends: say why nothing was checked when Access refused every call.
+  return { updated: readings.length, succeeded, unavailable, details, accessBlocked: succeeded ? null : accessBlocked };
 }
 
 export async function runAllCollectors(useAi = false) {

@@ -309,6 +309,10 @@ export default function AudiencePage() {
       const result = await runAudienceCollector(ids);
       setReport(result);
       if (!result.updated) toast.info("Add a profile before refreshing");
+      else if (result.accessBlocked)
+        toast.error("Profiles not refreshed — Cloudflare Access sign-in required", {
+          description: result.accessBlocked,
+        });
       else if (!result.succeeded)
         toast.error("No current audience metrics retrieved", {
           description:
