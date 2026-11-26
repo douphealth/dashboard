@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { clearSeoWebsiteFocus, peekSeoWebsiteFocus } from "@/lib/sectionFocus";
 import SearchPerformanceDashboard from "@/components/growth/SearchPerformanceDashboard";
+import SeoFocusBanner from "@/components/SeoFocusBanner";
 import {
   Activity,
   AlertTriangle,
@@ -496,7 +497,9 @@ export default function SEOPage() {
 
   // A Home card can open this page scoped to one website (read once, then cleared).
   const [scope, setScope] = useState(() => peekSeoWebsiteFocus() ?? "all");
+  const [openedFor] = useState(() => peekSeoWebsiteFocus());
   useEffect(() => clearSeoWebsiteFocus(), []);
+  const scopeToolbar = useRef<HTMLDivElement>(null);
   const [tab, setTab] = useState<"overview" | "changes" | "queue" | "data">("overview");
   const [search, setSearch] = useState("");
   const [sourceFilter, setSourceFilter] = useState<SEODataSource | "all">("all");
@@ -512,6 +515,8 @@ export default function SEOPage() {
     () => new Map(websites.map((website) => [website.id, website])),
     [websites],
   );
+  // The site a Home card opened this page for, while it is still the scope.
+  const focusedSite = openedFor && scope === openedFor ? websiteMap.get(openedFor) : undefined;
   const profileMap = useMemo(
     () => new Map(profiles.map((profile) => [profile.websiteId, profile])),
     [profiles],
@@ -1035,6 +1040,16 @@ export default function SEOPage() {
 
   return (
     <div className="space-y-5 pb-10 sm:space-y-6">
+      {focusedSite && (
+        <SeoFocusBanner
+          siteName={focusedSite.name}
+          onJump={() => {
+            scopeToolbar.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+            scopeToolbar.current?.querySelector("select")?.focus({ preventScroll: true });
+          }}
+          onShowAll={() => setScope("all")}
+        />
+      )}
       <SearchPerformanceDashboard />
       <section
         className="relative overflow-hidden rounded-[30px] p-6 sm:p-8"
@@ -1137,7 +1152,10 @@ export default function SEOPage() {
         </div>
       )}
 
-      <div className="flex flex-col gap-3 rounded-2xl border border-border/70 bg-card/70 p-3 shadow-sm sm:flex-row sm:items-center">
+      <div
+        ref={scopeToolbar}
+        className="flex scroll-mt-24 flex-col gap-3 rounded-2xl border border-border/70 bg-card/70 p-3 shadow-sm sm:flex-row sm:items-center"
+      >
         <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl bg-secondary/70 px-3 py-2.5">
           <Search size={14} className="shrink-0 text-muted-foreground" />
           <input
@@ -1152,6 +1170,7 @@ export default function SEOPage() {
           <select
             value={scope}
             onChange={(event) => setScope(event.target.value)}
+            aria-label="Website scope"
             className="rounded-xl bg-secondary/70 px-3 py-2.5 text-xs font-semibold text-foreground outline-none"
           >
             <option value="all">All websites</option>
