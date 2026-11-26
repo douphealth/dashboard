@@ -38,9 +38,15 @@ export type TopPost = {
   /** engagement / reach, when reach > 0. */
   engagementRate?: number | null;
 };
+/** "ok" = the provider's brand or workspace list was read; "failed" = nothing usable came back. */
+export type SocialProviderState = "ok" | "not-connected" | "failed";
 export type SocialPerformance = {
   generatedAt: string; days: number; brands: SocialBrand[]; publerAccounts: PublerAccount[]; errors: string[];
   publerInsights?: PublerWorkspaceInsight[]; topPosts?: TopPost[];
+  /** Whether each provider could be read at all; a failed provider's totals are unknown, never 0. */
+  providers?: { metricool: SocialProviderState; publer: SocialProviderState };
+  /** Publer workspaces whose account list could not be read: their accounts are missing, not absent. */
+  publerUnreadWorkspaces?: string[];
 };
 
 /**

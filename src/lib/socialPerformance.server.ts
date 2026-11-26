@@ -1,5 +1,5 @@
 /** Metricool (analytics) + Publer (account roster, scheduled queue) read-only collector. */
-import type { SocialPerformance, SocialChannel, SocialBrand, PublerAccountStats, PublerWorkspaceInsight, TopPost } from "@/lib/socialPerformance";
+import type { SocialPerformance, SocialChannel, SocialBrand, SocialProviderState, PublerAccountStats, PublerWorkspaceInsight, TopPost } from "@/lib/socialPerformance";
 import { postMetrics, selectAccountTopPosts, seriesTotal } from "@/lib/socialPerformance";
 
 type Env = Record<string, string | undefined>;
@@ -22,13 +22,14 @@ const PROFILE_FIELD: Record<string, string> = {
 
 const fmt = (d: Date) => d.toISOString().slice(0, 19);
 
-async function metricool(env: Env, days: number): Promise<{ brands: SocialBrand[]; error?: string }> {
+async function metricool(env: Env, days: number): Promise<{ brands: SocialBrand[]; state: SocialProviderState; error?: string }> {
   const token = env.METRICOOL_API_TOKEN;
-  if (!token) return { brands: [], error: "Metricool is not connected" };
+  if (!token) return { brands: [], state: "not-connected", error: "Metricool is not connected" };
   const H = { "X-Mc-Auth": token };
   const r = await fetch("https://app.metricool.com/api/admin/simpleProfiles", { headers: H, signal: timed() });
-  if (!r.ok) return { brands: [], error: `Metricool ${r.status}` };
+  if (!r.ok) return { brands: [], state: "failed", error: `Metricool ${r.status}` };
   const profiles = (await r.json()) as Record<string, unknown>[];
+  if (!Array.isArray(profiles)) return { brands: [], state: "failed", error: "Metricool brands could not be read (unexpected response)." };
   const to = new Date(); const from = new Date(to.getTime() - days * 86_400_000);
   const brands = await Promise.all(profiles.map(async (p): Promise<SocialBrand> => {
     const base = `userId=${p.userId}&blogId=${p.id}&from=${fmt(from)}&to=${fmt(to)}&subject=account`;
@@ -56,7 +57,16 @@ async function metricool(env: Env, days: number): Promise<{ brands: SocialBrand[
     }));
     return { id: String(p.id), label: String(p.label ?? p.title ?? p.id), url: (p.url as string) || null, picture: (p.picture as string) || null, channels };
   }));
-  return { brands };
+  // Channel failures are kept on each channel; name them in the banner too so a missing
+  // channel is never silently read as part of a total.
+  const failed = brands.flatMap((b) => b.channels.flatMap((c) => [
+    ...(c.error ? [`${b.label}/${c.network}: ${c.error}`] : []),
+    ...(c.reachError ? [`${b.label}/${c.network}: ${c.reachError}`] : []),
+  ]));
+  return {
+    brands, state: "ok",
+    error: failed.length ? `Metricool partly unavailable (${failed.length}) — ` + failed.slice(0, 4).join("; ") : undefined,
+  };
 }
 
 const ymd = (d: Date) => d.toISOString().slice(0, 10);
@@ -64,56 +74,60 @@ const QUEUE_PAGE = 100;
 type ChartPoint = { value?: number | null; last_value?: number | null };
 type PubPost = { id: number | string; text?: string; title?: string | null; post_link?: string | null; scheduled_at?: string; type?: string; account_id?: string; analytics?: Record<string, { value?: number | null }> };
 
-async function publer(env: Env, days: number): Promise<{ accounts: SocialPerformance["publerAccounts"]; insights: PublerWorkspaceInsight[]; posts: TopPost[]; error?: string }> {
+type PublerResult = {
+  accounts: SocialPerformance["publerAccounts"]; insights: PublerWorkspaceInsight[]; posts: TopPost[];
+  state: SocialProviderState; unreadWorkspaces: string[]; error?: string;
+};
+const publerFailed = (error: string): PublerResult => ({ accounts: [], insights: [], posts: [], state: "failed", unreadWorkspaces: [], error });
+
+async function publer(env: Env, days: number): Promise<PublerResult> {
   const key = env.PUBLER_API_KEY;
-  if (!key) return { accounts: [], insights: [], posts: [], error: "Publer is not connected" };
+  if (!key) return { accounts: [], insights: [], posts: [], state: "not-connected", unreadWorkspaces: [], error: "Publer is not connected" };
   const to = new Date();
   const from = new Date(to.getTime() - (days - 1) * 86_400_000);
   const range = `from=${ymd(from)}&to=${ymd(to)}`;
   const auth = { Authorization: `Bearer-API ${key}` };
   const r = await fetch("https://app.publer.com/api/v1/workspaces", { headers: auth, signal: timed() });
   if (!r.ok)
-    return {
-      accounts: [], insights: [], posts: [],
-      error:
-        r.status === 401 || r.status === 403
-          ? `Publer refused the API key (HTTP ${r.status}) — the key may be revoked, or the plan or workspace no longer allows API access. This is not "no accounts".`
-          : `Publer workspaces could not be read (HTTP ${r.status}).`,
-    };
-  const ws = (await r.json()) as { id: string; name: string }[];
+    return publerFailed(
+      r.status === 401 || r.status === 403
+        ? `Publer refused the API key (HTTP ${r.status}) — the key may be revoked, or the plan or workspace no longer allows API access. This is not "no accounts".`
+        : `Publer workspaces could not be read (HTTP ${r.status}).`,
+    );
+  const ws = await r.json().catch(() => null) as { id: string; name: string }[] | null;
+  if (!Array.isArray(ws)) return publerFailed("Publer workspaces could not be read (unexpected response).");
   const failures: string[] = [];
+  const unreadWorkspaces: string[] = [];
   const insights: PublerWorkspaceInsight[] = [];
   const posts: TopPost[] = [];
+  /**
+   * One workspace call, read to the end. Any failure — network, HTTP status, a timeout while
+   * the body streams, or a body that is not the expected JSON — is recorded and returns null,
+   * so it degrades only this workspace and never rejects the whole Publer roster.
+   */
+  const read = async (w: { name: string }, what: string, url: string, headers: Record<string, string>, valid: (body: unknown) => boolean) => {
+    try {
+      const x = await fetch(url, { headers, signal: timed() });
+      if (!x.ok) { failures.push(`${w.name}: ${what} HTTP ${x.status}`); return null; }
+      const body: unknown = await x.json();
+      if (!valid(body)) { failures.push(`${w.name}: ${what} unexpected response`); return null; }
+      return body;
+    } catch (e) {
+      failures.push(`${w.name}: ${what} ${(e as Error).message}`);
+      return null;
+    }
+  };
+  const isObject = (b: unknown) => typeof b === "object" && b !== null && !Array.isArray(b);
   const lists = await Promise.all(ws.map(async (w) => {
     const h = { ...auth, "Publer-Workspace-Id": w.id };
     const [acc, sched, chart] = await Promise.all([
-      // A timeout or network error degrades only this workspace, never the whole roster.
-      fetch("https://app.publer.com/api/v1/accounts", { headers: h, signal: timed() }).then((x) => {
-        if (x.ok) return x.json();
-        failures.push(`${w.name}: accounts HTTP ${x.status}`);
-        return [];
-      }, (e) => {
-        failures.push(`${w.name}: accounts ${(e as Error).message}`);
-        return [];
-      }),
+      read(w, "accounts", "https://app.publer.com/api/v1/accounts", h, Array.isArray),
       // A failed queue read is unknown (null), never an empty queue.
-      fetch(`https://app.publer.com/api/v1/posts?state=scheduled&limit=${QUEUE_PAGE}`, { headers: h, signal: timed() }).then((x) => {
-        if (x.ok) return x.json();
-        failures.push(`${w.name}: scheduled posts HTTP ${x.status}`);
-        return null;
-      }, (e) => {
-        failures.push(`${w.name}: scheduled posts ${(e as Error).message}`);
-        return null;
-      }),
-      fetch(`https://app.publer.com/api/v1/analytics/chart_data?chart_ids[]=followers&chart_ids[]=post_reach&chart_ids[]=post_engagement&chart_ids[]=video_views&chart_ids[]=link_clicks&${range}`, { headers: h, signal: timed() }).then((x) => {
-        if (x.ok) return x.json();
-        failures.push(`${w.name}: analytics HTTP ${x.status}`);
-        return null;
-      }, (e) => {
-        failures.push(`${w.name}: analytics ${(e as Error).message}`);
-        return null;
-      }),
-    ]) as [Record<string, unknown>[], { posts?: { account_id?: string; scheduled_at?: string }[] } | null, { current?: Record<string, ChartPoint[]>; previous?: Record<string, { value?: number | null } | undefined> } | null];
+      read(w, "scheduled posts", `https://app.publer.com/api/v1/posts?state=scheduled&limit=${QUEUE_PAGE}`, h, (b) => isObject(b) && Array.isArray((b as { posts?: unknown }).posts)),
+      read(w, "analytics", `https://app.publer.com/api/v1/analytics/chart_data?chart_ids[]=followers&chart_ids[]=post_reach&chart_ids[]=post_engagement&chart_ids[]=video_views&chart_ids[]=link_clicks&${range}`, h, isObject),
+    ]) as [Record<string, unknown>[] | null, { posts?: { account_id?: string; scheduled_at?: string }[] } | null, { current?: Record<string, ChartPoint[]>; previous?: Record<string, { value?: number | null } | undefined> } | null];
+    // An unread account list means this workspace's accounts are missing, not absent.
+    if (!acc) unreadWorkspaces.push(w.name);
     const cur = chart?.current ?? {}, prev = chart?.previous ?? {};
     const pv = (id: string, cumulative = false) => ({
       current: seriesTotal(cur[id], cumulative),
@@ -131,7 +145,7 @@ async function publer(env: Env, days: number): Promise<{ accounts: SocialPerform
       q.count++; if (p.scheduled_at && (!q.next || p.scheduled_at < q.next)) q.next = p.scheduled_at;
       queue.set(p.account_id, q);
     }
-    const accounts = Array.isArray(acc) ? acc : [];
+    const accounts = acc ?? [];
     // Per-account post insights (published posts in range); up to 3 pages each, 4 accounts at a time.
     const stats = new Map<string, PublerAccountStats | null>();
     let next = 0;
@@ -193,6 +207,8 @@ async function publer(env: Env, days: number): Promise<{ accounts: SocialPerform
     accounts: lists.flat(),
     insights,
     posts,
+    state: "ok",
+    unreadWorkspaces,
     error: failures.length ? `Publer partly unavailable (${failures.length}) — ` + failures.slice(0, 4).join("; ") : undefined,
   };
 }
@@ -204,6 +220,7 @@ async function publer(env: Env, days: number): Promise<{ accounts: SocialPerform
  */
 function isCacheable(value: SocialPerformance): boolean {
   if (!value.errors.every(isConfigurationError)) return false;
+  if (value.publerUnreadWorkspaces?.length) return false;
   if (value.brands.some((b) => b.channels.some((c) => c.error || c.reachError))) return false;
   return !value.publerAccounts.some((a) => a.scheduled === null || (!a.locked && a.stats === null));
 }
@@ -212,13 +229,15 @@ export async function collectSocialPerformance(env: Env, days: number, options: 
   const hit = cache.get(days);
   if (!options.force && hit && Date.now() - hit.at < CACHE_MS) return hit.value;
   const [m, p] = await Promise.all([
-    metricool(env, days).catch((e) => ({ brands: [], error: `Metricool: ${(e as Error).message}` })),
-    publer(env, days).catch((e) => ({ accounts: [], insights: [], posts: [], error: `Publer: ${(e as Error).message}` })),
+    metricool(env, days).catch((e) => ({ brands: [], state: "failed" as const, error: `Metricool: ${(e as Error).message}` })),
+    publer(env, days).catch((e) => publerFailed(`Publer: ${(e as Error).message}`)),
   ]);
   const value: SocialPerformance = {
     generatedAt: new Date().toISOString(), days, brands: m.brands, publerAccounts: p.accounts,
     publerInsights: p.insights, topPosts: p.posts,
     errors: [m.error, p.error].filter(Boolean) as string[],
+    providers: { metricool: m.state, publer: p.state },
+    publerUnreadWorkspaces: p.unreadWorkspaces,
   };
   // A provider failure is never cached: the next load or Refresh retries it.
   if (isCacheable(value)) cache.set(days, { at: Date.now(), value });
