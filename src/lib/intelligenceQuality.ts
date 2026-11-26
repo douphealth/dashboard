@@ -109,17 +109,81 @@ function containsExactHandle(text: string, rawHandle: string): boolean {
   return handles.some((handle) => handle.slice(1) === clean);
 }
 
+type PositionedToken = { lower: string; raw: string; start: number; end: number };
+
+function positionedTokens(text: string): { source: string; tokens: PositionedToken[] } {
+  const source = (text || "").normalize("NFKC");
+  const tokens = [...source.matchAll(/[\p{L}\p{N}_]+/gu)].map((match) => ({
+    lower: match[0].toLocaleLowerCase(),
+    raw: match[0],
+    start: match.index ?? 0,
+    end: (match.index ?? 0) + match[0].length,
+  }));
+  return { source, tokens };
+}
+
+// Short joining words that stay lowercase inside a written brand ("Gear Up to Fit").
+const BRAND_CONNECTORS = new Set(["a", "an", "and", "for", "in", "of", "on", "or", "the", "to", "my", "your"]);
+
+/**
+ * A multi-word window is a brand reference only when it is joined by hyphens
+ * ("openclaw-skillshub") or written with brand casing ("Plantastic Haven",
+ * "STOP THAT"). Ordinary lowercase prose ("stop that autoplay") is not a brand.
+ */
+function isBrandWindow(source: string, window: PositionedToken[]): boolean {
+  if (window.length === 1) return true;
+  const separators = window.slice(1).map((token, index) => source.slice(window[index].end, token.start));
+  if (separators.every((separator) => /^[-‐‑]$/.test(separator))) return true;
+  if (!separators.every((separator) => /^[\s ]+$/.test(separator))) return false;
+  return window.every(
+    (token, index) => /^[\p{Lu}\p{N}]/u.test(token.raw) || (index > 0 && BRAND_CONNECTORS.has(token.lower)),
+  );
+}
+
+/** The concatenated domain stem written as 1-6 adjacent words ("Gear Up To Fit" → gearuptofit). */
+function containsCompactBrand(text: string, stem: string): boolean {
+  const compact = stem.toLocaleLowerCase().replace(/-/g, "");
+  if (compact.length < 7) return false;
+  const { source, tokens } = positionedTokens(text);
+  for (let start = 0; start < tokens.length; start += 1) {
+    let joined = "";
+    for (let size = 1; size <= 6 && start + size <= tokens.length; size += 1) {
+      joined += tokens[start + size - 1].lower;
+      if (joined.length > compact.length || !compact.startsWith(joined)) break;
+      if (joined === compact && isBrandWindow(source, tokens.slice(start, start + size))) return true;
+    }
+  }
+  return false;
+}
+
+/** An alias ("Plantastic Haven") appears as a written brand, not as ordinary prose. */
+function containsBrandAlias(text: string, alias: string): boolean {
+  const needle = intelTokens(alias);
+  if (!needle.length) return false;
+  const { source, tokens } = positionedTokens(text);
+  outer: for (let start = 0; start + needle.length <= tokens.length; start += 1) {
+    for (let offset = 0; offset < needle.length; offset += 1) {
+      if (tokens[start + offset].lower !== needle[offset]) continue outer;
+    }
+    if (isBrandWindow(source, tokens.slice(start, start + needle.length))) return true;
+  }
+  return false;
+}
+
 export function matchIdentity(input: {
   term: string;
   type: string;
   anchors?: string[];
   negatives?: string[];
+  /** Recall-only spoken names for the identity (e.g. "Plantastic Haven"). */
+  aliases?: string[];
   text: string;
   sourceUrl?: string;
 }): IdentityMatch | null {
   const term = input.term.trim();
   const anchors = (input.anchors ?? []).map((value) => value.trim()).filter(Boolean);
   const negatives = (input.negatives ?? []).map((value) => value.trim()).filter(Boolean);
+  const aliases = (input.aliases ?? []).map((value) => value.trim()).filter(Boolean);
 
   if (!term || negatives.some((negative) => containsExactPhrase(input.text, negative))) return null;
 
@@ -131,8 +195,19 @@ export function matchIdentity(input: {
     const exactSource =
       sourceHost === domain || (domain.length > 0 && sourceHost.endsWith("." + domain));
     if (!exactSource && !containsExactDomain(input.text, domain)) {
+      const alias = aliases.find((value) => containsBrandAlias(input.text, value));
+      if (alias) {
+        return {
+          verification: "exact-brand",
+          confidence: matchedAnchors.length ? "high" : "medium",
+          matchedAnchors,
+          reason: matchedAnchors.length
+            ? `The brand name "${alias}" and at least one configured identity anchor co-occur.`
+            : `The brand name "${alias}" for the watched domain appears in the coverage.`,
+        };
+      }
       const stem = domainStem(domain);
-      if (!stem || !intelTokens(input.text).includes(stem)) return null;
+      if (!stem || !containsCompactBrand(input.text, stem)) return null;
       return {
         verification: "exact-brand",
         confidence: "medium",
@@ -160,7 +235,11 @@ export function matchIdentity(input: {
     };
   }
 
-  if (!containsExactPhrase(input.text, term)) return null;
+  if (
+    !containsExactPhrase(input.text, term) &&
+    !(input.type === "brand" && aliases.some((alias) => containsBrandAlias(input.text, alias)))
+  )
+    return null;
 
   if (input.type === "name") {
     if (!matchedAnchors.length) return null;

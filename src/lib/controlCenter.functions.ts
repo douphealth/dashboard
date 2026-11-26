@@ -188,6 +188,8 @@ const TermSchema = z.object({
   type: z.enum(["name", "brand", "handle", "domain"]),
   anchors: z.array(z.string()).max(24).optional(),
   negatives: z.array(z.string()).max(24).optional(),
+  // Recall-only spoken names; never part of the rule identity.
+  aliases: z.array(z.string().max(120)).max(4).optional(),
 });
 
 export const collectMentions = createServerFn({ method: "POST" })

@@ -660,6 +660,14 @@ export interface WatchTerm {
   createdAt: string;
   lastError?: string;
   lastSuccessAt?: string;
+  /** Recall-only spoken names ("Plantastic Haven"). Never part of the rule identity. */
+  aliases?: string[];
+  /** Portfolio website this rule monitors, when seeded from the website inventory. */
+  websiteId?: string;
+  /** Publisher hosts the owner muted for this rule. Never part of the rule identity. */
+  mutedHosts?: string[];
+  /** Last time a paid provider lookup ran for this rule (cost control). */
+  lastPaidAt?: string;
 }
 
 export type AudiencePlatform =

@@ -7,13 +7,12 @@ import {
   type LinkItem,
   type SEOProfile,
   type SyncHealth,
-  type WatchTerm,
   type Website,
 } from "@/lib/db";
 import { APP_FUNNEL_CATALOG } from "@/lib/appPortfolio";
 import { GITHUB_REPO_CATALOG } from "@/lib/repoCatalog";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
-import { ensureSeededWatchTerm } from "@/lib/watchTerms";
+import { ensurePortfolioWatchTerms } from "@/lib/watchTerms";
 import { stableBootstrapId } from "@/lib/bootstrapIdentity";
 import { seedPreferenceId } from "@/lib/bootstrapPreferences";
 import { canonicalWebUrl } from "@/lib/intelligenceQuality";
@@ -553,17 +552,9 @@ export async function ensureWorkspaceBootstrap() {
     }
   }
 
-  for (const term of WATCH_DOMAINS) {
-    const record: Omit<WatchTerm, "id"> = {
-      term,
-      type: "domain",
-      anchors: [],
-      negatives: [],
-      enabled: true,
-      createdAt: now(),
-    };
-    changed = (await ensureSeededWatchTerm(record)) || changed;
-  }
+  // Every portfolio website gets a domain rule (with its spoken name as an alias);
+  // the original list remains a fallback for a device whose websites are not loaded.
+  changed = (await ensurePortfolioWatchTerms(portfolioWebsites, WATCH_DOMAINS)) || changed;
 
   for (const idea of IDEAS) {
     changed =

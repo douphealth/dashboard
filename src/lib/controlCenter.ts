@@ -60,7 +60,7 @@ export function canonicalUrl(raw: string): string {
 
 /** Local importance model: recency + source weight + topic hits. */
 function verifyMentionAgainstText(
-  term: { term: string; type: string; anchors?: string[]; negatives?: string[] },
+  term: { term: string; type: string; anchors?: string[]; negatives?: string[]; aliases?: string[] },
   text: string,
   sourceUrl?: string,
 ) {
@@ -253,7 +253,7 @@ async function collectMentionsOnce(_useAi: boolean) {
   const results: Awaited<ReturnType<typeof collectMentions>>["results"] = [];
   for (const batch of chunksOf(terms, 3)) {
     try {
-      const response = await collectMentions({ data: { terms: batch.map(t => ({ id: t.id, term: t.term, type: t.type, anchors: t.anchors, negatives: t.negatives })) } });
+      const response = await collectMentions({ data: { terms: batch.map(t => ({ id: t.id, term: t.term, type: t.type, anchors: t.anchors, negatives: t.negatives, aliases: t.aliases?.slice(0, 4) })) } });
       results.push(...response.results);
     } catch (error) {
       for (const t of batch) results.push({ termId: t.id, term: t.term, items: [], checked: false,

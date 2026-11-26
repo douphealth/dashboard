@@ -20,17 +20,29 @@ export async function mapLimited<T, R>(items: readonly T[], concurrency: number,
   }));
   return output;
 }
-export function mentionQuery(term: { term: string; type: string; anchors?: string[] }): string {
+export function mentionQuery(term: { term: string; type: string; anchors?: string[]; aliases?: string[] }): string {
   const quote = (value: string) => `"${value.replace(/["\\]/g, ' ').trim()}"`;
   const clean = term.term.trim();
   const identity = term.type === 'handle' ? '@' + clean.replace(/^@/, '') : clean;
   const anchors = (term.anchors || []).map(a => a.trim()).filter(Boolean).slice(0, 5);
+  // Bing RSS degrades on long OR queries: at most three quoted alternatives.
+  const alternatives = (values: string[]) => {
+    const seen = new Set<string>(), out: string[] = [];
+    for (const value of values.map(v => v.replace(/["\\]/g, ' ').replace(/\s+/g, ' ').trim()).filter(Boolean)) {
+      const key = value.toLowerCase();
+      if (seen.has(key) || out.length >= 3) continue;
+      seen.add(key); out.push(value);
+    }
+    return out.length > 1 ? `(${out.map(quote).join(' OR ')})` : quote(out[0] || '');
+  };
   if (term.type === 'domain') {
     // Search engines split "site.com" into words; the brand stem finds real references.
     const domain = clean.toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0];
     const stem = domainStem(domain);
-    return (stem ? quote(stem) : quote(domain)) + ` -site:${domain}`;
+    const spoken = stem?.includes('-') ? [stem.replace(/-/g, ' ')] : [];
+    return alternatives([stem || domain, ...spoken, ...(term.aliases || [])]) + ` -site:${domain}`;
   }
+  if (term.type === 'brand' && term.aliases?.length) return alternatives([identity, ...term.aliases]);
   return quote(identity) + (term.type === 'name' && anchors.length ? ` (${anchors.map(quote).join(' OR ')})` : '');
 }
 

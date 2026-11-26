@@ -3,7 +3,7 @@ import { isOwnedDomainCoverage, mapLimited, mentionQuery } from './intelligenceR
 import { searchExternalMentions } from './mentionSearch.server';
 import { readAudience } from './audienceProviders.server';
 import type { RawItem } from './controlCenter.server';
-export interface MentionTerm { id: string; term: string; type: 'name' | 'brand' | 'handle' | 'domain'; anchors?: string[]; negatives?: string[] }
+export interface MentionTerm { id: string; term: string; type: 'name' | 'brand' | 'handle' | 'domain'; anchors?: string[]; negatives?: string[]; aliases?: string[] }
 export interface MatchedMention extends RawItem {
   matchedAnchors: string[]; verification: 'exact-domain' | 'exact-handle' | 'anchored-name' | 'exact-brand';
   verificationReason: string; confidence: 'high' | 'medium'; corroborationCount: number;

@@ -72,6 +72,7 @@ export default function MentionsPage() {
   const [type, setType] = useState<WatchTermType>("brand");
   const [anchors, setAnchors] = useState("");
   const [negatives, setNegatives] = useState("");
+  const [aliases, setAliases] = useState("");
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
   const [confidence, setConfidence] = useState<"all" | "high" | "medium">("all");
@@ -104,6 +105,7 @@ export default function MentionsPage() {
   const [editingRule, setEditingRule] = useState("");
   const [editAnchors, setEditAnchors] = useState("");
   const [editNegatives, setEditNegatives] = useState("");
+  const [editAliases, setEditAliases] = useState("");
   const autoScanStarted = useRef(false);
   const [report, setReport] = useState<Awaited<ReturnType<typeof runMentionCollector>> | null>(
     null,
@@ -253,6 +255,14 @@ export default function MentionsPage() {
       .split(",")
       .map((value) => value.trim())
       .filter(Boolean);
+    const aliasList = [
+      ...new Set(
+        aliases
+          .split(",")
+          .map((value) => value.trim())
+          .filter(Boolean),
+      ),
+    ].slice(0, 4);
 
     if (type === "name" && !anchorList.length) {
       toast.error("A personal name needs at least one identity anchor", {
@@ -267,6 +277,7 @@ export default function MentionsPage() {
       type,
       anchors: anchorList,
       negatives: negativeList,
+      ...(type === "domain" || type === "brand" ? { aliases: aliasList } : {}),
       enabled: true,
       createdAt: new Date().toISOString(),
     };
@@ -296,6 +307,7 @@ export default function MentionsPage() {
     setTerm("");
     setAnchors("");
     setNegatives("");
+    setAliases("");
     toast.success(`Watching “${record.term}”`);
   };
 
@@ -686,6 +698,20 @@ export default function MentionsPage() {
                   />
                   <small>Comma-separated phrases that indicate an unrelated result.</small>
                 </label>
+                {(type === "domain" || type === "brand") && (
+                  <label className="intel-field">
+                    Also known as
+                    <input
+                      value={aliases}
+                      onChange={(event) => setAliases(event.target.value)}
+                      placeholder="e.g. Gear Up To Fit"
+                    />
+                    <small>
+                      Up to 4 comma-separated names people write instead. Used to search and match;
+                      the rule itself does not change.
+                    </small>
+                  </label>
+                )}
               </div>
               <div className="intel-form-footer">
                 <p>{TYPES.find((option) => option.id === type)?.hint}</p>
@@ -745,6 +771,7 @@ export default function MentionsPage() {
                       </div>
                       <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
                         Anchors: {watch.anchors?.join(", ") || "None"}
+                        {!!watch.aliases?.length && ` · Also known as: ${watch.aliases.join(", ")}`}
                         {!!watch.negatives?.length && ` · Excludes: ${watch.negatives.join(", ")}`}
                       </p>
                       {watch.lastError && (
@@ -775,6 +802,18 @@ export default function MentionsPage() {
                                       .filter(Boolean),
                                   ),
                                 ],
+                                ...(watch.type === "domain" || watch.type === "brand"
+                                  ? {
+                                      aliases: [
+                                        ...new Set(
+                                          editAliases
+                                            .split(",")
+                                            .map((value) => value.trim())
+                                            .filter(Boolean),
+                                        ),
+                                      ].slice(0, 4),
+                                    }
+                                  : {}),
                                 lastCheckedAt: undefined,
                                 lastSuccessAt: undefined,
                                 lastError: undefined,
@@ -815,6 +854,15 @@ export default function MentionsPage() {
                                 onChange={(event) => setEditNegatives(event.target.value)}
                               />
                             </label>
+                            {(watch.type === "domain" || watch.type === "brand") && (
+                              <label className="intel-field">
+                                Also known as
+                                <input
+                                  value={editAliases}
+                                  onChange={(event) => setEditAliases(event.target.value)}
+                                />
+                              </label>
+                            )}
                           </div>
                           <div className="flex gap-2">
                             <button
@@ -845,6 +893,7 @@ export default function MentionsPage() {
                           setEditingRule(watch.id);
                           setEditAnchors((watch.anchors || []).join(", "));
                           setEditNegatives((watch.negatives || []).join(", "));
+                          setEditAliases((watch.aliases || []).join(", "));
                         }}
                       >
                         <Pencil size={15} />
