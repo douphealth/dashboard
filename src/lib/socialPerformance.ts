@@ -289,3 +289,19 @@ export function brandSummary(u: UnifiedBrand, publer?: SocialProviderState) {
     : u.publerUnread || publer === "failed" ? "Publer unavailable" : "No Publer";
   return { followers, followersLowerBound: followers !== null && unmeasured > 0, unmeasured, queue, publerLabel };
 }
+
+/** What an empty list says: a failed load or provider is never presented as "none found". */
+export function socialEmptyText(data: SocialPerformance | null, list: "brands" | "metricool" | "posts" | "publer"): string {
+  if (!data) return "Social data could not be loaded.";
+  const say = (name: string, state?: SocialProviderState) =>
+    state === "failed" ? `${name} could not be read.` : state === "not-connected" ? `${name} is not connected.` : null;
+  const metricool = say("Metricool", data.providers?.metricool);
+  const publer = say("Publer", data.providers?.publer);
+  const unread = data.publerUnreadWorkspaces?.length ?? 0;
+  const publerUnread = unread ? `Publer accounts could not be read for ${unread} workspace${unread === 1 ? "" : "s"}.` : null;
+  if (list === "metricool") return metricool ?? "No Metricool brands found.";
+  if (list === "posts") return publer ?? publerUnread ?? "No measured posts in this period.";
+  if (list === "publer") return publer ?? publerUnread ?? "No Publer accounts found.";
+  const failed = [data.providers?.metricool === "failed" ? metricool : null, data.providers?.publer === "failed" ? publer : null].filter(Boolean);
+  return failed.length ? failed.join(" ") : "No brands found.";
+}

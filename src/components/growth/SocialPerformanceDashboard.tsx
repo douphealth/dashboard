@@ -4,7 +4,7 @@ import { AlertTriangle, CalendarClock, Copy, ExternalLink, Lock, RefreshCw, Sear
 import { toast } from "sonner";
 import { useServerFn } from "@tanstack/react-start";
 import { getSocialPerformance } from "@/lib/growthData.functions";
-import { RATE_MIN_REACH, audienceSeries, brandSummary, growth, pctChange, socialKpis, sortTopPosts, sumPeriod, unifiedBrands, type PeriodValue, type PublerAccount, type SocialKpi, type SocialPerformance, type TopPostSort } from "@/lib/socialPerformance";
+import { RATE_MIN_REACH, audienceSeries, brandSummary, growth, pctChange, socialEmptyText, socialKpis, sortTopPosts, sumPeriod, unifiedBrands, type PeriodValue, type PublerAccount, type SocialKpi, type SocialPerformance, type TopPostSort } from "@/lib/socialPerformance";
 import { readOwnerPasscode } from "@/lib/ownerPasscode";
 import OwnerUnlock from "@/components/OwnerUnlock";
 import { Delta, Kpi, Segmented, Spark, chartTooltip, nf } from "./GrowthUI";
@@ -159,7 +159,7 @@ export default function SocialPerformanceDashboard() {
               </div>
             );
           })}
-          {!all.length && <div className="text-xs text-muted-foreground">{busy ? "Loading…" : err ? "Social data could not be loaded." : "No brands found."}</div>}
+          {!all.length && <div className="text-xs text-muted-foreground">{busy ? "Loading…" : socialEmptyText(err ? null : data, "brands")}</div>}
         </div>
       ) : view === "analytics" ? (
         <>
@@ -199,7 +199,7 @@ export default function SocialPerformanceDashboard() {
                 </div>
               </div>
             ))}
-            {!brands.length && <div className="text-xs text-muted-foreground">{busy ? "Loading…" : "No Metricool brands found."}</div>}
+            {!brands.length && <div className="text-xs text-muted-foreground">{busy ? "Loading…" : socialEmptyText(err ? null : data, "metricool")}</div>}
           </div>
         </>
       ) : view === "posts" ? (
@@ -241,7 +241,7 @@ export default function SocialPerformanceDashboard() {
                 )}
               </div>
             ))}
-            {!posts.length && <div className="text-xs text-muted-foreground">{busy ? "Loading…" : "No measured posts in this period."}</div>}
+            {!posts.length && <div className="text-xs text-muted-foreground">{busy ? "Loading…" : socialEmptyText(err ? null : data, "posts")}</div>}
             {posts.length > postLimit && (
               <button type="button" className="btn-secondary justify-self-center text-xs" onClick={() => setPostLimit((n) => n + POSTS_PAGE)}>
                 Show more ({nf.format(posts.length - postLimit)} of {nf.format(posts.length)} left)
@@ -281,7 +281,7 @@ export default function SocialPerformanceDashboard() {
                   <td className="pr-4 text-muted-foreground tabular-nums">{a.lastSync ? new Date(a.lastSync).toLocaleDateString() : "—"}</td>
                 </tr>
               ))}
-              {!pub.length && <tr><td colSpan={9} className="px-4 py-6 text-center text-muted-foreground">{busy ? "Loading…" : "No Publer accounts found."}</td></tr>}
+              {!pub.length && <tr><td colSpan={9} className="px-4 py-6 text-center text-muted-foreground">{busy ? "Loading…" : socialEmptyText(err ? null : data, "publer")}</td></tr>}
             </tbody>
           </table>
         </div>

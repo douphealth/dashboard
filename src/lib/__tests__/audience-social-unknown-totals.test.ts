@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { collectSocialPerformance } from "../socialPerformance.server";
 import {
   brandSummary,
+  socialEmptyText,
   socialKpis,
   unifiedBrands,
   type SocialBrand,
@@ -176,5 +177,18 @@ describe("a failed Metricool channel is never summed as 0 followers (AUD-5)", ()
     const k = socialKpis(data, data.brands, 28);
     expect(k.followers).toMatchObject({ value: null, hint: "Metricool unavailable" });
     expect(k.igReach).toMatchObject({ value: null, hint: "Metricool unavailable" });
+  });
+});
+
+describe("empty lists say why they are empty", () => {
+  it("never reads a failed load or provider as 'none found'", async () => {
+    expect(socialEmptyText(null, "publer")).toBe("Social data could not be loaded.");
+    workspaces = () => json({}, 503);
+    const failed = await collect(both);
+    expect(socialEmptyText(failed, "publer")).toBe("Publer could not be read.");
+    expect(socialEmptyText(failed, "posts")).toBe("Publer could not be read.");
+    const notConnected = await collect({});
+    expect(socialEmptyText(notConnected, "metricool")).toBe("Metricool is not connected.");
+    expect(socialEmptyText(notConnected, "brands")).toBe("No brands found.");
   });
 });
