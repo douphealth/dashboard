@@ -39,6 +39,9 @@ export async function saveResearchStory(
   const dated = Boolean(story.publishedAt && Number.isFinite(Date.parse(story.publishedAt)));
   const publishedAt = dated ? (story.publishedAt as string) : discoveredAt;
   const dateBasis = dated ? "published" : "discovered";
+  // The owner chose to keep this result, so it overrides a retention tombstone.
+  // Without that, a story the 2,000-story cap pruned while a feed still lists
+  // it could never be saved again.
   const added = await persistCollectedItems("industry", [
     {
       title: story.title,
@@ -61,7 +64,7 @@ export async function saveResearchStory(
       corroborationCount: story.corroborationCount,
       relevanceScore: story.relevanceScore,
     },
-  ]);
+  ], { revive: true });
 
   // The story may predate stable ids, so fall back to the canonical URL.
   const key = canonicalWebUrl(attributedArticle({ url: story.url }).url);

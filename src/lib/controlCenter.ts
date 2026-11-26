@@ -121,9 +121,16 @@ const STREAM_TOMBSTONE_ROW = "intelligence-stream-tombstones";
 const TREND_TOMBSTONE_ROW = "intelligence-trend-tombstones";
 const tombstoneRowFor = (kind: StreamKind) => (kind === "industry" ? TREND_TOMBSTONE_ROW : STREAM_TOMBSTONE_ROW);
 
+/**
+ * `revive` is for an explicit owner save (Research "Save to Monitor" or
+ * "Capture"): it lifts a retention tombstone on the item and stores it again
+ * with a fresh discovery time. Collectors never pass it, so a feed or search
+ * provider that still lists a pruned row cannot bring it back.
+ */
 export async function persistCollectedItems(
   kind: StreamKind,
   incoming: Omit<StreamItem, "id" | "kind" | "status" | "discoveredAt">[],
+  options: { revive?: boolean } = {},
 ) {
   if (!incoming.length) return 0;
   const watches = kind === "mention" ? await db.watchTerms.toArray() : [];
@@ -136,7 +143,7 @@ export async function persistCollectedItems(
     return { item, key, id: await stableBootstrapId("stream-v2", key) };
   }));
   const now = Date.now();
-  const { added: fresh, refreshed } = await db.transaction("rw", db.streamItems, db.settings, async () => {
+  const { added: fresh, wrote } = await db.transaction("rw", db.streamItems, db.settings, async () => {
     // Rows removed by retention stay removed: a feed or search provider that
     // still lists them must not bring them back as new.
     const tombstoneRow = await db.settings.get(tombstoneRowFor(kind));
@@ -145,8 +152,12 @@ export async function persistCollectedItems(
     const seen = new Set(existing.map(keyOf));
     const added: StreamItem[] = [];
     const stillListed: string[] = [];
+    const revived: string[] = [];
     for (const { item, key, id } of prepared) {
-      if (tombstones[id]) { stillListed.push(id); continue; }
+      if (tombstones[id]) {
+        if (!options.revive) { stillListed.push(id); continue; }
+        revived.push(id);
+      }
       if (seen.has(key)) continue;
       seen.add(key);
       added.push({ ...item, id, kind, status: "active", discoveredAt: new Date(now).toISOString() });
@@ -156,20 +167,16 @@ export async function persistCollectedItems(
     // at most once a week so a refresh does not rewrite the synced row each time.
     const refreshBefore = new Date(now - STREAM_RETENTION.trendTombstoneSeenRefreshDays * DAY_MS).toISOString();
     const refresh = kind === "industry" ? stillListed.filter(id => tombstones[id] < refreshBefore) : [];
-    if (refresh.length) {
-      const listedAt = new Date(now).toISOString();
-      const merged = { ...tombstones };
-      for (const id of refresh) merged[id] = listedAt;
-      await db.settings.put({ ...(tombstoneRow ?? {}), id: TREND_TOMBSTONE_ROW, streamTombstones: merged } as UserSettings);
-    }
-    return { added, refreshed: refresh.length > 0 };
+    if (!refresh.length && !revived.length) return { added, wrote: false };
+    const listedAt = new Date(now).toISOString();
+    const merged = { ...tombstones };
+    for (const id of refresh) merged[id] = listedAt;
+    for (const id of revived) delete merged[id];
+    await db.settings.put({ ...(tombstoneRow ?? {}), id: tombstoneRowFor(kind), streamTombstones: merged } as UserSettings);
+    return { added, wrote: true };
   });
-  if (!fresh.length) {
-    if (refreshed) queueCloudPush();
-    return 0;
-  }
-  // The cloud-sync database hook already journals each added row.
-  queueCloudPush();
+  // The cloud-sync database hook already journals each added row and the tombstone row.
+  if (fresh.length || wrote) queueCloudPush();
   return fresh.length;
 }
 
