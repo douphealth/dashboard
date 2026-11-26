@@ -1,0 +1,339 @@
+// Pure review-priority model for Trends, Home and the morning email.
+// No Dexie or browser APIs: the server (morning briefing) uses it too.
+//
+// Priority is relevance-first. A story only earns the "high" band (>= 60)
+// when it matches one of the owner's tracked topics, a website niche, or a
+// verified identity. Recency and headline signals only order relevant stories.
+
+import { intelTokens, normalizeIntelText, relevanceTokens, stemToken } from "./intelligenceQuality";
+
+export const HIGH_PRIORITY = 60;
+
+/** Single-word topics that match far too many unrelated headlines on their own. */
+const GENERIC_TOPICS = new Set(
+  [
+    "pages",
+    "page",
+    "actions",
+    "action",
+    "workers",
+    "worker",
+    "security",
+    "update",
+    "updates",
+    "news",
+    "blog",
+    "release",
+    "releases",
+    "tools",
+    "tips",
+    "guide",
+    "general",
+    "announcements",
+  ].map(stemToken),
+);
+
+/** Website tags that describe how a site is run, not what it is about. */
+const OPERATIONAL_TAGS = new Set([
+  "wordpress",
+  "cloudflare",
+  "seo",
+  "seo-recovery",
+  "affiliate",
+  "apps",
+  "app-funnel",
+  "tool-funnel",
+  "content",
+  "product",
+  "trust",
+  "production",
+  "portfolio",
+  "verified-service",
+  "developer-tools",
+]);
+
+/** Niche words too broad to establish relevance on their own. */
+const NICHE_GENERIC = new Set(
+  [
+    "content",
+    "tool",
+    "tools",
+    "system",
+    "systems",
+    "business",
+    "personalized",
+    "optimization",
+    "research",
+    "rules",
+    "fees",
+    "documents",
+    "brands",
+    "routes",
+    "guide",
+    "home",
+    "care",
+    "ownership",
+    "health",
+    "products",
+    "service",
+    "services",
+    "living",
+    "published",
+    "cover",
+    "conditions",
+    "across",
+    "keep",
+    "working",
+    "without",
+    "against",
+    "limits",
+    "checker",
+    "growth",
+    "productivity",
+    "general",
+    "assisted",
+    "trip",
+    "allowances",
+    "country",
+    "travel",
+    "smart",
+    "devices",
+    "subscription",
+  ].map(stemToken),
+);
+
+type Sequence = { label: string; tokens: string[] };
+
+export type CompiledTopics = { readonly compiled: true; readonly list: Sequence[] };
+
+export interface NicheProfile {
+  websiteId: string;
+  name: string;
+  namePattern: RegExp | null;
+  hostTokens: string[];
+  phrases: Sequence[];
+  tokens: Map<string, string>;
+}
+
+export interface SiteMatch {
+  websiteId: string;
+  name: string;
+  score: number;
+  terms: string[];
+}
+
+export interface StoryScore {
+  score: number;
+  /** Topic + niche + identity relevance, 0-60. Zero means nothing the owner tracks matched. */
+  relevance: number;
+  topicHits: string[];
+  sites: SiteMatch[];
+}
+
+export interface ScorableStory {
+  title: string;
+  summary?: string;
+  aiSummary?: string;
+  publishedAt: string;
+  dateBasis?: string;
+}
+
+export function compileTopics(topics: readonly string[] | CompiledTopics = []): CompiledTopics {
+  if (!Array.isArray(topics)) return topics as CompiledTopics;
+  const seen = new Set<string>();
+  const list: Sequence[] = [];
+  for (const raw of topics) {
+    if (typeof raw !== "string") continue;
+    const tokens = relevanceTokens(raw);
+    if (!tokens.length || (tokens.length === 1 && GENERIC_TOPICS.has(tokens[0]))) continue;
+    const key = tokens.join(" ");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push({ label: normalizeIntelText(raw), tokens });
+  }
+  return { compiled: true, list };
+}
+
+function containsSequence(haystack: readonly string[], needle: readonly string[]): boolean {
+  if (!needle.length || needle.length > haystack.length) return false;
+  outer: for (let index = 0; index <= haystack.length - needle.length; index += 1) {
+    for (let offset = 0; offset < needle.length; offset += 1) {
+      if (haystack[index + offset] !== needle[offset]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+function segments(text: string): string[] {
+  return text
+    .split(/,|;|\/|&|\+|\band\b|\bor\b/i)
+    .map((part) => part.replace(/-/g, " ").trim())
+    .filter(Boolean);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+type WebsiteLike = {
+  id: string;
+  name?: string;
+  url?: string;
+  status?: string;
+  niche?: string;
+  category?: string;
+  tags?: string[];
+};
+
+/** Niche profiles from the owner's own website records (niche, category, subject tags). */
+export function buildNicheProfiles(websites: readonly WebsiteLike[] = []): NicheProfile[] {
+  const out: NicheProfile[] = [];
+  for (const site of websites) {
+    if (!site || !site.id || site.status === "archived") continue;
+    const tags = (Array.isArray(site.tags) ? site.tags : []).filter(
+      (tag) =>
+        typeof tag === "string" &&
+        !OPERATIONAL_TAGS.has(tag.toLowerCase()) &&
+        !/^priority-/i.test(tag),
+    );
+    const phrases: Sequence[] = [];
+    const seen = new Set<string>();
+    const tokens = new Map<string, string>();
+    for (const segment of [site.niche, site.category, ...tags].flatMap((value) =>
+      typeof value === "string" ? segments(value) : [],
+    )) {
+      const stems = relevanceTokens(segment);
+      const words = intelTokens(segment);
+      stems.forEach((stem, index) => {
+        if (stem.length >= 3 && !NICHE_GENERIC.has(stem) && !tokens.has(stem))
+          tokens.set(stem, words[index] ?? stem);
+      });
+      const distinctive =
+        stems.length === 1 && stems[0].length >= 8 && !NICHE_GENERIC.has(stems[0]);
+      if (stems.length < 2 && !distinctive) continue;
+      const key = stems.join(" ");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      phrases.push({ label: normalizeIntelText(segment), tokens: stems });
+    }
+    let host = "";
+    try {
+      host = site.url ? new URL(site.url).hostname.replace(/^www\./, "") : "";
+    } catch {
+      host = "";
+    }
+    const name = (site.name || "").trim();
+    out.push({
+      websiteId: site.id,
+      name: name || host,
+      namePattern:
+        name.length >= 4
+          ? new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRegExp(name)}($|[^\\p{L}\\p{N}])`, "u")
+          : null,
+      hostTokens: host.includes(".") ? intelTokens(host) : [],
+      phrases,
+      tokens,
+    });
+  }
+  return out;
+}
+
+type PreparedText = { raw: string; stems: string[]; plain: string[] };
+
+function prepare(text: string): PreparedText {
+  return { raw: text, stems: relevanceTokens(text), plain: intelTokens(text) };
+}
+
+/**
+ * A site matches when its name or host appears, a multi-word (or distinctive)
+ * niche phrase appears, or at least two distinct niche words appear.
+ */
+export function matchWebsites(
+  text: string | PreparedText,
+  profiles: readonly NicheProfile[],
+): SiteMatch[] {
+  if (!profiles.length) return [];
+  const prepared = typeof text === "string" ? prepare(text) : text;
+  const present = new Set(prepared.stems);
+  const matches: SiteMatch[] = [];
+  for (const profile of profiles) {
+    if (
+      (profile.namePattern && profile.namePattern.test(prepared.raw)) ||
+      (profile.hostTokens.length && containsSequence(prepared.plain, profile.hostTokens))
+    ) {
+      matches.push({
+        websiteId: profile.websiteId,
+        name: profile.name,
+        score: 45,
+        terms: [profile.name],
+      });
+      continue;
+    }
+    const phraseHits = profile.phrases.filter((phrase) =>
+      containsSequence(prepared.stems, phrase.tokens),
+    );
+    const tokenHits = [...profile.tokens.entries()].filter(([stem]) => present.has(stem));
+    if (!phraseHits.length && tokenHits.length < 2) continue;
+    const score = phraseHits.length
+      ? Math.min(45, 35 + 5 * (phraseHits.length - 1) + 2 * tokenHits.length)
+      : Math.min(45, 12 * tokenHits.length);
+    const terms = [
+      ...new Set([
+        ...phraseHits.map((phrase) => phrase.label),
+        ...tokenHits.map(([, word]) => word),
+      ]),
+    ].slice(0, 4);
+    matches.push({ websiteId: profile.websiteId, name: profile.name, score, terms });
+  }
+  return matches.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+}
+
+const SIGNAL =
+  /\b(launch(?:es|ed)?|acquisition|funding|outage|breach|update[sd]?|release[sd]?|ban(?:ned)?|lawsuit|price[sd]?)\b/i;
+
+export function scoreStory(
+  item: ScorableStory,
+  context: {
+    topics?: readonly string[] | CompiledTopics;
+    profiles?: readonly NicheProfile[];
+    extraRelevance?: number;
+  } = {},
+  now = Date.now(),
+): StoryScore {
+  const published = Date.parse(item.publishedAt);
+  const dated =
+    item.dateBasis !== "discovered" && Number.isFinite(published) && published <= now + 5 * 60_000;
+  const ageDays = dated ? Math.max(0, (now - published) / 86_400_000) : Infinity;
+  const recency = dated ? 20 * Math.pow(0.5, ageDays / 3) : 0;
+  const text = prepare(`${item.title} ${item.summary ?? ""} ${item.aiSummary ?? ""}`);
+  const topics = compileTopics(context.topics ?? []);
+  // Distinct topic phrases only, so repeated configurations cannot multiply relevance.
+  const topicHits = topics.list
+    .filter((topic) => containsSequence(text.stems, topic.tokens))
+    .map((topic) => topic.label);
+  const topicScore = topicHits.length ? Math.min(30, 22 + 8 * (topicHits.length - 1)) : 0;
+  const sites = matchWebsites(text, context.profiles ?? []);
+  const nicheScore = sites[0]?.score ?? 0;
+  const relevance = Math.min(
+    60,
+    topicScore + nicheScore + Math.max(0, context.extraRelevance ?? 0),
+  );
+  const signal = SIGNAL.test(item.title) ? 10 : 0;
+  let score = Math.round(10 + relevance + recency + signal);
+  // Recency and headline words alone never make a story high priority.
+  if (!relevance) score = Math.min(score, HIGH_PRIORITY - 1);
+  return { score: Math.max(0, Math.min(100, score)), relevance, topicHits, sites };
+}
+
+/** The time a story is placed at: publication when known, otherwise discovery. */
+export function effectiveStoryTime(item: {
+  publishedAt?: string;
+  discoveredAt?: string;
+  dateBasis?: string;
+}): number {
+  return Date.parse(
+    (item.dateBasis === "published" ? item.publishedAt : item.discoveredAt || item.publishedAt) ||
+      "",
+  );
+}
