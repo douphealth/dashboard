@@ -4,7 +4,7 @@ import { AlertTriangle, CalendarClock, Copy, ExternalLink, Lock, RefreshCw, Sear
 import { toast } from "sonner";
 import { useServerFn } from "@tanstack/react-start";
 import { getSocialPerformance } from "@/lib/growthData.functions";
-import { audienceSeries, growth, pctChange, sumPeriod, totalAudience, unifiedBrands, type PeriodValue, type SocialPerformance, type TopPost } from "@/lib/socialPerformance";
+import { RATE_MIN_REACH, audienceSeries, growth, pctChange, sortTopPosts, sumPeriod, totalAudience, unifiedBrands, type PeriodValue, type PublerAccount, type SocialPerformance, type TopPostSort } from "@/lib/socialPerformance";
 import { readOwnerPasscode } from "@/lib/ownerPasscode";
 import OwnerUnlock from "@/components/OwnerUnlock";
 import { Delta, Kpi, Segmented, Spark, chartTooltip, nf } from "./GrowthUI";
@@ -12,6 +12,8 @@ import { Delta, Kpi, Segmented, Spark, chartTooltip, nf } from "./GrowthUI";
 type Days = 7 | 28 | 90;
 const NET_LABEL: Record<string, string> = { instagram: "Instagram", facebook: "Facebook", tiktok: "TikTok", youtube: "YouTube", threads: "Threads", pinterest: "Pinterest", twitter: "X", linkedin: "LinkedIn", google: "Google Business" };
 const label = (n: string) => NET_LABEL[n] ?? NET_LABEL[n.split("_")[0]] ?? n;
+/** A failed queue read is "unknown"; a capped list is a lower bound ("100+"). */
+const queueText = (a: PublerAccount) => a.scheduled === null ? null : `${a.scheduled}${a.scheduledCapped ? "+" : ""}`;
 
 export default function SocialPerformanceDashboard() {
   const load = useServerFn(getSocialPerformance);
@@ -22,15 +24,16 @@ export default function SocialPerformanceDashboard() {
   const [err, setErr] = useState<string | null>(null);
   const [unlocked, setUnlocked] = useState(false);
   const [view, setView] = useState<"brands" | "analytics" | "posts" | "accounts">("brands");
-  const [postSort, setPostSort] = useState<"engagement" | "reach" | "views" | "newest">("engagement");
+  const [postSort, setPostSort] = useState<TopPostSort>("engagement");
   const [postWs, setPostWs] = useState("all");
   const [postQ, setPostQ] = useState("");
   const [acctSort, setAcctSort] = useState<"workspace" | "reach" | "engagement" | "queue">("workspace");
 
-  const run = useCallback(async () => {
+  // `force` (the Refresh button) bypasses the server's short cache; period changes stay cached.
+  const run = useCallback(async (force = false) => {
     if (!readOwnerPasscode()) { setUnlocked(false); return; }
     setUnlocked(true); setBusy(true); setErr(null);
-    try { setData(await load({ data: { days } })); } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
+    try { setData(await load({ data: force ? { days, force: true } : { days } })); } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
   }, [days, load]);
   useEffect(() => { void run(); }, [run]);
 
@@ -41,27 +44,30 @@ export default function SocialPerformanceDashboard() {
   const channelCount = brands.reduce((s, b) => s + b.channels.length, 0);
   const pub = data?.publerAccounts ?? [];
   const all = useMemo(() => (data ? unifiedBrands(data) : []), [data]);
-  const queued = pub.reduce((s, a) => s + a.scheduled, 0);
-  const idle = pub.filter((a) => !a.locked && a.scheduled === 0).length;
+  const queued = pub.reduce((s, a) => s + (a.scheduled ?? 0), 0);
+  const queueCapped = pub.some((a) => a.scheduledCapped);
+  const queueUnknown = pub.filter((a) => a.scheduled === null).length;
+  const idle = pub.filter((a) => !a.locked && a.scheduled === 0 && !a.scheduledCapped).length;
   const ins = data?.publerInsights ?? [];
   const pReach = sumPeriod(ins.map((i) => i.reach));
   const pEng = sumPeriod(ins.map((i) => i.engagement));
   const pViews = sumPeriod(ins.map((i) => i.videoViews));
   const pClicks = sumPeriod(ins.map((i) => i.linkClicks));
   const rate = (e: PeriodValue, r: PeriodValue) => (e.current !== null && r.current ? (e.current / r.current) * 100 : null);
-  const insightByWs = useMemo(() => new Map(ins.map((i) => [i.workspace.toLowerCase(), i])), [ins]);
   const posts = useMemo(() => {
     const q = postQ.trim().toLowerCase();
     const list = (data?.topPosts ?? []).filter((p) => (postWs === "all" || p.workspace === postWs) && (network === "all" || p.provider === network || p.provider.startsWith(network)) && (!q || `${p.text} ${p.accountName}`.toLowerCase().includes(q)));
-    const k = (p: TopPost) => (postSort === "newest" ? Date.parse(p.publishedAt) || 0 : (p[postSort] ?? -1));
-    return [...list].sort((a, b) => k(b) - k(a));
+    return sortTopPosts(list, postSort);
   }, [data, postSort, postWs, postQ, network]);
+  const workspaces = useMemo(() => [...new Set(pub.map((a) => a.workspace))].sort((a, b) => a.localeCompare(b)), [pub]);
   const accounts = useMemo(() => {
-    const k = (a: (typeof pub)[number]) => acctSort === "reach" ? a.stats?.reach ?? -1 : acctSort === "engagement" ? a.stats?.engagement ?? -1 : a.scheduled;
+    const k = (a: (typeof pub)[number]) => acctSort === "reach" ? a.stats?.reach ?? -1 : acctSort === "engagement" ? a.stats?.engagement ?? -1 : a.scheduled ?? -1;
     return [...pub].sort((a, b) => acctSort === "workspace" ? a.workspace.localeCompare(b.workspace) || a.provider.localeCompare(b.provider) : k(b) - k(a));
   }, [pub, acctSort]);
   const copy = (url: string) => void navigator.clipboard.writeText(url).then(() => toast.success("Link copied"), () => toast.error("Could not copy"));
-  const igReach = brands.flatMap((b) => b.channels).filter((c) => c.network === "instagram").reduce((s, c) => s + c.reach.reduce((x, p) => x + p.value, 0), 0);
+  const igChannels = brands.flatMap((b) => b.channels).filter((c) => c.network === "instagram");
+  const igReachFailed = igChannels.filter((c) => c.reachError).length;
+  const igReach = igChannels.filter((c) => !c.reachError).reduce((s, c) => s + c.reach.reduce((x, p) => x + p.value, 0), 0);
 
   const header = (
     <div>
@@ -69,7 +75,7 @@ export default function SocialPerformanceDashboard() {
       <p className="text-xs text-muted-foreground">Follower growth from Metricool; reach, engagement, top posts and post queue from Publer.</p>
     </div>
   );
-  if (!unlocked) return <section className="space-y-3">{header}<OwnerUnlock onUnlocked={run} /></section>;
+  if (!unlocked) return <section className="space-y-3">{header}<OwnerUnlock onUnlocked={() => void run()} /></section>;
 
   return (
     <section className="space-y-4">
@@ -82,7 +88,7 @@ export default function SocialPerformanceDashboard() {
             <option value="all">All networks</option>
             {networks.map((n) => <option key={n} value={n}>{label(n)}</option>)}
           </select>
-          <button type="button" className="btn-secondary" onClick={run} disabled={busy}><RefreshCw size={14} className={busy ? "animate-spin" : ""} />Refresh</button>
+          <button type="button" className="btn-secondary" onClick={() => void run(true)} disabled={busy}><RefreshCw size={14} className={busy ? "animate-spin" : ""} />Refresh</button>
         </div>
       </div>
 
@@ -94,14 +100,14 @@ export default function SocialPerformanceDashboard() {
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Kpi label="Total followers" value={nf.format(tot.latest)} hint={`${channelCount} tracked channels`} delta={tot.measured ? <span className={`text-xs font-semibold tabular-nums ${tot.change >= 0 ? "text-success" : "text-destructive"}`}>{tot.change >= 0 ? "+" : ""}{nf.format(tot.change)}</span> : <span className="text-xs text-muted-foreground">Change not measured</span>} />
-        <Kpi label="Instagram reach" value={nf.format(igReach)} accent="info" hint={`sum over ${days} days`} />
-        <Kpi label="Posts queued" value={String(queued)} accent="success" hint="scheduled in Publer" />
-        <Kpi label="Accounts with empty queue" value={String(idle)} accent="warning" hint={`of ${pub.length} Publer accounts`} />
+        <Kpi label="Instagram reach" value={igChannels.length && igReachFailed === igChannels.length ? "—" : nf.format(igReach)} accent="info" hint={igReachFailed ? `${igReachFailed} of ${igChannels.length} Instagram channels unavailable` : `sum over ${days} days`} />
+        <Kpi label="Posts queued" value={`${queued}${queueCapped ? "+" : ""}`} accent="success" hint={queueUnknown ? `queue unknown for ${queueUnknown} accounts (Publer error)` : "scheduled in Publer"} />
+        <Kpi label="Accounts with empty queue" value={String(idle)} accent="warning" hint={`of ${pub.length - queueUnknown} Publer accounts with a known queue`} />
       </div>
 
       {ins.length > 0 && (
         <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
-          <Kpi label="Post reach" value={pReach.current === null ? "—" : nf.format(pReach.current)} accent="info" hint={`Publer · ${days} days vs previous ${days}`} delta={<Delta pct={pctChange(pReach)} />} />
+          <Kpi label="Post reach" value={pReach.current === null ? "—" : nf.format(pReach.current)} accent="info" hint={`Publer · ${network === "all" ? "" : "all networks · "}${days} days vs previous ${days}`} delta={<Delta pct={pctChange(pReach)} />} />
           <Kpi label="Engagements" value={pEng.current === null ? "—" : nf.format(pEng.current)} accent="success" hint="reactions, comments, shares, clicks" delta={<Delta pct={pctChange(pEng)} />} />
           <Kpi label="Engagement rate" value={rate(pEng, pReach) === null ? "—" : `${rate(pEng, pReach)!.toFixed(2)}%`} hint="engagements per 100 people reached" delta={<Delta pct={pReach.previous && pEng.previous !== null && rate(pEng, pReach) !== null ? ((rate(pEng, pReach)! - (pEng.previous / pReach.previous) * 100) / ((pEng.previous / pReach.previous) * 100 || 1)) * 100 : null} />} />
           <Kpi label="Video views" value={pViews.current === null ? "—" : nf.format(pViews.current)} hint="3-second plays" delta={<Delta pct={pctChange(pViews)} />} />
@@ -114,8 +120,10 @@ export default function SocialPerformanceDashboard() {
           {all.map((u) => {
             const chans = u.brand?.channels ?? [];
             const fol = chans.reduce((s, c) => s + (growth(c.followers).latest ?? 0), 0);
-            const q = u.accounts.reduce((s, a) => s + a.scheduled, 0);
-            const empty = u.accounts.filter((a) => !a.locked && !a.scheduled).length;
+            const q = u.accounts.reduce((s, a) => s + (a.scheduled ?? 0), 0);
+            const qCapped = u.accounts.some((a) => a.scheduledCapped);
+            const qUnknown = u.accounts.filter((a) => a.scheduled === null).length;
+            const empty = u.accounts.filter((a) => !a.locked && a.scheduled === 0 && !a.scheduledCapped).length;
             const locked = u.accounts.filter((a) => a.locked).length;
             const nets = [...new Set([...chans.map((c) => c.network), ...u.accounts.map((a) => a.provider)])];
             return (
@@ -131,12 +139,14 @@ export default function SocialPerformanceDashboard() {
                 </div>
                 <div className="grid grid-cols-3 gap-2 text-center">
                   <div className="rounded-lg bg-muted/30 p-2"><div className="text-sm font-bold tabular-nums">{u.brand ? nf.format(fol) : "—"}</div><div className="text-[10px] text-muted-foreground">followers</div></div>
-                  <div className="rounded-lg bg-muted/30 p-2"><div className="text-sm font-bold tabular-nums text-success">{q}</div><div className="text-[10px] text-muted-foreground">queued</div></div>
-                  <div className="rounded-lg bg-muted/30 p-2"><div className={`text-sm font-bold tabular-nums ${empty ? "text-warning" : ""}`}>{empty}</div><div className="text-[10px] text-muted-foreground">empty queues</div></div>
+                  <div className="rounded-lg bg-muted/30 p-2"><div className="text-sm font-bold tabular-nums text-success">{qUnknown && qUnknown === u.accounts.length ? "—" : `${q}${qCapped ? "+" : ""}`}</div><div className="text-[10px] text-muted-foreground">{qUnknown ? `queued · ${qUnknown} unknown` : "queued"}</div></div>
+                  <div className="rounded-lg bg-muted/30 p-2"><div className={`text-sm font-bold tabular-nums ${empty ? "text-warning" : ""}`}>{qUnknown && qUnknown === u.accounts.length ? "—" : empty}</div><div className="text-[10px] text-muted-foreground">empty queues</div></div>
                 </div>
                 {(() => {
-                  const wi = insightByWs.get(u.label.toLowerCase());
-                  if (!wi || wi.reach.current === null) return null;
+                  // Insights are attached by normalized workspace name; a brand may span several workspaces.
+                  if (!u.insights.length) return null;
+                  const wi = { reach: sumPeriod(u.insights.map((i) => i.reach)), engagement: sumPeriod(u.insights.map((i) => i.engagement)) };
+                  if (wi.reach.current === null) return null;
                   return (
                     <div className="grid grid-cols-2 gap-2 text-center">
                       <div className="rounded-lg bg-muted/30 p-2"><div className="flex items-center justify-center gap-1 text-sm font-bold tabular-nums">{nf.format(wi.reach.current)}<Delta pct={pctChange(wi.reach)} /></div><div className="text-[10px] text-muted-foreground">reach · {days}d</div></div>
@@ -181,7 +191,7 @@ export default function SocialPerformanceDashboard() {
                     const g = growth(c.followers);
                     return (
                       <div key={c.network} className="grid grid-cols-[92px_1fr_auto] items-center gap-3 rounded-lg bg-muted/30 px-2.5 py-1.5">
-                        <div className="min-w-0"><div className="text-xs font-semibold">{label(c.network)}</div><div className="truncate text-[10px] text-muted-foreground">{c.error ?? c.handle ?? ""}</div></div>
+                        <div className="min-w-0"><div className="text-xs font-semibold">{label(c.network)}</div><div className="truncate text-[10px] text-muted-foreground" title={c.reachError ?? undefined}>{c.error ?? c.handle ?? ""}{c.reachError ? " · reach unavailable" : ""}</div></div>
                         <Spark values={c.followers.map((p) => p.value)} className={g.change && g.change < 0 ? "text-destructive" : "text-primary"} />
                         <div className="text-right"><div className="text-sm font-bold tabular-nums">{g.latest === null ? "—" : nf.format(g.latest)}</div><Delta pct={g.pct} /></div>
                       </div>
@@ -202,11 +212,11 @@ export default function SocialPerformanceDashboard() {
             </label>
             <select className="rounded-lg border border-border bg-background px-2 py-1.5 text-xs" value={postWs} onChange={(e) => setPostWs(e.target.value)} aria-label="Workspace">
               <option value="all">All workspaces</option>
-              {[...new Set((data?.topPosts ?? []).map((p) => p.workspace))].map((w) => <option key={w} value={w}>{w}</option>)}
+              {workspaces.map((w) => <option key={w} value={w}>{w}</option>)}
             </select>
-            <Segmented value={postSort} onChange={setPostSort} options={[{ value: "engagement", label: "Engagement" }, { value: "reach", label: "Reach" }, { value: "views", label: "Views" }, { value: "newest", label: "Newest" }]} />
+            <Segmented value={postSort} onChange={setPostSort} options={[{ value: "engagement", label: "Engagement" }, { value: "rate", label: "Best rate" }, { value: "reach", label: "Reach" }, { value: "views", label: "Views" }, { value: "newest", label: "Newest" }]} />
           </div>
-          <p className="text-[11px] text-muted-foreground">Posts published in the last {days} days, measured by Publer. Showing the {data?.topPosts?.length ?? 0} strongest across all accounts.</p>
+          <p className="text-[11px] text-muted-foreground">Posts published in the last {days} days, measured by Publer (up to 3 pages per account). Per account: its 10 most engaged, 5 highest-reach, 5 most-viewed and 5 newest posts{postSort === "rate" ? `; Best rate ranks engagements per person reached for posts with at least ${RATE_MIN_REACH} reach` : ""}.</p>
           <div className="grid gap-2">
             {posts.map((p, i) => (
               <div key={p.id} className="card-glass flex flex-col gap-2 p-3 sm:flex-row sm:items-start">
@@ -221,6 +231,7 @@ export default function SocialPerformanceDashboard() {
                     {([["Engage", p.engagement], ["Reach", p.reach], ["Views", p.views], ["Likes", p.likes], ["Comments", p.comments], ["Shares", p.shares]] as const).map(([k, v]) => (
                       <div key={k} className="rounded-lg bg-muted/30 py-1"><div className="text-xs font-bold tabular-nums">{v === null ? "—" : nf.format(v)}</div><div className="text-muted-foreground">{k}</div></div>
                     ))}
+                    {p.engagementRate != null && <div className="rounded-lg bg-muted/30 py-1"><div className="text-xs font-bold tabular-nums">{(p.engagementRate * 100).toFixed(1)}%</div><div className="text-muted-foreground">Rate</div></div>}
                   </div>
                 </div>
                 {p.link && (
@@ -259,9 +270,9 @@ export default function SocialPerformanceDashboard() {
                   <td>{label(a.provider)}</td>
                   <td className="text-muted-foreground">{a.workspace}</td>
                   <td className="tabular-nums">{a.stats ? a.stats.posts : "—"}</td>
-                  <td className="tabular-nums">{a.stats?.reach == null ? "—" : nf.format(a.stats.reach)}</td>
-                  <td className="tabular-nums">{a.stats?.engagement == null ? "—" : nf.format(a.stats.engagement)}</td>
-                  <td>{a.scheduled ? <span className="font-semibold text-success">{a.scheduled} queued</span> : <span className="text-warning">empty</span>}</td>
+                  <td className="tabular-nums" title={a.stats?.partial ? `Summed from the first ${a.stats.measuredPosts} of ${a.stats.posts} posts` : undefined}>{a.stats?.reach == null ? "—" : nf.format(a.stats.reach)}{a.stats?.partial && <span className="block text-[10px] text-muted-foreground">first {a.stats.measuredPosts} of {a.stats.posts} posts</span>}</td>
+                  <td className="tabular-nums" title={a.stats?.partial ? `Summed from the first ${a.stats.measuredPosts} of ${a.stats.posts} posts` : undefined}>{a.stats?.engagement == null ? "—" : nf.format(a.stats.engagement)}</td>
+                  <td>{queueText(a) === null ? <span className="text-muted-foreground" title="Publer's scheduled-posts call failed">unknown</span> : a.scheduled ? <span className="font-semibold text-success">{queueText(a)} queued</span> : a.scheduledCapped ? <span className="text-muted-foreground" title="Publer's list was capped at 100 posts">not in first 100</span> : <span className="text-warning">empty</span>}</td>
                   <td className="tabular-nums">{a.nextPost ? <span className="inline-flex items-center gap-1"><CalendarClock size={12} />{new Date(a.nextPost).toLocaleString()}</span> : "—"}</td>
                   <td className="pr-4 text-muted-foreground tabular-nums">{a.lastSync ? new Date(a.lastSync).toLocaleDateString() : "—"}</td>
                 </tr>

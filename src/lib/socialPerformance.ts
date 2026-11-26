@@ -1,12 +1,28 @@
 /** Browser-safe types + helpers for the social dashboard. */
 export type SeriesPoint = { date: string; value: number };
-export type SocialChannel = { network: string; handle: string | null; followers: SeriesPoint[]; reach: SeriesPoint[]; error: string | null };
+export type SocialChannel = {
+  network: string; handle: string | null; followers: SeriesPoint[]; reach: SeriesPoint[]; error: string | null;
+  /** Set when the reach series could not be read; an empty `reach` is then unknown, not zero. */
+  reachError?: string | null;
+};
 export type SocialBrand = { id: string; label: string; url: string | null; picture: string | null; channels: SocialChannel[] };
 export type PublerAccount = {
   id: string; workspace: string; provider: string; type: string; name: string; picture: string | null;
-  locked: boolean; lastSync: string | null; scheduled: number; nextPost: string | null;
+  locked: boolean; lastSync: string | null;
+  /** Posts queued in Publer; null = the scheduled-posts call failed, so the queue is unknown (never "empty"). */
+  scheduled: number | null; nextPost: string | null;
+  /** True when Publer returned a full 100-post page, so the queue may hold more ("100+"). */
+  scheduledCapped?: boolean;
   /** Published in the selected period, as Publer reports it; null = insights unavailable for this account. */
-  stats?: { posts: number; reach: number | null; engagement: number | null; views: number | null } | null;
+  stats?: PublerAccountStats | null;
+};
+/**
+ * `posts` is Publer's total for the period; reach/engagement/views are summed over the
+ * `measuredPosts` that were fetched. `partial` = fewer posts measured than published.
+ */
+export type PublerAccountStats = {
+  posts: number; reach: number | null; engagement: number | null; views: number | null;
+  measuredPosts?: number; partial?: boolean;
 };
 /** One measured value with the equal-length previous period (null = Publer did not report it). */
 export type PeriodValue = { current: number | null; previous: number | null };
@@ -17,6 +33,10 @@ export type TopPost = {
   id: string; workspace: string; accountId: string; accountName: string; provider: string; link: string | null; text: string;
   publishedAt: string; type: string; reach: number | null; engagement: number | null; likes: number | null; comments: number | null;
   shares: number | null; views: number | null; clicks: number | null;
+  /** Impressions are a different measurement from reach and are never summed into it. */
+  impressions?: number | null;
+  /** engagement / reach, when reach > 0. */
+  engagementRate?: number | null;
 };
 export type SocialPerformance = {
   generatedAt: string; days: number; brands: SocialBrand[]; publerAccounts: PublerAccount[]; errors: string[];
@@ -31,9 +51,29 @@ export function postMetrics(a: Record<string, Metric> | undefined) {
   const saves = mv(a?.saves ?? a?.saved), clicks = mv(a?.post_clicks);
   const parts = [likes, comments, shares, saves, clicks].filter((x): x is number => x !== null);
   return {
-    reach: mv(a?.reach ?? a?.impressions), views: mv(a?.video_views ?? a?.views), likes, comments, shares,
+    reach: mv(a?.reach), impressions: mv(a?.impressions), views: mv(a?.video_views ?? a?.views), likes, comments, shares,
     clicks: mv(a?.link_clicks), engagement: parts.length ? parts.reduce((x, y) => x + y, 0) : null,
   };
+}
+
+export type TopPostSort = "engagement" | "reach" | "views" | "newest" | "rate";
+/** Below this reach an engagement rate is small-sample noise and is not ranked. */
+export const RATE_MIN_REACH = 100;
+export function sortTopPosts(posts: TopPost[], sort: TopPostSort): TopPost[] {
+  const list = sort === "rate" ? posts.filter((p) => (p.reach ?? 0) >= RATE_MIN_REACH && typeof p.engagementRate === "number") : posts;
+  const key = (p: TopPost) => sort === "newest" ? Date.parse(p.publishedAt) || 0 : sort === "rate" ? (p.engagementRate as number) : (p[sort] ?? -1);
+  return [...list].sort((a, b) => key(b) - key(a));
+}
+
+/**
+ * Per-account selection so one big account cannot take every slot and each sort
+ * has real candidates: top 10 by engagement, top 5 by reach, top 5 by views, 5 newest.
+ */
+export function selectAccountTopPosts(posts: TopPost[]): TopPost[] {
+  const picked = new Map<string, TopPost>();
+  const take = (sort: TopPostSort, n: number) => sortTopPosts(posts, sort).slice(0, n).forEach((p) => picked.set(p.id, p));
+  take("engagement", 10); take("reach", 5); take("views", 5); take("newest", 5);
+  return [...picked.values()];
 }
 
 /** Sum a chart series' values, or take the last reading for cumulative charts (followers). Null when nothing was reported. */
@@ -91,10 +131,16 @@ export function totalAudience(brands: SocialBrand[]) {
   return { latest, change, measured };
 }
 
-/** Sum all followers per day (carrying forward each channel's last value so gaps don't dip the line). */
+/**
+ * Sum all followers per day (carrying forward each channel's last value so gaps don't dip the line).
+ * The series starts on the first date every channel has a reading, so a channel whose data begins
+ * mid-period is not added as a one-day spike. Channels without follower data are left out.
+ */
 export function audienceSeries(brands: SocialBrand[], network = "all") {
-  const chans = brands.flatMap((b) => b.channels).filter((c) => network === "all" || c.network === network);
-  const dates = [...new Set(chans.flatMap((c) => c.followers.map((p) => p.date)))].sort();
+  const chans = brands.flatMap((b) => b.channels).filter((c) => (network === "all" || c.network === network) && c.followers.length)
+    .map((c) => ({ ...c, followers: [...c.followers].sort((x, y) => x.date.localeCompare(y.date)) }));
+  const start = chans.reduce((latest, c) => (c.followers[0].date > latest ? c.followers[0].date : latest), "");
+  const dates = [...new Set(chans.flatMap((c) => c.followers.map((p) => p.date)))].filter((d) => d >= start).sort();
   return dates.map((date) => {
     let v = 0;
     for (const c of chans) { let last: number | null = null; for (const p of c.followers) { if (p.date > date) break; last = p.value; } v += last ?? 0; }
@@ -103,20 +149,22 @@ export function audienceSeries(brands: SocialBrand[], network = "all") {
 }
 
 /** One row per brand: Metricool brands plus every Publer workspace, matched by normalized name. */
-export type UnifiedBrand = { key: string; label: string; brand: SocialBrand | null; accounts: PublerAccount[] };
-const norm = (s: string) => s.toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\.(com|net|org|io|co)(\/.*)?$/, "").replace(/[^a-z0-9]/g, "");
-export function unifiedBrands(data: Pick<SocialPerformance, "brands" | "publerAccounts">): UnifiedBrand[] {
+export type UnifiedBrand = { key: string; label: string; brand: SocialBrand | null; accounts: PublerAccount[]; insights: PublerWorkspaceInsight[] };
+export const norm = (s: string) => s.toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\.(com|net|org|io|co)(\/.*)?$/, "").replace(/[^a-z0-9]/g, "");
+export function unifiedBrands(data: Pick<SocialPerformance, "brands" | "publerAccounts" | "publerInsights">): UnifiedBrand[] {
   const out = new Map<string, UnifiedBrand>();
   for (const b of data.brands) {
     const k = norm(b.url ?? "") || norm(b.label);
-    out.set(k, { key: k, label: b.label, brand: b, accounts: [] });
+    out.set(k, { key: k, label: b.label, brand: b, accounts: [], insights: [] });
     if (norm(b.label) !== k) out.set(norm(b.label), out.get(k)!);
   }
   for (const a of data.publerAccounts) {
     const k = norm(a.workspace);
     let u = out.get(k);
-    if (!u) { u = { key: k, label: a.workspace, brand: null, accounts: [] }; out.set(k, u); }
+    if (!u) { u = { key: k, label: a.workspace, brand: null, accounts: [], insights: [] }; out.set(k, u); }
     u.accounts.push(a);
   }
+  // Insights belong to the brand row matched by the same normalized workspace name.
+  for (const i of data.publerInsights ?? []) out.get(norm(i.workspace))?.insights.push(i);
   return [...new Set(out.values())].sort((x, y) => Number(!!y.brand) - Number(!!x.brand) || x.label.localeCompare(y.label));
 }

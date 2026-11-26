@@ -32,12 +32,12 @@ describe("social growth", () => {
   it("measures change between first and latest reading", () => {
     expect(growth([{ date: "1", value: 100 }, { date: "2", value: 110 }])).toEqual({ latest: 110, change: 10, pct: 10 });
   });
-  it("carries forward channel values so gaps don't dip the total", () => {
+  it("carries forward channel values so gaps don't dip the total (from the day every channel has data)", () => {
     const s = audienceSeries([{ id: "1", label: "x", url: null, picture: null, channels: [
       { network: "a", handle: null, reach: [], error: null, followers: [{ date: "01", value: 10 }, { date: "03", value: 12 }] },
       { network: "b", handle: null, reach: [], error: null, followers: [{ date: "02", value: 5 }] },
     ] }]);
-    expect(s).toEqual([{ date: "01", value: 10 }, { date: "02", value: 15 }, { date: "03", value: 17 }]);
+    expect(s).toEqual([{ date: "02", value: 15 }, { date: "03", value: 17 }]);
   });
 });
 
