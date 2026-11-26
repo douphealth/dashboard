@@ -315,7 +315,8 @@ async function collectMentionsOnce(_useAi: boolean, options: { staleOnly?: boole
   for (const term of terms) for (const story of stories) {
     if (isOwnedDomainCoverage(term, story, ownedHosts) || isMutedCoverage(story, term.mutedHosts)) continue;
     const identity = verifyMentionAgainstText(term, `${story.title} ${story.summary || ""}`, story.sourceUrl);
-    if (!identity) continue;
+    // Niche feeds are full of descriptive Title Case headlines; unverified spaced names stay out.
+    if (!identity || identity.confidence === "low") continue;
     payload.push({ title: story.title, url: story.url, source: story.source, sourceUrl: story.sourceUrl,
       sourceId: term.id, matchedTerm: term.term, summary: story.summary, publishedAt: story.publishedAt,
       dateBasis: "published", score: localScore(story), verification: identity.verification,
