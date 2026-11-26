@@ -705,6 +705,12 @@ export interface AudienceAccount {
   lastAction?: string;
   lastError?: string;
   lastSuccessAt?: string;
+  /**
+   * When the profile URL was last changed to a different URL or handle (not indexed). Readings
+   * captured earlier are kept but not shown for this profile unless a later reading proves the
+   * new URL is the same provider account.
+   */
+  identityChangedAt?: string;
 }
 
 export interface AudienceReading {

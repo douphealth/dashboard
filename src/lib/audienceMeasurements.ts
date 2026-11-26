@@ -1,27 +1,78 @@
 import type { AudienceAccount, AudienceReading } from "./db";
 import { isRecentIso, isTrustedAudienceReading } from "./intelligenceQuality";
 
-/** A series cannot join different providers, accounts or metric definitions. */
-export function comparableAudienceReadings(left: AudienceReading, right: AudienceReading): boolean {
-  const sameIdentity = left.providerAccountId || right.providerAccountId
+/** The same provider account, or — when neither reading has an account id — the same verified handle. */
+export function sameAudienceIdentity(
+  left: Pick<AudienceReading, "providerAccountId" | "verifiedHandle">,
+  right: Pick<AudienceReading, "providerAccountId" | "verifiedHandle">,
+): boolean {
+  return left.providerAccountId || right.providerAccountId
     ? Boolean(left.providerAccountId && right.providerAccountId && left.providerAccountId === right.providerAccountId)
     : Boolean(left.verifiedHandle && right.verifiedHandle &&
         left.verifiedHandle.toLowerCase() === right.verifiedHandle.toLowerCase());
+}
+
+/** A series cannot join different providers, accounts or metric definitions. */
+export function comparableAudienceReadings(left: AudienceReading, right: AudienceReading): boolean {
   return Boolean(
     isTrustedAudienceReading(left) && isTrustedAudienceReading(right) &&
-    left.accountId === right.accountId && sameIdentity &&
+    left.accountId === right.accountId && sameAudienceIdentity(left, right) &&
     left.method === right.method && left.provider === right.provider &&
     left.metricSemantics && left.metricSemantics === right.metricSemantics &&
     Boolean(left.approximate) === Boolean(right.approximate),
   );
 }
 
+/**
+ * The URL fields to save when a profile's URL is edited. A different URL or handle records
+ * `identityChangedAt`: readings of the previous URL are kept, but set aside (see
+ * readingsForCurrentIdentity) so the old account's count, change and trend are never shown
+ * under the new URL. The previous status is cleared for the same reason.
+ */
+export function profileUrlChange(
+  account: Pick<AudienceAccount, "url" | "handle">,
+  next: { url: string; handle: string },
+  changedAt = new Date().toISOString(),
+): Partial<AudienceAccount> {
+  if (next.url === account.url && next.handle === account.handle) return {};
+  return {
+    url: next.url,
+    handle: next.handle,
+    identityChangedAt: changedAt,
+    lastStatus: undefined,
+    lastCheckedAt: undefined,
+    lastSuccessAt: undefined,
+    lastError: undefined,
+    lastAction: undefined,
+    lastEvidence: undefined,
+  };
+}
+
+/**
+ * Readings that belong to the profile's current URL. After a URL edit, a reading captured before
+ * `identityChangedAt` counts again only once a trusted reading captured after it shows the same
+ * provider identity (the new URL was the same account); until then it is set aside.
+ */
+export function readingsForCurrentIdentity<T extends AudienceReading>(
+  readings: T[],
+  account: { identityChangedAt?: unknown },
+): T[] {
+  const boundary = typeof account.identityChangedAt === "string" ? Date.parse(account.identityChangedAt) : NaN;
+  if (!Number.isFinite(boundary)) return readings;
+  const since = (reading: AudienceReading) => Date.parse(reading.capturedAt) >= boundary;
+  const anchors = readings.filter(reading => since(reading) && isTrustedAudienceReading(reading));
+  return readings.filter(reading => since(reading) || anchors.some(anchor => sameAudienceIdentity(reading, anchor)));
+}
+
 export function audienceMeasurementSummary(
   readings: AudienceReading[],
-  account: Pick<AudienceAccount, "lastStatus">,
+  account: Pick<AudienceAccount, "lastStatus" | "identityChangedAt">,
   now = Date.now(),
 ) {
-  const valid = readings
+  const ownReadings = readingsForCurrentIdentity(readings, account);
+  // Trusted readings of a previous URL's account, kept in history but not shown for this URL.
+  const setAside = readings.filter(isTrustedAudienceReading).length - ownReadings.filter(isTrustedAudienceReading).length;
+  const valid = ownReadings
     .filter(reading => isTrustedAudienceReading(reading) &&
       Number.isFinite(Date.parse(reading.capturedAt)) && Date.parse(reading.capturedAt) <= now + 5 * 60_000)
     .sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt));
@@ -39,7 +90,7 @@ export function audienceMeasurementSummary(
   const delta = latest && previous && latest.metricSemantics === "exact"
     ? (latest.followers as number) - (previous.followers as number)
     : null;
-  return { latest, series, previous, current, delta, windowDays, roundedDelta: roundedAudienceDelta(latest, previous) };
+  return { latest, series, previous, current, delta, windowDays, roundedDelta: roundedAudienceDelta(latest, previous), setAside };
 }
 
 const MIN_GROWTH_WINDOW_MS = 20 * 3_600_000;

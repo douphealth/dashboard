@@ -19,7 +19,7 @@ export const BRIEFING_RETRY_HOURS = 5;
 export const BRIEFING_MAX_ATTEMPTS_PER_DAY = 6;
 
 import { canonicalWebUrl, isTrustedAudienceReading } from "../intelligenceQuality";
-import { comparableAudienceReadings, roundingUnit } from "../audienceMeasurements";
+import { comparableAudienceReadings, readingsForCurrentIdentity, roundingUnit } from "../audienceMeasurements";
 import type { AudienceReading } from "../db";
 import { buildNicheProfiles, compileTopics, effectiveStoryTime, HIGH_PRIORITY, mentionIdentityRelevance, scoreStory } from "../intelligenceScore";
 
@@ -659,7 +659,8 @@ export function audienceWeek(accounts: Rec[], readings: Rec[], nowMs: number) {
   const seen = new Set<string>();
   const moves: { label: string; delta: number; approximate: boolean }[] = [];
   for (const account of accounts) {
-    const series = (byAccount.get(str(account.id)) || []).sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt));
+    // After a profile URL edit, the previous account's readings are not this profile's growth.
+    const series = readingsForCurrentIdentity(byAccount.get(str(account.id)) || [], account).sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt));
     const latest = series.at(-1);
     if (!latest) continue;
     const latestAt = Date.parse(latest.capturedAt);
