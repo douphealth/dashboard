@@ -18,6 +18,9 @@ export const BRIEFING_APP_URL = "https://mission-control-21072026.pages.dev";
 export const BRIEFING_RETRY_HOURS = 5;
 export const BRIEFING_MAX_ATTEMPTS_PER_DAY = 6;
 
+import { canonicalWebUrl } from "../intelligenceQuality";
+import { buildNicheProfiles, compileTopics, effectiveStoryTime, HIGH_PRIORITY, scoreStory } from "../intelligenceScore";
+
 type Rec = Record<string, unknown>;
 
 export interface BriefingSource {
@@ -30,6 +33,8 @@ export interface BriefingSource {
   websites: Rec[];
   seoIssues: Rec[];
   streamItems: Rec[];
+  /** Trend sources, so the server can score stories against the owner's topics. */
+  feedSources?: Rec[];
 }
 
 export interface BriefingCalendarEvent {
@@ -201,7 +206,7 @@ export function briefingDue(
 // ─── Backup → source ─────────────────────────────────────────────────────────
 
 const TABLES: (keyof BriefingSource)[] = [
-  "tasks", "payments", "reminders", "habits", "decisions", "validations", "websites", "seoIssues", "streamItems",
+  "tasks", "payments", "reminders", "habits", "decisions", "validations", "websites", "seoIssues", "streamItems", "feedSources",
 ];
 
 /** Turn merged Drive backup records (`table::id` → record) into briefing rows. */
@@ -212,7 +217,7 @@ export function sourceFromBackupRecords(
   for (const [key, record] of Object.entries(records)) {
     if (!record || record.deleted || !record.data) continue;
     const table = key.slice(0, key.indexOf("::")) as keyof BriefingSource;
-    if (TABLES.includes(table)) source[table].push(record.data);
+    if (TABLES.includes(table)) source[table]?.push(record.data);
   }
   return source;
 }
@@ -261,7 +266,11 @@ function relativeDue(due: string, today: string) {
 
 export function buildMorningBriefing(
   source: BriefingSource,
-  opts: { now: Date; timeZone: string; calendar?: BriefingCalendarEvent[] | null; calendarTomorrow?: BriefingCalendarEvent[] | null; dataAsOf?: string },
+  opts: {
+    now: Date; timeZone: string; calendar?: BriefingCalendarEvent[] | null; calendarTomorrow?: BriefingCalendarEvent[] | null; dataAsOf?: string;
+    /** Transient stories read from saved feeds at send time; never written back. */
+    extraNews?: Rec[];
+  },
 ): MorningBriefing {
   const local = zonedParts(opts.now, opts.timeZone);
   const tz = local.timeZone;
@@ -442,13 +451,59 @@ export function buildMorningBriefing(
   if (blocked.length) watch.push({ label: `${blocked.length} task${blocked.length === 1 ? "" : "s"} blocked`,
     detail: blocked.slice(0, 2).map((t) => str(t.title)).join(" · ").slice(0, 200), tone: "amber" });
 
-  const freshCutoff = opts.now.getTime() - 36 * 3_600_000;
-  const news = source.streamItems
-    .filter((n) => !n.read && str(n.title) && safeUrl(n.url) && (num(n.score) ?? 0) >= 60 &&
-      Date.parse(str(n.publishedAt) || str(n.discoveredAt)) >= freshCutoff && str(n.status) !== "dismissed")
-    .sort((a, b) => (num(b.score) ?? 0) - (num(a.score) ?? 0))
+  // Worth reading: only stories the owner has not archived or dismissed, fresh
+  // by publication (or discovery when undated), and relevant to tracked topics,
+  // website niches or a verified identity. Priority is recomputed now; the score
+  // stored at collection time was recency-driven and may predate archiving.
+  const nowMs = opts.now.getTime();
+  const freshCutoff = nowMs - 36 * 3_600_000;
+  const topics = compileTopics((source.feedSources || [])
+    .filter((f) => f.enabled !== false && Array.isArray(f.topics))
+    .flatMap((f) => (f.topics as unknown[]).filter((t): t is string => typeof t === "string")));
+  const profiles = buildNicheProfiles(source.websites.filter((w) => str(w.id)) as never);
+  const VERIFIED = new Set(["exact-domain", "exact-handle", "anchored-name", "exact-brand"]);
+  const isActive = (n: Rec) => (str(n.status) || "active") === "active";
+  const verifiedMention = (n: Rec) => VERIFIED.has(str(n.verification)) && str(n.confidence) !== "low";
+  const storedUrls = new Set(source.streamItems.map((n) => canonicalWebUrl(str(n.url))).filter(Boolean));
+  const transient = (opts.extraNews || []).filter((n) => !storedUrls.has(canonicalWebUrl(str(n.url))));
+  const seenNews = new Set<string>();
+  const news = [...source.streamItems, ...transient]
+    .filter((n) => {
+      if (n.read || !str(n.title) || !safeUrl(n.url) || !isActive(n)) return false;
+      if (str(n.kind) === "mention" && !verifiedMention(n)) return false;
+      const at = effectiveStoryTime({ publishedAt: str(n.publishedAt), discoveredAt: str(n.discoveredAt), dateBasis: str(n.dateBasis) || undefined });
+      return Number.isFinite(at) && at >= freshCutoff && at <= nowMs + 5 * 60_000;
+    })
+    .map((n) => ({
+      n,
+      rank: scoreStory(
+        { title: str(n.title), summary: str(n.summary) || undefined, aiSummary: str(n.aiSummary) || undefined, publishedAt: str(n.publishedAt), dateBasis: str(n.dateBasis) || undefined },
+        { topics, profiles, extraRelevance: str(n.kind) === "mention" ? (str(n.confidence) === "high" ? 35 : 25) : 0 },
+        nowMs,
+      ),
+    }))
+    .filter(({ rank }) => rank.relevance > 0 && rank.score >= HIGH_PRIORITY)
+    .sort((a, b) => b.rank.score - a.rank.score)
+    .filter(({ n }) => {
+      const key = canonicalWebUrl(str(n.url));
+      if (seenNews.has(key)) return false;
+      seenNews.add(key);
+      return true;
+    })
     .slice(0, 3)
-    .map((n) => ({ title: str(n.title).slice(0, 160), source: str(n.source).slice(0, 60), url: safeUrl(n.url) }));
+    .map(({ n }) => ({ title: str(n.title).slice(0, 160), source: str(n.source).slice(0, 60), url: safeUrl(n.url) }));
+
+  // New verified mentions since yesterday's email, one per article and watch rule.
+  const mentionKeys = new Set(source.streamItems
+    .filter((n) => str(n.kind) === "mention" && isActive(n) && !n.read && verifiedMention(n) &&
+      Date.parse(str(n.discoveredAt)) >= nowMs - 24 * 3_600_000)
+    .map((n) => `${str(n.sourceId) || str(n.matchedTerm)}|${canonicalWebUrl(str(n.url))}`));
+  const newMentions = source.streamItems.filter((n) => mentionKeys.has(`${str(n.sourceId) || str(n.matchedTerm)}|${canonicalWebUrl(str(n.url))}`));
+  if (mentionKeys.size) watch.push({
+    label: `${mentionKeys.size} new verified mention${mentionKeys.size === 1 ? "" : "s"}`,
+    detail: [...new Set(newMentions.map((n) => str(n.matchedTerm)).filter(Boolean))].slice(0, 3).join(" · ").slice(0, 200) || undefined,
+    tone: "blue",
+  });
 
   const doneDays = tasks.filter((t) => t.status === "done" && str(t.completedAt)).map((t) => ({ t, day: localDayOf(t.completedAt) }));
   const doneYesterday = doneDays.filter((x) => x.day === yesterday);

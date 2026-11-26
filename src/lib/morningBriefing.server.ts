@@ -16,6 +16,7 @@ import {
   briefingPlainText, briefingSubject, buildMorningBriefing, sourceFromBackupRecords, zonedMidnightUtc,
   zonedParts, type BriefingCalendarEvent, type MorningBriefing,
 } from "@/lib/morningBriefing/model";
+import { trendTopUpCandidates } from "@/lib/briefingTrendsTopUp.server";
 import { MorningBriefingEmail } from "@/lib/email-templates/morning-briefing";
 import { cloudflareSmtpConnect, normalizeAppPassword, smtpSend, SmtpError, type SmtpConnect } from "@/lib/morningBriefing/smtp";
 
@@ -300,7 +301,9 @@ export async function composeBriefing(accessToken: string, timeZone: string, now
   const [records, calendar, calendarTomorrow] = await Promise.all([
     readDriveRecords(accessToken), readTodayCalendar(accessToken, timeZone, now), readTodayCalendar(accessToken, timeZone, new Date(now.getTime() + 86_400_000)),
   ]);
-  const briefing = buildMorningBriefing(sourceFromBackupRecords(records), { now, timeZone, calendar, calendarTomorrow, dataAsOf: now.toISOString() });
+  const source = sourceFromBackupRecords(records);
+  const extraNews = await trendTopUpCandidates(source.feedSources ?? [], { now }).catch(() => []);
+  const briefing = buildMorningBriefing(source, { now, timeZone, calendar, calendarTomorrow, dataAsOf: now.toISOString(), extraNews });
   const html = await render(React.createElement(MorningBriefingEmail, { briefing }));
   return { briefing, html, text: briefingPlainText(briefing), subject: briefingSubject(briefing), recordCount: Object.keys(records).length };
 }
@@ -524,8 +527,10 @@ async function loadSnapshot(env: BriefingEnv): Promise<BriefingSnapshot | null> 
 export async function composeFromSnapshot(snap: BriefingSnapshot | null, timeZone: string, now = new Date()) {
   const today = zonedParts(now, timeZone).date;
   const cal = snap?.calendar || {};
-  const briefing = buildMorningBriefing(sourceFromBackupRecords(snap?.records || {}), {
-    now, timeZone,
+  const source = sourceFromBackupRecords(snap?.records || {});
+  const extraNews = await trendTopUpCandidates(source.feedSources ?? [], { now }).catch(() => []);
+  const briefing = buildMorningBriefing(source, {
+    now, timeZone, extraNews,
     calendar: cal[today] ?? null,
     calendarTomorrow: cal[addDaysISO(today, 1)] ?? null,
     dataAsOf: snap?.at,
