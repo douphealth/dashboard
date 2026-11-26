@@ -91,6 +91,10 @@ describe("App-open standalone reminder delivery", () => {
     page.hidden = false;
     page.dispatchEvent(new Event("visibilitychange"));
     await vi.advanceTimersByTimeAsync(0);
+    // The daily-digest step awaits a real dynamic import that fake timers cannot
+    // advance; let it settle so this foreground check has finished.
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(0);
     expect(state.toast).toHaveBeenCalledTimes(1);
     expect(state.reminders.get("r")?.notifiedFor).toBe(reminder().remindAt);
     expect(state.readTasks).toHaveBeenCalledTimes(1);
@@ -104,6 +108,8 @@ describe("App-open standalone reminder delivery", () => {
 
     page.hidden = false;
     page.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.dynamicImportSettled();
     await vi.advanceTimersByTimeAsync(0);
     expect(state.readTasks).toHaveBeenCalledTimes(2);
     expect(state.toast).toHaveBeenCalledTimes(1);
