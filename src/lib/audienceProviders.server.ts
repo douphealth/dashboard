@@ -122,6 +122,14 @@ async function get(
       if (!response) throw new Error('Provider did not return a response.');
 
       if (!response.ok) {
+        // GitHub signals its rate limit as 403 with x-ratelimit-remaining: 0 (or a
+        // "rate limit" message); report it as a rate limit, not a profile problem.
+        if (response.status === 403) {
+          const body = await response.text().catch(() => '');
+          if (response.headers.get('x-ratelimit-remaining') === '0' || /rate limit/i.test(body)) {
+            throw new Error('Provider HTTP 429 rate-limited');
+          }
+        }
         const retryable = [408, 500, 502, 503, 504].includes(response.status);
         const retryAfter = Number(response.headers.get('retry-after') || '');
         lastError = new Error(`Provider HTTP ${response.status}`);
@@ -166,17 +174,20 @@ function sameHandle(value: unknown, expected: string): boolean {
   return cleanHandle(value) === cleanHandle(expected);
 }
 
-function env(name: string): string | undefined {
-  const value = process.env[name]?.trim();
+/** Server configuration. Callers pass readCloudflareRuntimeEnv(); without it, process.env is read. */
+export type AudienceEnv = Record<string, string | undefined>;
+
+function env(name: string, source?: AudienceEnv): string | undefined {
+  const value = (source ? source[name] : process.env[name])?.trim();
   return value || undefined;
 }
 
-function metaGraphVersion(): string {
-  return env('META_GRAPH_VERSION') || 'v26.0';
+function metaGraphVersion(source?: AudienceEnv): string {
+  return env('META_GRAPH_VERSION', source) || 'v26.0';
 }
 
-function linkedinVersion(): string {
-  return env('LINKEDIN_VERSION') || '202606';
+function linkedinVersion(source?: AudienceEnv): string {
+  return env('LINKEDIN_VERSION', source) || '202606';
 }
 
 function bearer(token: string): Record<string, string> {
@@ -200,15 +211,15 @@ function threadsMetric(payload: any, name: string): number | null {
   return null;
 }
 
-async function readInstagramOfficial(profile: ReturnType<typeof audienceProfile>): Promise<AudienceObservation | null> {
-  const token = env('META_ACCESS_TOKEN');
-  const businessId = env('INSTAGRAM_BUSINESS_ACCOUNT_ID');
+async function readInstagramOfficial(profile: ReturnType<typeof audienceProfile>, source?: AudienceEnv): Promise<AudienceObservation | null> {
+  const token = env('META_ACCESS_TOKEN', source);
+  const businessId = env('INSTAGRAM_BUSINESS_ACCOUNT_ID', source);
   if (!token || !businessId) return null;
 
   const fields = `business_discovery.username(${profile.handle}){username,id,followers_count,media_count}`;
   const params = new URLSearchParams({ fields, access_token: token });
   const result = await get(
-    `https://graph.facebook.com/${metaGraphVersion()}/${encodeURIComponent(businessId)}?${params}`,
+    `https://graph.facebook.com/${metaGraphVersion(source)}/${encodeURIComponent(businessId)}?${params}`,
   );
   const target = result?.business_discovery;
   if (!target || !sameHandle(target.username, profile.handle)) {
@@ -231,14 +242,14 @@ async function readInstagramOfficial(profile: ReturnType<typeof audienceProfile>
   });
 }
 
-async function readFacebookOfficial(profile: ReturnType<typeof audienceProfile>): Promise<AudienceObservation | null> {
-  const token = env('FACEBOOK_PAGE_ACCESS_TOKEN') || env('META_ACCESS_TOKEN');
+async function readFacebookOfficial(profile: ReturnType<typeof audienceProfile>, source?: AudienceEnv): Promise<AudienceObservation | null> {
+  const token = env('FACEBOOK_PAGE_ACCESS_TOKEN', source) || env('META_ACCESS_TOKEN', source);
   if (!token) return null;
 
   const fields = 'id,name,username,followers_count,link';
   const params = new URLSearchParams({ fields, access_token: token });
   const result = await get(
-    `https://graph.facebook.com/${metaGraphVersion()}/${encodeURIComponent(profile.handle)}?${params}`,
+    `https://graph.facebook.com/${metaGraphVersion(source)}/${encodeURIComponent(profile.handle)}?${params}`,
   );
 
   const numericHandle = /^\d+$/.test(profile.handle);
@@ -273,8 +284,8 @@ async function readFacebookOfficial(profile: ReturnType<typeof audienceProfile>)
   });
 }
 
-async function readThreadsOfficial(profile: ReturnType<typeof audienceProfile>): Promise<AudienceObservation | null> {
-  const token = env('THREADS_ACCESS_TOKEN');
+async function readThreadsOfficial(profile: ReturnType<typeof audienceProfile>, source?: AudienceEnv): Promise<AudienceObservation | null> {
+  const token = env('THREADS_ACCESS_TOKEN', source);
   if (!token) return null;
 
   const identity = await get(
@@ -308,8 +319,8 @@ async function readThreadsOfficial(profile: ReturnType<typeof audienceProfile>):
   });
 }
 
-async function readTikTokOfficial(profile: ReturnType<typeof audienceProfile>): Promise<AudienceObservation | null> {
-  const token = env('TIKTOK_ACCESS_TOKEN');
+async function readTikTokOfficial(profile: ReturnType<typeof audienceProfile>, source?: AudienceEnv): Promise<AudienceObservation | null> {
+  const token = env('TIKTOK_ACCESS_TOKEN', source);
   if (!token) return null;
 
   const fields = 'open_id,username,follower_count,video_count';
@@ -343,8 +354,9 @@ async function readTikTokOfficial(profile: ReturnType<typeof audienceProfile>): 
 async function readLinkedInOfficial(
   profile: ReturnType<typeof audienceProfile>,
   originalUrl: string,
+  source?: AudienceEnv,
 ): Promise<AudienceObservation | null> {
-  const token = env('LINKEDIN_ACCESS_TOKEN');
+  const token = env('LINKEDIN_ACCESS_TOKEN', source);
   if (!token) return null;
 
   const original = new URL(originalUrl);
@@ -354,7 +366,7 @@ async function readLinkedInOfficial(
   const headers = {
     ...bearer(token),
     'X-Restli-Protocol-Version': '2.0.0',
-    'Linkedin-Version': linkedinVersion(),
+    'Linkedin-Version': linkedinVersion(source),
   };
   const lookupParams = new URLSearchParams({ q: 'vanityName', vanityName: profile.handle });
   const lookup = await get(
@@ -391,14 +403,14 @@ async function readLinkedInOfficial(
   });
 }
 
-export function audienceCapabilities() {
-  const youtube = Boolean(env('YOUTUBE_API_KEY'));
-  const x = Boolean(env('X_BEARER_TOKEN'));
-  const instagram = Boolean(env('META_ACCESS_TOKEN') && env('INSTAGRAM_BUSINESS_ACCOUNT_ID'));
-  const facebook = Boolean(env('FACEBOOK_PAGE_ACCESS_TOKEN') || env('META_ACCESS_TOKEN'));
-  const threads = Boolean(env('THREADS_ACCESS_TOKEN'));
-  const tiktok = Boolean(env('TIKTOK_ACCESS_TOKEN'));
-  const linkedin = Boolean(env('LINKEDIN_ACCESS_TOKEN'));
+export function audienceCapabilities(source?: AudienceEnv) {
+  const youtube = Boolean(env('YOUTUBE_API_KEY', source));
+  const x = Boolean(env('X_BEARER_TOKEN', source));
+  const instagram = Boolean(env('META_ACCESS_TOKEN', source) && env('INSTAGRAM_BUSINESS_ACCOUNT_ID', source));
+  const facebook = Boolean(env('FACEBOOK_PAGE_ACCESS_TOKEN', source) || env('META_ACCESS_TOKEN', source));
+  const threads = Boolean(env('THREADS_ACCESS_TOKEN', source));
+  const tiktok = Boolean(env('TIKTOK_ACCESS_TOKEN', source));
+  const linkedin = Boolean(env('LINKEDIN_ACCESS_TOKEN', source));
 
   return {
     youtube,
@@ -435,7 +447,7 @@ export function audienceCapabilities() {
   };
 }
 
-export async function readAudience(platform: string, url: string): Promise<AudienceObservation> {
+export async function readAudience(platform: string, url: string, source?: AudienceEnv): Promise<AudienceObservation> {
   let profile: ReturnType<typeof audienceProfile>;
   try {
     profile = audienceProfile(platform, url);
@@ -450,7 +462,7 @@ export async function readAudience(platform: string, url: string): Promise<Audie
 
   try {
     if (platform === 'youtube') {
-      const apiKey = env('YOUTUBE_API_KEY');
+      const apiKey = env('YOUTUBE_API_KEY', source);
       if (!apiKey) {
         return unavailable(
           profile.url,
@@ -494,7 +506,13 @@ export async function readAudience(platform: string, url: string): Promise<Audie
     }
 
     if (platform === 'github') {
-      const result = await get(`https://api.github.com/users/${encodeURIComponent(profile.handle)}`);
+      // Authenticated calls get GitHub's per-token limit instead of 60/hour per shared egress IP.
+      const githubToken = env('GITHUB_TOKEN', source);
+      const result = await get(
+        `https://api.github.com/users/${encodeURIComponent(profile.handle)}`,
+        true,
+        githubToken ? { ...bearer(githubToken), 'X-GitHub-Api-Version': '2022-11-28' } : {},
+      );
       if (!sameHandle(result.login, profile.handle)) {
         return unavailable(
           profile.url,
@@ -540,7 +558,7 @@ export async function readAudience(platform: string, url: string): Promise<Audie
     }
 
     if (platform === 'x') {
-      const token = env('X_BEARER_TOKEN');
+      const token = env('X_BEARER_TOKEN', source);
       if (token) {
         const result = await get(
           `https://api.x.com/2/users/by/username/${encodeURIComponent(profile.handle)}?user.fields=public_metrics`,
@@ -569,12 +587,12 @@ export async function readAudience(platform: string, url: string): Promise<Audie
     }
 
     if (platform === 'instagram') {
-      const official = await readInstagramOfficial(profile);
+      const official = await readInstagramOfficial(profile, source);
       if (official) return official;
     }
 
     if (platform === 'facebook') {
-      const official = await readFacebookOfficial(profile);
+      const official = await readFacebookOfficial(profile, source);
       if (official) return official;
       return unavailable(profile.url,
         'The Facebook Page integration is not configured. This app does not extract Facebook follower counts from public HTML.',
@@ -583,7 +601,7 @@ export async function readAudience(platform: string, url: string): Promise<Audie
     }
 
     if (platform === 'threads') {
-      const official = await readThreadsOfficial(profile);
+      const official = await readThreadsOfficial(profile, source);
       if (official) return official;
       return unavailable(profile.url,
         'The Threads integration is not configured. This app does not extract Threads follower counts from public HTML.',
@@ -592,7 +610,7 @@ export async function readAudience(platform: string, url: string): Promise<Audie
     }
 
     if (platform === 'tiktok') {
-      const official = await readTikTokOfficial(profile);
+      const official = await readTikTokOfficial(profile, source);
       if (official) return official;
     }
 
@@ -603,7 +621,7 @@ export async function readAudience(platform: string, url: string): Promise<Audie
           'Track a LinkedIn company URL with authorized Organization API access.',
           'unsupported-profile', 'LinkedIn Organization API');
       }
-      const official = await readLinkedInOfficial(profile, url);
+      const official = await readLinkedInOfficial(profile, url, source);
       if (official) return official;
       return unavailable(profile.url,
         'The LinkedIn company integration is not configured. This app does not extract LinkedIn follower counts from public HTML.',
