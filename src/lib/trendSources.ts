@@ -71,6 +71,16 @@ function nichePhrases(site: { niche?: string; category?: string }): string[] {
   return [...multi, ...single];
 }
 
+/**
+ * Only multi-word or distinctive (8+ character) phrases become feed topics,
+ * the same rule buildNicheProfiles uses. Single niche words ("running",
+ * "shoes") match unrelated headlines, so they stay in the search query only.
+ */
+function topicPhrase(phrase: string): boolean {
+  const stems = relevanceTokens(phrase);
+  return stems.length >= 2 || (stems.length === 1 && stems[0].length >= 8);
+}
+
 /** One Google News search per active website with a niche (offered, never silently seeded). */
 export function nicheStarterSources(
   websites: ReadonlyArray<{
@@ -93,7 +103,7 @@ export function nicheStarterSources(
     out.push({
       name: `${site.name} · Google News`,
       url: googleNewsUrl(`${terms.join(" OR ")} when:7d`),
-      topics: phrases.slice(0, 20),
+      topics: phrases.filter(topicPhrase).slice(0, 20),
       enabled: true,
       createdAt,
     });

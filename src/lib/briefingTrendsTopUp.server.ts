@@ -23,7 +23,8 @@ export async function trendTopUpCandidates(
   // Only sources with a saved, already-verified feed URL: no discovery crawl here.
   const eligible = feedSources
     .filter(
-      (source) => source && source.enabled !== false && str(source.url) && str(source.feedUrl),
+      // Explicitly enabled only, the same rule the in-app collector uses.
+      (source) => source && source.enabled === true && str(source.url) && str(source.feedUrl),
     )
     .filter((source) => {
       const key = canonicalWebUrl(str(source.feedUrl));

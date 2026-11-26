@@ -126,7 +126,7 @@ export function StreamRow({
         <span
           className="cc-stream-priority shrink-0"
           data-priority={priority !== null && priority >= 60 ? "high" : "normal"}
-          title="Review priority from recency, distinct configured topics and headline signals. This is not a fact-check or credibility score."
+          title="Review priority: relevance to your tracked topics, website niches or a verified identity first, then recency and headline signals. Without any relevance it stays below the high band. This is not a fact-check or credibility score."
         >
           <strong>{priority ?? "—"}</strong>
           <small>Priority</small>
