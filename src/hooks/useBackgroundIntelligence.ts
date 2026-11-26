@@ -1,0 +1,74 @@
+// Shell-level background collection: Trends, Mentions and Audience refresh
+// when their saved data is stale, whichever page is open, so Home and the
+// morning email do not depend on visiting each page.
+import { useEffect } from "react";
+import { db } from "@/lib/db";
+import { BACKGROUND_STALE_MS, staleCollectors } from "@/lib/backgroundCollection";
+
+/** Let the first screen settle before any network work starts. */
+const START_DELAY_MS = 15_000;
+let lastCheckAt = 0;
+let checking = false;
+
+async function collectIfStale() {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  lastCheckAt = Date.now();
+  const [feedSources, watchTerms, audienceAccounts] = await Promise.all([
+    db.feedSources.toArray(),
+    db.watchTerms.toArray(),
+    db.audienceAccounts.toArray(),
+  ]);
+  const stale = staleCollectors({ now: Date.now(), feedSources, watchTerms, audienceAccounts });
+  if (!stale.industry && !stale.mentions && !stale.audience) return;
+  // Loaded on demand so the collectors stay out of the shell's first bundle.
+  const { runAudienceCollector, runIndustryCollector, runMentionCollector } =
+    await import("@/lib/controlCenter");
+  // One collector at a time. Each is single-flight, so a page refresh that is
+  // already running is joined rather than repeated. Failures are recorded in
+  // collector health by the collectors themselves.
+  if (stale.industry) await runIndustryCollector(false).catch(() => undefined);
+  if (stale.mentions) await runMentionCollector(false).catch(() => undefined);
+  if (stale.audience) await runAudienceCollector().catch(() => undefined);
+}
+
+function whenIdle(task: () => void) {
+  const idle = (
+    window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+    }
+  ).requestIdleCallback;
+  if (typeof idle === "function") idle(task, { timeout: 10_000 });
+  else window.setTimeout(task, 0);
+}
+
+export function useBackgroundIntelligence() {
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const run = () => {
+      if (checking || document.visibilityState !== "visible") return;
+      if (lastCheckAt && Date.now() - lastCheckAt < BACKGROUND_STALE_MS) return;
+      checking = true;
+      whenIdle(() => {
+        void collectIfStale()
+          .catch(() => undefined)
+          .finally(() => {
+            checking = false;
+          });
+      });
+    };
+    const timer = window.setTimeout(run, START_DELAY_MS);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") run();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+}
+
+export function BackgroundIntelligence() {
+  useBackgroundIntelligence();
+  return null;
+}

@@ -1,7 +1,10 @@
 import CollectorStatusPanel from "@/components/controlcenter/CollectorStatusPanel";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  BookmarkPlus,
+  ClipboardList,
+  Rss,
   ExternalLink,
   Plus,
   Power,
@@ -16,10 +19,14 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { useFeedSources, useStreamItems } from "@/hooks/useTableData";
+import { useFeedSources, useWebsites } from "@/hooks/useTableData";
+import { useIndustryStreamItems } from "@/hooks/useIndustryStreamItems";
 import { db } from "@/lib/db";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
-import { localScore, runIndustryCollector } from "@/lib/controlCenter";
+import { localScore, onIndustryCollectorChange, runIndustryCollector } from "@/lib/controlCenter";
+import { buildNicheProfiles, compileTopics, effectiveStoryTime } from "@/lib/intelligenceScore";
+import { saveResearchStory } from "@/lib/researchCapture";
+import { nicheStarterSources, trackTopicSource, tradePressSources } from "@/lib/trendSources";
 import { ensureFeedSource } from "@/lib/intelligenceSources";
 import { removeFeedSources, restoreFeedSources } from "@/lib/intelligenceSourceManagement";
 import { deduplicateStreamItems, groupFeedSources } from "@/lib/intelligencePresentation";
@@ -37,10 +44,42 @@ import { CCHeader, EmptyState, Panel, StreamRow, relTime } from "@/components/co
 import { mergeResearchStories, matchesResearchEvidence, isRecentPublication, type SearchStory } from "@/lib/researchStories";
 import { Button } from "@/components/ui/button";
 
+const RESEARCH_SESSION_KEY = "mc-trends-research-v1";
+type ResearchSession = {
+  query: string;
+  days: number;
+  resolvedQuery: string;
+  searchedAt: string;
+  cachedResult: boolean;
+  lookupStatus: string;
+  providerStatus: Awaited<ReturnType<typeof searchIndustryTopic>>["providers"];
+  stories: SearchStory[];
+};
+/** The last search survives tab switches and navigation within this browser session. */
+function readResearchSession(): ResearchSession | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const raw = window.sessionStorage.getItem(RESEARCH_SESSION_KEY);
+    const parsed = raw ? (JSON.parse(raw) as ResearchSession) : null;
+    return parsed && Array.isArray(parsed.stories) && typeof parsed.searchedAt === "string" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function writeResearchSession(session: ResearchSession) {
+  try {
+    window.sessionStorage.setItem(RESEARCH_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    /* Optional convenience only. */
+  }
+}
+
 export default function IndustryPage() {
   const savedSources = useFeedSources();
   const sources = useMemo(() => groupFeedSources(savedSources), [savedSources]);
-  const items = useStreamItems();
+  const items = useIndustryStreamItems();
+  const websites = useWebsites();
+  const [session] = useState(readResearchSession);
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
   const [topics, setTopics] = useState("");
@@ -59,34 +98,43 @@ export default function IndustryPage() {
   const [editName, setEditName] = useState("");
   const [editTopics, setEditTopics] = useState("");
   const [visibleCount, setVisibleCount] = useState(40);
-  const [query, setQuery] = useState("");
-  const [days, setDays] = useState(7);
+  const [query, setQuery] = useState(session?.query ?? "");
+  const [days, setDays] = useState(session?.days ?? 7);
   const [searching, setSearching] = useState(false);
-  const [searchedAt, setSearchedAt] = useState("");
-  const [resolvedQuery, setResolvedQuery] = useState("");
-  const [lookupStatus, setLookupStatus] = useState("");
-  const [cachedResult, setCachedResult] = useState(false);
+  const [searchedAt, setSearchedAt] = useState(session?.searchedAt ?? "");
+  const [resolvedQuery, setResolvedQuery] = useState(session?.resolvedQuery ?? "");
+  const [lookupStatus, setLookupStatus] = useState(session?.lookupStatus ?? "");
+  const [cachedResult, setCachedResult] = useState(session?.cachedResult ?? false);
   const [providerStatus, setProviderStatus] = useState<
     Awaited<ReturnType<typeof searchIndustryTopic>>["providers"]
-  >([]);
+  >(session?.providerStatus ?? []);
   const searchLock = useRef(false);
   const [researchVisibleCount, setResearchVisibleCount] = useState(60);
-  const [searchStories, setSearchStories] = useState<SearchStory[]>([]);
+  const [searchStories, setSearchStories] = useState<SearchStory[]>(session?.stories ?? []);
   const [evidenceFilter, setEvidenceFilter] = useState<"all" | "medium" | "high">("medium");
-  const autoRefreshStarted = useRef(false);
+  const [researchPending, setResearchPending] = useState("");
+  const [researchKept, setResearchKept] = useState<Record<string, "saved" | "captured">>({});
+  const researchLock = useRef(false);
+  const deferredStreamQuery = useDeferredValue(streamQuery);
 
-  const allStories = useMemo(
-    () => deduplicateStreamItems(items.filter((item) => item.kind === "industry")),
-    [items],
-  );
   const enabledTopics = useMemo(
-    () => [
-      ...new Set(
-        sources.filter((source) => source.enabled).flatMap((source) => source.topics || []),
-      ),
-    ],
+    () =>
+      compileTopics([
+        ...new Set(
+          sources.filter((source) => source.enabled).flatMap((source) => source.topics || []),
+        ),
+      ]),
     [sources],
   );
+  const profiles = useMemo(() => buildNicheProfiles(websites), [websites]);
+  // Scored once per data change, never per keystroke.
+  const allStories = useMemo(() => {
+    const now = Date.now();
+    return deduplicateStreamItems(items).map((item) => ({
+      ...item,
+      score: localScore(item, enabledTopics, now, profiles),
+    }));
+  }, [items, enabledTopics, profiles]);
   const sourceAliases = useMemo(
     () =>
       new Map(sources.flatMap((source) => source.memberIds.map((id) => [id, source.id] as const))),
@@ -106,20 +154,22 @@ export default function IndustryPage() {
         )
         .filter(
           (item) =>
-            !streamQuery.trim() ||
+            !deferredStreamQuery.trim() ||
             `${item.title} ${item.summary || ""} ${item.source}`
               .toLowerCase()
-              .includes(streamQuery.trim().toLowerCase()),
+              .includes(deferredStreamQuery.trim().toLowerCase()),
         )
-        .filter(
-          (item) =>
-            !streamDays ||
-            (item.dateBasis === "published" &&
-              Number.isFinite(Date.parse(item.publishedAt)) &&
-              Date.parse(item.publishedAt) >= Date.now() - streamDays * 86_400_000 &&
-              Date.parse(item.publishedAt) <= Date.now() + 300_000),
-        )
-        .map((item) => ({ ...item, score: localScore(item, enabledTopics) }))
+        .filter((item) => {
+          if (!streamDays) return true;
+          // Undated stories are placed by when they were discovered, so new
+          // discoveries are visible right after a refresh.
+          const at = effectiveStoryTime(item);
+          return (
+            Number.isFinite(at) &&
+            at >= Date.now() - streamDays * 86_400_000 &&
+            at <= Date.now() + 300_000
+          );
+        })
         .sort((a, b) =>
           streamSort === "priority"
             ? b.score - a.score || b.publishedAt.localeCompare(a.publishedAt)
@@ -131,9 +181,8 @@ export default function IndustryPage() {
       sourceFilter,
       sourceAliases,
       streamById,
-      streamQuery,
+      deferredStreamQuery,
       streamDays,
-      enabledTopics,
       streamSort,
     ],
   );
@@ -169,22 +218,9 @@ export default function IndustryPage() {
     .sort()
     .at(-1);
 
-  useEffect(() => {
-    if (autoRefreshStarted.current || !enabled.length) return;
-    const stale = enabled.some(
-      (source) =>
-        !source.lastCheckedAt ||
-        Date.now() - new Date(source.lastCheckedAt).getTime() > 6 * 3_600_000,
-    );
-    if (!stale) return;
-    autoRefreshStarted.current = true;
-    setBusy(true);
-    void runIndustryCollector(false)
-      .catch(() => {
-        // Collector health records the failure; avoid noisy auto-refresh toasts.
-      })
-      .finally(() => setBusy(false));
-  }, [enabled]);
+  // Stale feeds are refreshed by the shell's background collector; this page
+  // only reflects a collection that is running, wherever it was started.
+  useEffect(() => onIndustryCollectorChange(setBusy), []);
 
   useEffect(() => {
     setVisibleCount(40);
@@ -322,18 +358,29 @@ export default function IndustryPage() {
         .filter((story) => story.relevanceScore >= 40);
 
       const combined = mergeResearchStories([...trackedMatches, ...response.items]);
+      const status =
+        response.error ||
+        (response.degraded
+          ? "Some providers failed. Coverage is incomplete; results are from remaining sources."
+          : "");
 
       setSearchStories(combined);
       setProviderStatus(response.providers || []);
       setSearchedAt(response.fetchedAt);
       setResolvedQuery(clean);
       setCachedResult(response.cached);
-      setLookupStatus(
-        response.error ||
-          (response.degraded
-            ? "Some providers failed. Coverage is incomplete; results are from remaining sources."
-            : ""),
-      );
+      setLookupStatus(status);
+      setResearchKept({});
+      writeResearchSession({
+        query: clean,
+        days,
+        resolvedQuery: clean,
+        searchedAt: response.fetchedAt,
+        cachedResult: response.cached,
+        lookupStatus: status,
+        providerStatus: response.providers || [],
+        stories: combined,
+      });
 
       const providerSummary = (response.providers ?? [])
         .filter((provider) => provider.configured && provider.ok)
@@ -383,6 +430,100 @@ export default function IndustryPage() {
     } finally {
       setSearching(false);
       searchLock.current = false;
+    }
+  };
+
+  const keepResearchStory = async (story: SearchStory, capture: boolean) => {
+    if (researchLock.current) return;
+    researchLock.current = true;
+    setResearchPending(story.url);
+    try {
+      const result = await saveResearchStory(story, { capture, topics: enabledTopics, profiles });
+      queueCloudPush();
+      setResearchKept((kept) => ({ ...kept, [story.url]: capture ? "captured" : "saved" }));
+      if (!capture) {
+        toast.success(result.added ? "Saved to Monitor" : "Already in Monitor", {
+          description: "Search-attributed story · open it from the Monitor tab.",
+        });
+      } else {
+        toast[result.task === "created" ? "success" : "info"](
+          result.task === "created"
+            ? "Captured for review"
+            : result.task === "trash"
+              ? "A capture for this story is in the trash"
+              : "Already captured",
+          { description: "Saved to Monitor and linked to a review task." },
+        );
+      }
+    } catch (error) {
+      toast.error(capture ? "Capture was not saved" : "Story was not saved", {
+        description: error instanceof Error ? error.message : "Please try again.",
+      });
+    } finally {
+      researchLock.current = false;
+      setResearchPending("");
+    }
+  };
+
+  const topicSource = resolvedQuery ? trackTopicSource(resolvedQuery) : null;
+  const topicTracked = Boolean(
+    topicSource &&
+      sources.some((source) => canonicalWebUrl(source.url) === canonicalWebUrl(topicSource.url)),
+  );
+  const trackTopic = async () => {
+    if (!resolvedQuery || sourceLock.current) return;
+    sourceLock.current = true;
+    setSourcePending("topic");
+    try {
+      const saved = await ensureFeedSource(trackTopicSource(resolvedQuery));
+      queueCloudPush();
+      toast[saved.created ? "success" : "info"](
+        saved.created ? `Tracking “${resolvedQuery}”` : "This topic is already tracked",
+        {
+          description:
+            "A 7-day Google News search now feeds Monitor on every refresh. Results are search-attributed, not direct publisher evidence.",
+        },
+      );
+    } catch (error) {
+      toast.error("Topic was not tracked", {
+        description: error instanceof Error ? error.message : "Please try again.",
+      });
+    } finally {
+      sourceLock.current = false;
+      setSourcePending("");
+    }
+  };
+
+  const starterPack = useMemo(
+    () => [...nicheStarterSources(websites), ...tradePressSources()],
+    [websites],
+  );
+  const addWebsiteSources = async () => {
+    if (sourceLock.current || !starterPack.length) return;
+    sourceLock.current = true;
+    setSourcePending("pack");
+    try {
+      let created = 0;
+      for (const record of starterPack) {
+        if ((await ensureFeedSource(record)).created) created += 1;
+      }
+      queueCloudPush();
+      toast[created ? "success" : "info"](
+        created
+          ? `Added ${created} source${created === 1 ? "" : "s"} for your websites`
+          : "Sources for your websites are already tracked",
+        {
+          description:
+            "Google News searches built from each website's niche, plus Search Engine Roundtable. Refresh feeds to collect stories.",
+        },
+      );
+    } catch (error) {
+      toast.error("Sources were not added", {
+        description: error instanceof Error ? error.message : "Please try again.",
+      });
+    } finally {
+      sourceLock.current = false;
+      setSourcePending("");
     }
   };
 
@@ -587,7 +728,7 @@ export default function IndustryPage() {
             <span>
               <strong>{stories.length.toLocaleString("en-US")}</strong> matching stories
               {streamDays
-                ? " · Publication dates required for this window"
+                ? " · Undated stories are placed by discovery date"
                 : " · Includes undated discoveries"}{" "}
               · Duplicate URLs grouped
             </span>
@@ -690,7 +831,24 @@ export default function IndustryPage() {
             <>
               <IntelligenceHeading
                 title={`Results for “${resolvedQuery}”`}
-                description={`${searchResults.length} matching results · ${cachedResult ? "cached response" : "retrieved"} ${relTime(searchedAt)}`}
+                description={
+                  !searchStories.length &&
+                  !providerStatus.some((provider) => provider.configured && provider.ok)
+                    ? `Live providers unavailable · coverage not retrieved · attempted ${relTime(searchedAt)}`
+                    : `${searchResults.length} matching results · ${cachedResult ? "cached response" : "retrieved"} ${relTime(searchedAt)}`
+                }
+                actions={
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={Boolean(sourcePending) || topicTracked}
+                    onClick={() => void trackTopic()}
+                    title="Adds a 7-day Google News search for this topic to your sources"
+                  >
+                    <Rss size={14} />
+                    {topicTracked ? "Topic tracked" : sourcePending === "topic" ? "Tracking…" : "Track this topic"}
+                  </button>
+                }
               />
               <div className="intel-toolbar">
                 <select
@@ -774,15 +932,37 @@ export default function IndustryPage() {
                           </p>
                         )}
                       </div>
-                      <a
-                        href={story.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        aria-label={`Open source: ${story.title}`}
-                        className="intel-icon-button"
-                      >
-                        <ExternalLink size={16} />
-                      </a>
+                      <div className="intel-source-actions">
+                        <button
+                          type="button"
+                          className="intel-icon-button"
+                          disabled={Boolean(researchPending) || Boolean(researchKept[story.url])}
+                          aria-label={`Save to Monitor: ${story.title}`}
+                          title={researchKept[story.url] ? "Kept in Monitor" : "Save to Monitor"}
+                          onClick={() => void keepResearchStory(story, false)}
+                        >
+                          <BookmarkPlus size={16} />
+                        </button>
+                        <button
+                          type="button"
+                          className="intel-icon-button"
+                          disabled={Boolean(researchPending) || researchKept[story.url] === "captured"}
+                          aria-label={`Capture for review: ${story.title}`}
+                          title={researchKept[story.url] === "captured" ? "Captured" : "Capture as a review task"}
+                          onClick={() => void keepResearchStory(story, true)}
+                        >
+                          <ClipboardList size={16} />
+                        </button>
+                        <a
+                          href={story.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label={`Open source: ${story.title}`}
+                          className="intel-icon-button"
+                        >
+                          <ExternalLink size={16} />
+                        </a>
+                      </div>
                     </article>
                   ))}
                 </div>
@@ -816,6 +996,18 @@ export default function IndustryPage() {
             eyebrow="Source directory"
             title="A reading list you control"
             description="Choose the publishers that inform your decisions. Add topic phrases to refine review priority, pause noisy sources, and inspect failures."
+            actions={
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={Boolean(sourcePending) || !starterPack.length}
+                onClick={() => void addWebsiteSources()}
+                title="Google News searches built from each website's niche, plus Search Engine Roundtable"
+              >
+                <Plus size={14} />
+                {sourcePending === "pack" ? "Adding…" : "Add sources for my websites"}
+              </button>
+            }
           />
           <Panel>
             <form
