@@ -2,6 +2,7 @@ import { matchIdentity } from './intelligenceQuality';
 import { isOwnedDomainCoverage, mapLimited, mentionQuery } from './intelligenceRunQuality';
 import { searchExternalMentions } from './mentionSearch.server';
 import { readAudience } from './audienceProviders.server';
+import { readCloudflareRuntimeEnv } from './cloudflareRuntimeEnv.server';
 import type { RawItem } from './controlCenter.server';
 export interface MentionTerm { id: string; term: string; type: 'name' | 'brand' | 'handle' | 'domain'; anchors?: string[]; negatives?: string[] }
 export interface MatchedMention extends RawItem {
@@ -56,6 +57,8 @@ export async function collectMentionCoverage(terms: MentionTerm[]) {
   return { results };
 }
 export async function collectAudienceMetrics(accounts: Array<{ id: string; platform: string; url: string }>) {
-  const readings = await mapLimited(accounts, 3, async account => ({ accountId: account.id, ...await readAudience(account.platform, account.url) }));
+  // Secrets come from the Cloudflare runtime bindings (with process.env fallback), read once per call.
+  const env = await readCloudflareRuntimeEnv();
+  const readings = await mapLimited(accounts, 5, async account => ({ accountId: account.id, ...await readAudience(account.platform, account.url, env) }));
   return { readings };
 }

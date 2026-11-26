@@ -44,6 +44,19 @@ const KEYS = [
   "GOOGLE_SEARCH_CONSOLE_API_KEY",
   "BING_WEBMASTER_TOOLS_API_KEY",
   "BING_WEBMASTER_API_KEY_2",
+  // Audience provider credentials (read per request by audienceProviders.server.ts).
+  "YOUTUBE_API_KEY",
+  "X_BEARER_TOKEN",
+  "META_ACCESS_TOKEN",
+  "INSTAGRAM_BUSINESS_ACCOUNT_ID",
+  "FACEBOOK_PAGE_ACCESS_TOKEN",
+  "THREADS_ACCESS_TOKEN",
+  "TIKTOK_ACCESS_TOKEN",
+  "LINKEDIN_ACCESS_TOKEN",
+  "META_GRAPH_VERSION",
+  "LINKEDIN_VERSION",
+  // AI gateway fallback key (aiGateway.server.ts).
+  "GEMINI_API_KEY",
 ] as const;
 type CloudflareRuntimeEnv = Record<string, string | undefined>;
 

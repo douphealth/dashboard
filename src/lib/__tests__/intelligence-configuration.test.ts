@@ -3,6 +3,7 @@ import { CloudflareAccessError, requireCloudflareViewer } from "../cloudflareAcc
 import { readIntelligenceConfiguration } from "../intelligenceConfiguration.server";
 import { readAudience } from "../audienceProviders.server";
 import { collectAudienceMetrics } from "../intelligenceCollectors.server";
+import { readCloudflareRuntimeEnv } from "../cloudflareRuntimeEnv.server";
 
 vi.mock("../cloudflareAccess.server", async original => ({
   ...await original<typeof import("../cloudflareAccess.server")>(),
@@ -64,9 +65,14 @@ describe("authenticated intelligence connection status", () => {
   });
 
   it("returns only configuration status and static setup instructions, never credential values", async () => {
-    vi.stubEnv("YOUTUBE_API_KEY", "private-youtube-test-value");
-    vi.stubEnv("META_ACCESS_TOKEN", "private-meta-test-value");
-    vi.stubEnv("INSTAGRAM_BUSINESS_ACCOUNT_ID", "private-instagram-id");
+    // Secrets arrive through the Cloudflare runtime env reader, not process.env alone.
+    vi.mocked(readCloudflareRuntimeEnv).mockResolvedValueOnce({
+      CLOUDFLARE_ACCESS_TEAM_DOMAIN: "example.cloudflareaccess.com",
+      CLOUDFLARE_ACCESS_AUD: "test-audience",
+      YOUTUBE_API_KEY: "private-youtube-test-value",
+      META_ACCESS_TOKEN: "private-meta-test-value",
+      INSTAGRAM_BUSINESS_ACCOUNT_ID: "private-instagram-id",
+    });
     const result = await readIntelligenceConfiguration(new Request("https://example.com/status"));
     expect(result.connections.find(connection => connection.platform === "youtube")?.state).toBe("configured");
     expect(result.connections.find(connection => connection.platform === "instagram")?.state).toBe("configured");

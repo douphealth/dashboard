@@ -19,13 +19,16 @@ export const getSearchPerformance = createServerFn({ method: "POST" })
   });
 
 /** Owner-gated: Metricool analytics + Publer account roster. */
+/** `force` (the Refresh button) skips the short server cache. */
+const socialRange = range.extend({ force: z.boolean().optional() });
+
 export const getSocialPerformance = createServerFn({ method: "POST" })
-  .inputValidator((d) => range.parse(d))
+  .inputValidator((d) => socialRange.parse(d))
   .handler(async ({ data }) => {
     const env = await readCloudflareRuntimeEnv();
     await requireCloudflareViewer(getRequest(), env);
     setResponseHeader("Cache-Control", "private, no-store");
-    return await collectSocialPerformance(env, data.days);
+    return await collectSocialPerformance(env, data.days, { force: data.force });
   });
 
 /** Owner-gated, on-demand only: DataForSEO rank check (paid; batched + cached 6h). */

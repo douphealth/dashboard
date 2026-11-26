@@ -1,4 +1,5 @@
 import { coverageOutcome, isOwnedDomainCoverage, mapLimited } from "./intelligenceRunQuality";
+import { audienceReadingIdentity, duplicateAudienceReadingIds } from "./audienceMeasurements";
 // Client-side orchestration for the Control Center collectors.
 // Deterministic ranking always works; AI reranking is a bonus layer.
 
@@ -464,35 +465,64 @@ async function collectMentionsOnce(_useAi: boolean) {
 }
 
 let audienceFlight: Promise<Awaited<ReturnType<typeof collectAudienceOnce>>> | null = null;
-export function runAudienceCollector() {
-  if (!audienceFlight) audienceFlight = collectAudienceOnce().finally(() => { audienceFlight = null; });
+/** Refresh every tracked profile, or only `ids` (stale profiles, one card). */
+export function runAudienceCollector(ids?: string[]) {
+  if (!audienceFlight) audienceFlight = collectAudienceOnce(ids).finally(() => { audienceFlight = null; });
   return audienceFlight;
 }
-async function collectAudienceOnce() {
-  const accounts = await db.audienceAccounts.toArray();
-  const readings: Awaited<ReturnType<typeof collectAudience>>["readings"] = [];
+// Each profile can make several provider subrequests with retries, so keep each
+// server call small and run at most two at once (Pages Functions limits).
+const AUDIENCE_BATCH_SIZE = 10;
+const AUDIENCE_PARALLEL_CALLS = 2;
+const AUDIENCE_DEDUPE_MARKER = "mc-audience-reading-dedupe-v1";
+
+/** One-time removal of legacy same-day duplicate readings (random ids from before per-day ids). */
+async function removeLegacyAudienceDuplicates() {
+  try { if (localStorage.getItem(AUDIENCE_DEDUPE_MARKER)) return; } catch { /* Storage unavailable: the cleanup is idempotent. */ }
+  const duplicates = duplicateAudienceReadingIds(await db.audienceReadings.toArray());
+  if (duplicates.length) {
+    await db.audienceReadings.bulkDelete(duplicates);
+    duplicates.forEach(id => markCloudRecordDirty("audienceReadings", id, "delete"));
+  }
+  try { localStorage.setItem(AUDIENCE_DEDUPE_MARKER, new Date().toISOString()); } catch { /* Runs again next time; harmless. */ }
+}
+
+async function collectAudienceOnce(ids?: string[]) {
+  await removeLegacyAudienceDuplicates();
+  const wanted = ids ? new Set(ids) : null;
+  const accounts = (await db.audienceAccounts.toArray()).filter(a => !wanted || wanted.has(a.id));
   let accessBlocked: string | null = null;
-  for (const batch of chunksOf(accounts, 3)) {
+  const batches = await mapLimited(chunksOf(accounts, AUDIENCE_BATCH_SIZE), AUDIENCE_PARALLEL_CALLS, async batch => {
     try {
-    const response = await collectAudience({ data: { accounts: batch.map(a => ({ id: a.id, platform: a.platform, url: a.url })) } });
-    readings.push(...response.readings);
+      return (await collectAudience({ data: { accounts: batch.map(a => ({ id: a.id, platform: a.platform, url: a.url })) } })).readings;
     } catch (error) {
       const blocked = accessBlockedMessage(error);
       accessBlocked = blocked ?? accessBlocked;
-      for (const account of batch) readings.push({ accountId: account.id, followers: null, posts: null, status: "unavailable", method: "none", provider: "Audience service", confidence: "low", evidence: blocked ? `${blocked} Previous verified readings are retained.` : "Audience service did not respond. Previous verified readings are retained.", action: blocked ? "Open Mission Control through its Cloudflare Access URL, or unlock with the owner passcode, then refresh." : "Retry and inspect provider configuration.", errorCode: blocked ? "access-required" : "service-unavailable", approximate: false, identityVerified: false, capturedAt: new Date().toISOString(), sourceUrl: account.url, metricSemantics: "unavailable" });
+      return batch.map(account => ({ accountId: account.id, followers: null, posts: null, status: "unavailable" as const, method: "none" as const, provider: "Audience service", confidence: "low" as const, evidence: blocked ? `${blocked} Previous verified readings are retained.` : "Audience service did not respond. Previous verified readings are retained.", action: blocked ? "Open Mission Control through its Cloudflare Access URL, or unlock with the owner passcode, then refresh." : "Retry and inspect provider configuration.", errorCode: blocked ? "access-required" : "service-unavailable", approximate: false, identityVerified: false, capturedAt: new Date().toISOString(), sourceUrl: account.url, metricSemantics: "unavailable" as const }));
     }
-  }
+  });
+  const readings: Awaited<ReturnType<typeof collectAudience>>["readings"] = batches.flat();
   let succeeded = 0;
   for (const reading of readings) {
     const trusted = isTrustedAudienceReading(reading);
     const account = accounts.find(a => a.id === reading.accountId);
     if (trusted) {
       succeeded++;
+      // One reading per profile identity per UTC day. Every device derives the same id, so
+      // cloud sync converges. The id depends on capturedAt's UTC day, so the last refresh of
+      // the day wins that day's row; this is intended. Earlier days are never overwritten.
+      const day = reading.capturedAt.slice(0, 10);
+      const identity = JSON.stringify(audienceReadingIdentity(reading));
+      const id = await stableBootstrapId("audience-reading-v1", JSON.stringify([...audienceReadingIdentity(reading), day]));
       const prior = await db.audienceReadings.where("accountId").equals(reading.accountId).toArray();
-      const recent = prior.filter(p => isTrustedAudienceReading(p) && p.provider === reading.provider && p.providerAccountId === reading.providerAccountId && p.metricSemantics === reading.metricSemantics && Date.parse(reading.capturedAt) >= Date.parse(p.capturedAt) && Date.parse(reading.capturedAt) - Date.parse(p.capturedAt) < 12 * 3_600_000).sort((a, b) => b.capturedAt.localeCompare(a.capturedAt))[0];
-      const record = { ...reading, id: recent?.id || genId() };
+      const legacySameDay = prior.filter(p => p.id !== id && isTrustedAudienceReading(p) && p.capturedAt.slice(0, 10) === day && JSON.stringify(audienceReadingIdentity(p)) === identity).map(p => p.id);
+      const record = { ...reading, id };
       await db.audienceReadings.put(record);
       markCloudRecordDirty("audienceReadings", record.id);
+      if (legacySameDay.length) {
+        await db.audienceReadings.bulkDelete(legacySameDay);
+        legacySameDay.forEach(legacyId => markCloudRecordDirty("audienceReadings", legacyId, "delete"));
+      }
     }
     await db.audienceAccounts.update(reading.accountId, { lastCheckedAt: reading.capturedAt,
       lastStatus: trusted ? "ok" : reading.status === "ok" ? "unavailable" : reading.status,

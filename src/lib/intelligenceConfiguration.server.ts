@@ -44,8 +44,9 @@ export async function requireIntelligenceViewer(): Promise<void> {
 /** Uses the same cryptographic Access verification as the existing infrastructure endpoints. */
 export async function readIntelligenceConfiguration(request: Request | undefined) {
   const inspectedAt = new Date().toISOString();
+  let accessEnvironment: Awaited<ReturnType<typeof readCloudflareRuntimeEnv>> = {};
   try {
-    const accessEnvironment = await readCloudflareRuntimeEnv();
+    accessEnvironment = await readCloudflareRuntimeEnv();
     await requireCloudflareViewer(request, accessEnvironment);
   } catch (error) {
     return {
@@ -63,7 +64,7 @@ export async function readIntelligenceConfiguration(request: Request | undefined
 
   // Read precisely the configuration used by the current provider adapters.
   // Browser vault entries, Google sign-in and ChatGPT connectors are not consumed by them.
-  const audience = audienceCapabilities();
+  const audience = audienceCapabilities(accessEnvironment);
   return {
     status: "ok" as const,
     error: null,
