@@ -359,18 +359,41 @@ export function stripPublisherSuffix(title: string): string {
   return (title || "").replace(PUBLISHER_SUFFIX, "").trim();
 }
 
-function headlineForms(title: string): string[][] {
-  const forms = [intelTokens(title), intelTokens(stripPublisherSuffix(title))];
+type ArticleRef = { title: string; url?: string; sourceUrl?: string; source?: string; publishedAt?: string };
+
+/**
+ * A trailing " - X" is a publisher label only on an aggregator copy (Google News)
+ * or when X is that item's own source label. On an ordinary web page it can be
+ * part of the headline ("Weekly roundup - January"), so it is kept.
+ */
+function hasPublisherSuffix(item: ArticleRef): boolean {
+  const suffix = (item.title || "").match(PUBLISHER_SUFFIX)?.[0];
+  if (!suffix) return false;
+  if (isGoogleNewsUrl(item.url)) return true;
+  const label = intelTokens(item.source || "").join(" ");
+  return Boolean(label) && intelTokens(suffix).join(" ") === label;
+}
+
+function headlineForms(item: ArticleRef): string[][] {
+  const forms = [intelTokens(item.title)];
+  if (hasPublisherSuffix(item)) forms.push(intelTokens(stripPublisherSuffix(item.title)));
   return forms.filter((tokens) => tokens.join(" ").length >= 25);
 }
 
-function sameHeadline(left: string, right: string): boolean {
+/** Precomputed comparison form of an article; build once per row when comparing many. */
+export type ArticleSignature = { host: string; time: number; title: string; forms: string[][] };
+
+export function articleSignature(item: ArticleRef): ArticleSignature {
+  return { host: publisherHost(item), time: Date.parse(item.publishedAt || ""), title: item.title, forms: headlineForms(item) };
+}
+
+function sameHeadline(left: ArticleSignature, right: ArticleSignature): boolean {
   const truncated = (title: string) => /(?:\.\.\.|…)\s*$/.test(title.trim());
-  for (const a of headlineForms(left)) {
-    for (const b of headlineForms(right)) {
+  for (const a of left.forms) {
+    for (const b of right.forms) {
       if (a.join(" ") === b.join(" ")) return true;
       // Search snippets truncate long headlines with an ellipsis.
-      const [short, long, shortTitle] = a.length <= b.length ? [a, b, left] : [b, a, right];
+      const [short, long, shortTitle] = a.length <= b.length ? [a, b, left.title] : [b, a, right.title];
       if (!truncated(shortTitle) || short.length < 6) continue;
       const head = short.slice(0, -1);
       if (head.every((token, index) => token === long[index]) && long[short.length - 1]?.startsWith(short.at(-1) ?? "")) return true;
@@ -379,20 +402,19 @@ function sameHeadline(left: string, right: string): boolean {
   return false;
 }
 
+export function isSameArticleSignature(left: ArticleSignature, right: ArticleSignature): boolean {
+  if (!left.host || left.host !== right.host) return false;
+  if (Number.isFinite(left.time) && Number.isFinite(right.time) && Math.abs(left.time - right.time) > 36 * 3_600_000) return false;
+  return sameHeadline(left, right);
+}
+
 /**
  * One article retrieved twice (e.g. an opaque Google News link and the publisher
  * URL from web search): same publisher host, the same headline once a trailing
  * " - Publisher" is removed, and no conflicting publication days.
  */
-export function isSameArticle(
-  left: { title: string; url?: string; sourceUrl?: string; publishedAt?: string },
-  right: { title: string; url?: string; sourceUrl?: string; publishedAt?: string },
-): boolean {
-  const host = publisherHost(left);
-  if (!host || host !== publisherHost(right)) return false;
-  const a = Date.parse(left.publishedAt || ""), b = Date.parse(right.publishedAt || "");
-  if (Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) > 36 * 3_600_000) return false;
-  return sameHeadline(left.title, right.title);
+export function isSameArticle(left: ArticleRef, right: ArticleRef): boolean {
+  return isSameArticleSignature(articleSignature(left), articleSignature(right));
 }
 
 export function isGoogleNewsUrl(url: string | undefined): boolean {

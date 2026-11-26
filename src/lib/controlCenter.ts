@@ -1,4 +1,5 @@
 import {
+  bareHost,
   coverageOutcome,
   isMutedCoverage,
   isOwnedDomainCoverage,
@@ -256,10 +257,6 @@ export function runMentionCollector(useAi = false, options: { staleOnly?: boolea
 }
 const MENTION_STALE_MS = 6 * 3_600_000;
 const PAID_LOOKUP_INTERVAL_MS = 24 * 3_600_000;
-function siteHost(url: string): string {
-  try { return new URL(/^https?:\/\//i.test(url) ? url : `https://${url}`).hostname.toLowerCase().replace(/^www\./, ""); }
-  catch { return ""; }
-}
 async function collectMentionsOnce(_useAi: boolean, options: { staleOnly?: boolean } = {}) {
   const startedAt = Date.now();
   const enabled = groupWatchTerms(await db.watchTerms.toArray()).filter(t => t.enabled);
@@ -271,7 +268,7 @@ async function collectMentionsOnce(_useAi: boolean, options: { staleOnly?: boole
       outcome: "complete" as ReturnType<typeof coverageOutcome>, details: [] };
   }
   // Every portfolio site is owned: its pages are never external coverage.
-  const ownedHosts = [...new Set((await db.websites.toArray()).map(site => siteHost(site.url || "")).filter(Boolean))].slice(0, 100);
+  const ownedHosts = [...new Set((await db.websites.toArray()).map(site => bareHost(site.url || "")).filter(Boolean))].slice(0, 100);
   const lastPaid = (t: (typeof terms)[number]) =>
     t.records.map(r => r.lastPaidAt || "").filter(Boolean).sort().at(-1);
   // At most one paid lookup per rule per day, whichever isolate serves it.

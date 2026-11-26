@@ -10,18 +10,38 @@ export type SearchStory = {
 };
 const strength = (story: SearchStory) => story.evidenceLevel === "high" ? 2 : story.evidenceLevel === "medium" ? 1 : 0;
 
-/** Normalised headline + publisher + day; null when too short to be a safe identity. */
-export function titleKey(story: SearchStory): string | null {
+function normalisedHeadline(story: SearchStory): string | null {
   const title = story.title
     .toLowerCase()
     .replace(PUBLISHER_SUFFIX, "")
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
-  if (title.length < 25) return null;
+  return title.length < 25 ? null : title;
+}
+
+/** Normalised headline + publisher label + day; null when too short to be a safe identity. */
+export function titleKey(story: SearchStory): string | null {
+  const title = normalisedHeadline(story);
+  if (!title) return null;
   const day = story.publishedAt ? story.publishedAt.slice(0, 10) : "";
-  // Providers label one publisher differently ("Example Daily" vs its host).
-  const source = (story.sourceUrl ? publisherHost({ sourceUrl: story.sourceUrl }) : "") || (story.source || "").toLowerCase().trim();
+  const source = (story.source || "").toLowerCase().trim();
   return title + "|" + source + "|" + day;
+}
+
+/**
+ * Every title identity of a story: the publisher-label key plus, when the publisher
+ * host is known, a host key. Providers label one publisher differently ("Example
+ * Daily" vs its host), so a match on either key is the same story; adding the host
+ * key only widens merging.
+ */
+export function titleKeys(story: SearchStory): string[] {
+  const labelKey = titleKey(story);
+  if (!labelKey) return [];
+  const host = publisherHost(story);
+  if (!host) return [labelKey];
+  const day = story.publishedAt ? story.publishedAt.slice(0, 10) : "";
+  const hostKey = normalisedHeadline(story) + "|" + host + "|" + day;
+  return hostKey === labelKey ? [labelKey] : [labelKey, hostKey];
 }
 
 /** Article identity, provenance and topic relevance are independent signals. */
@@ -36,9 +56,10 @@ export function mergeResearchStories(stories: SearchStory[]): SearchStory[] {
     }
     const urlKey = canonicalWebUrl(story.url);
     // Syndicated copies of one story (same headline, same publisher, same day) merge too.
-    const tKey = titleKey(story);
-    const key = merged.has(urlKey) ? urlKey : (tKey && titleIndex.get(tKey)) || urlKey;
-    if (tKey && !titleIndex.has(tKey)) titleIndex.set(tKey, key);
+    const tKeys = titleKeys(story);
+    const titleMatch = tKeys.map((value) => titleIndex.get(value)).find((value) => value && merged.has(value));
+    const key = merged.has(urlKey) ? urlKey : titleMatch || urlKey;
+    for (const value of tKeys) if (!titleIndex.has(value)) titleIndex.set(value, key);
     const existing = merged.get(key);
     if (!existing) { merged.set(key, { ...story }); continue; }
     const stronger = strength(story) > strength(existing) ? story : existing;

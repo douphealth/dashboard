@@ -1,5 +1,5 @@
 import CollectorStatusPanel from "@/components/controlcenter/CollectorStatusPanel";
-import { isMutedCoverage, isOwnedDomainCoverage } from "@/lib/intelligenceRunQuality";
+import { bareHost, isMutedCoverage, isOwnedDomainCoverage } from "@/lib/intelligenceRunQuality";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -140,17 +140,9 @@ export default function MentionsPage() {
   }, [savedReportJson]);
   const shownReport = report ?? savedReport;
   const websites = useWebsites();
+  // Same scheme-tolerant host normalisation as the collector, so both agree.
   const ownedHosts = useMemo(
-    () =>
-      websites
-        .map((site) => {
-          try {
-            return new URL(site.url).hostname.replace(/^www\./, "").toLowerCase();
-          } catch {
-            return "";
-          }
-        })
-        .filter(Boolean),
+    () => websites.map((site) => bareHost(site.url || "")).filter(Boolean),
     [websites],
   );
   const [showUnverified, setShowUnverified] = useState(false);

@@ -2,8 +2,10 @@ import type { FeedSource, StreamItem } from "./db";
 import {
   attributedArticle,
   canonicalWebUrl,
+  articleSignature,
   isGoogleNewsUrl,
-  isSameArticle,
+  isSameArticleSignature,
+  type ArticleSignature,
   normalizeIntelText,
 } from "./intelligenceQuality";
 
@@ -57,17 +59,32 @@ export function deduplicateStreamItems(
   }
   // A Google News copy (opaque URL, " - Publisher" title) and the publisher URL of
   // the same mention are one article: same rule, status, publisher and headline.
-  const keys = [...groups.keys()];
-  for (let index = 0; index < keys.length; index++) {
-    const members = groups.get(keys[index]);
-    if (!members || members[0].kind !== "mention") continue;
-    for (let other = index + 1; other < keys.length; other++) {
-      const candidates = groups.get(keys[other]);
-      if (!candidates || scopes.get(keys[other]) !== scopes.get(keys[index])) continue;
-      const dated = (item: StreamItem) => ({ ...item, publishedAt: item.dateBasis === "published" ? item.publishedAt : undefined });
-      if (!members.some(a => candidates.some(b => isSameArticle(dated(a), dated(b))))) continue;
-      members.push(...candidates);
-      groups.delete(keys[other]);
+  // Only groups sharing a scope and publisher host are compared, and each row's
+  // comparison form is built once.
+  const dated = (item: StreamItem) => ({ ...item, publishedAt: item.dateBasis === "published" ? item.publishedAt : undefined });
+  const signatures = new Map<string, ArticleSignature[]>();
+  const buckets = new Map<string, string[]>();
+  for (const key of [...groups.keys()]) {
+    const members = groups.get(key)!;
+    if (members[0].kind !== "mention") continue;
+    const own = members.map(member => articleSignature(dated(member)));
+    const hosts = [...new Set(own.map(signature => signature.host).filter(Boolean))];
+    const bucketKeys = hosts.map(host => `${scopes.get(key)}|${host}`);
+    const target = bucketKeys
+      .flatMap(bucket => buckets.get(bucket) || [])
+      .find(candidate => signatures.get(candidate)!.some(a => own.some(b => isSameArticleSignature(a, b))));
+    if (target) {
+      groups.get(target)!.push(...members);
+      signatures.get(target)!.push(...own);
+      groups.delete(key);
+    } else {
+      signatures.set(key, own);
+    }
+    const owner = target || key;
+    for (const bucket of bucketKeys) {
+      const list = buckets.get(bucket) || [];
+      if (!list.includes(owner)) list.push(owner);
+      buckets.set(bucket, list);
     }
   }
   return [...groups.values()].map(members => {

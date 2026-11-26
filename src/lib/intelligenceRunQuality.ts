@@ -3,7 +3,8 @@ export function coverageOutcome(checked: number, failed: number, matches: number
   if (failed >= checked) return matches ? 'partial' : 'unavailable';
   return failed > 0 ? 'partial' : 'complete';
 }
-function bareHost(raw: string | undefined): string {
+/** Host of a site URL, with or without a scheme; www and a trailing dot removed. */
+export function bareHost(raw: string | undefined): string {
   if (!raw) return '';
   const value = raw.trim().toLowerCase();
   try {
