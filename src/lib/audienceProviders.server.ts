@@ -1,4 +1,4 @@
-import { AUDIENCE_HOSTS, audienceProfile, measuredCount, profileJsonMetrics } from './audienceEvidence';
+import { AUDIENCE_HOSTS, audienceHost, audienceProfile, measuredCount, profileJsonMetrics } from './audienceEvidence';
 
 export type AudienceMethod = 'official-api' | 'public-page' | 'none';
 export type AudienceMetricSemantics = 'exact' | 'rounded' | 'approximate' | 'unavailable';
@@ -112,7 +112,7 @@ async function get(
         await response.body?.cancel();
         if (json || !location || hop === 2) throw new Error('Provider redirected instead of returning the requested profile data.');
         const next = new URL(location, currentUrl);
-        const cleanHost = (value: URL) => value.hostname.toLowerCase().replace(/^(www|m)\./, '');
+        const cleanHost = (value: URL) => audienceHost(value.hostname);
         const allowed = Object.values(AUDIENCE_HOSTS).find(hosts => hosts.includes(cleanHost(new URL(url))));
         if (next.protocol !== 'https:' || next.username || next.password || next.port || !allowed?.includes(cleanHost(next))) {
           throw new Error('Provider redirected outside the selected platform. No data was accepted.');
@@ -455,7 +455,7 @@ export async function readAudience(platform: string, url: string, source?: Audie
     return unavailable(
       url,
       error instanceof Error ? error.message : 'Invalid profile URL.',
-      'Edit the profile URL before refreshing.',
+      'Correct the URL with "Edit profile" (pencil button) on the profile card, then refresh. Saved readings are kept.',
       'invalid-profile',
     );
   }
@@ -474,6 +474,8 @@ export async function readAudience(platform: string, url: string, source?: Audie
       }
       const params = new URLSearchParams({ part: 'statistics,snippet', key: apiKey });
       if (profile.channelId) params.set('id', profile.channelId);
+      // Legacy /user/Name channels are looked up by the API's own forUsername parameter.
+      else if (profile.legacyUsername) params.set('forUsername', profile.handle);
       else params.set('forHandle', profile.handle);
       const result = await get(`https://www.googleapis.com/youtube/v3/channels?${params}`);
       const item = result.items?.[0];
@@ -481,7 +483,7 @@ export async function readAudience(platform: string, url: string, source?: Audie
       if (
         !item ||
         (profile.channelId && item.id !== profile.channelId) ||
-        (!profile.channelId && returnedHandle && !sameHandle(returnedHandle, profile.handle))
+        (!profile.channelId && !profile.legacyUsername && returnedHandle && !sameHandle(returnedHandle, profile.handle))
       ) {
         return unavailable(
           profile.url,
@@ -615,6 +617,12 @@ export async function readAudience(platform: string, url: string, source?: Audie
     }
 
     if (platform === 'linkedin') {
+      if (new URL(url).pathname.split('/').filter(Boolean)[0] === 'showcase') {
+        return unavailable(profile.url,
+          'LinkedIn showcase page follower counts are not supported by this integration.',
+          'Track the parent LinkedIn /company/ URL with authorized Organization API access.',
+          'unsupported-profile', 'LinkedIn Organization API');
+      }
       if (new URL(url).pathname.split('/').filter(Boolean)[0] !== 'company') {
         return unavailable(profile.url,
           'Personal LinkedIn follower counts are not supported by this integration.',

@@ -1,8 +1,8 @@
 import SocialPerformanceDashboard from "@/components/growth/SocialPerformanceDashboard";
 import CollectorStatusPanel from "@/components/controlcenter/CollectorStatusPanel";
 import AudienceConnectionsPanel from "@/components/controlcenter/AudienceConnectionsPanel";
-import { audienceProfile, audienceProfileKey } from "@/lib/audienceEvidence";
-import { audienceMeasurementSummary } from "@/lib/audienceMeasurements";
+import { detectAudiencePlatform, validateProfileUrl } from "@/lib/audienceEvidence";
+import { audienceMeasurementSummary, sameProviderAccounts } from "@/lib/audienceMeasurements";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BadgeCheck,
@@ -48,7 +48,7 @@ const PLATFORMS: {
     id: "youtube",
     label: "YouTube",
     hint: "https://youtube.com/@handle",
-    hosts: ["youtube.com", "youtu.be"],
+    hosts: ["youtube.com"],
   },
   { id: "x", label: "X", hint: "https://x.com/handle", hosts: ["x.com", "twitter.com"] },
   {
@@ -121,6 +121,29 @@ function Sparkline({ readings }: { readings: AudienceReading[] }) {
   );
 }
 
+type Summary = ReturnType<typeof audienceMeasurementSummary>;
+const STALE_MS = 12 * 3_600_000;
+const signed = (value: number) => `${value > 0 ? "+" : ""}${nf.format(value)}`;
+const windowLabel = (days: number | null) =>
+  days === null ? "" : days < 1.5 ? "1 day" : `${Math.round(days)} days`;
+/** Change text: exact delta, or a rounded change with the range the true change lies in. */
+function changeLabel(summary: Summary): string | null {
+  if (summary.delta !== null) return signed(summary.delta);
+  const rounded = summary.roundedDelta;
+  if (!rounded) return null;
+  if (rounded.withinRounding) return "Within rounding";
+  return `~${signed(rounded.value)}`;
+}
+function changeDetail(summary: Summary): string | null {
+  const { previous, roundedDelta, windowDays } = summary;
+  if (!previous) return null;
+  const since = `over ${windowLabel(windowDays)} (since ${new Date(previous.capturedAt).toLocaleString()})`;
+  if (summary.delta !== null) return `Change ${since} · same provider and metric`;
+  if (!roundedDelta) return null;
+  const range = roundedDelta.low === roundedDelta.high ? "" : ` · true change between ${signed(roundedDelta.low)} and ${signed(roundedDelta.high)}`;
+  return `Rounded source counts · change ${since}${range}`;
+}
+
 function countLabel(reading?: AudienceReading) {
   if (reading?.followers === null || reading?.followers === undefined) return "Unavailable";
   return `${reading.metricSemantics === "approximate" || reading.metricSemantics === "rounded" ? "~" : ""}${nf.format(reading.followers)}`;
@@ -143,6 +166,7 @@ export default function AudiencePage() {
   const mutationLock = useRef(false);
   const [editingAccount, setEditingAccount] = useState("");
   const [editLabel, setEditLabel] = useState("");
+  const [editUrl, setEditUrl] = useState("");
   const [confirmRemoval, setConfirmRemoval] = useState("");
   const [report, setReport] = useState<Awaited<ReturnType<typeof runAudienceCollector>> | null>(
     null,
@@ -189,6 +213,14 @@ export default function AudiencePage() {
       ),
     [accounts, byAccount, measurementNow],
   );
+  const sameChannel = useMemo(
+    () => sameProviderAccounts(accounts, new Map([...summaries].map(([id, summary]) => [id, summary.latest]))),
+    [accounts, summaries],
+  );
+  const accountName = (id: string) => {
+    const account = accounts.find((item) => item.id === id);
+    return account ? account.label || account.handle : id;
+  };
   const officialCount = [...summaries.values()].filter(
     (summary) => summary.latest?.method === "official-api",
   ).length;
@@ -217,15 +249,17 @@ export default function AudiencePage() {
 
   useEffect(() => {
     if (autoRefreshStarted.current || !accounts.length) return;
-    const stale = accounts.some(
-      (account) =>
-        !account.lastCheckedAt ||
-        Date.now() - new Date(account.lastCheckedAt).getTime() > 12 * 3_600_000,
-    );
-    if (!stale) return;
+    // Re-check only the profiles that are stale, not every profile.
+    const stale = accounts
+      .filter(
+        (account) =>
+          !account.lastCheckedAt || Date.now() - new Date(account.lastCheckedAt).getTime() > STALE_MS,
+      )
+      .map((account) => account.id);
+    if (!stale.length) return;
     autoRefreshStarted.current = true;
     setBusy(true);
-    void runAudienceCollector()
+    void runAudienceCollector(stale)
       .then(setReport)
       .catch(() => {
         // Account/collector status surfaces failures; auto-refresh stays quiet.
@@ -234,60 +268,19 @@ export default function AudiencePage() {
   }, [accounts]);
 
   const addAccount = async () => {
-    const clean = url.trim();
-    if (!clean || mutationLock.current) return;
-    if (/^[a-z][a-z0-9+.-]*:/i.test(clean) && !/^https?:\/\//i.test(clean)) {
-      toast.error("Use an HTTP or HTTPS profile URL");
+    if (!url.trim() || mutationLock.current) return;
+    const check = validateProfileUrl(platform, url, accounts);
+    if (!check.ok) {
+      if (check.duplicateOf) toast.info(check.message);
+      else toast.error(check.message, check.description ? { description: check.description } : undefined);
       return;
     }
-    const normalised = /^https?:\/\//i.test(clean) ? clean : `https://${clean}`;
-    let parsed: URL;
-    try {
-      parsed = new URL(normalised);
-    } catch {
-      toast.error("That does not look like a valid profile URL");
-      return;
-    }
-
-    const config = PLATFORMS.find((item) => item.id === platform);
-    const host = parsed.hostname.replace(/^www\./, "").toLowerCase();
-    const matchesPlatform = config?.hosts.some(
-      (allowed) => host === allowed || host.endsWith(`.${allowed}`),
-    );
-    if (!matchesPlatform) {
-      toast.error(`URL does not look like a ${config?.label || platform} profile`, {
-        description: `Detected host: ${host}`,
-      });
-      return;
-    }
-
-    let profile: ReturnType<typeof audienceProfile>;
-    try {
-      profile = audienceProfile(platform, normalised);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Invalid profile URL");
-      return;
-    }
-
-    const key = audienceProfileKey(platform, normalised);
-    const duplicate = accounts.find((account) => {
-      try {
-        return audienceProfileKey(account.platform, account.url) === key;
-      } catch {
-        return account.url.toLowerCase() === profile.url.toLowerCase();
-      }
-    });
-    if (duplicate) {
-      toast.info("This profile is already tracked");
-      return;
-    }
-
-    const handle = profile.handle || profile.channelId || host;
+    const { handle } = check;
     const record = {
       id: genId(),
       platform,
       handle,
-      url: profile.url,
+      url: check.url,
       createdAt: new Date().toISOString(),
     };
     mutationLock.current = true;
@@ -314,10 +307,10 @@ export default function AudiencePage() {
     }
   };
 
-  const refresh = async () => {
+  const refresh = async (ids?: string[]) => {
     setBusy(true);
     try {
-      const result = await runAudienceCollector();
+      const result = await runAudienceCollector(ids);
       setReport(result);
       if (!result.updated) toast.info("Add a profile before refreshing");
       else if (!result.succeeded)
@@ -409,6 +402,9 @@ export default function AudiencePage() {
         "Provider",
         "Method",
         "Delta",
+        "Rounded delta",
+        "Rounded delta range",
+        "Delta window (days)",
         "Compared with",
         "Last attempt",
         "Last status",
@@ -428,6 +424,9 @@ export default function AudiencePage() {
           summary.latest?.provider,
           summary.latest?.method,
           summary.delta,
+          summary.roundedDelta ? summary.roundedDelta.value : undefined,
+          summary.roundedDelta ? `${summary.roundedDelta.low}..${summary.roundedDelta.high}` : undefined,
+          summary.windowDays === null ? undefined : summary.windowDays.toFixed(1),
           summary.previous?.capturedAt,
           account.lastCheckedAt,
           account.lastStatus,
@@ -668,7 +667,8 @@ export default function AudiencePage() {
                 </thead>
                 <tbody>
                   {visibleAccounts.map((account) => {
-                    const { latest, previous, current, delta } = summaries.get(account.id)!;
+                    const summary = summaries.get(account.id)!;
+                    const { latest, current } = summary;
                     return (
                       <tr key={account.id}>
                         <td>
@@ -708,13 +708,10 @@ export default function AudiencePage() {
                           </small>
                         </td>
                         <td>
-                          {delta === null
-                            ? "Not comparable"
-                            : `${delta > 0 ? "+" : ""}${nf.format(delta)}`}
+                          {changeLabel(summary) ?? "Not comparable"}
                           <small>
-                            {delta !== null && previous
-                              ? `Since ${new Date(previous.capturedAt).toLocaleString()}`
-                              : "Two exact readings from the same provider are required."}
+                            {changeDetail(summary) ??
+                              "Two comparable readings at least 20 hours apart are required."}
                           </small>
                         </td>
                         <td>
@@ -745,7 +742,14 @@ export default function AudiencePage() {
           ) : (
             <div className="intel-profile-grid">
               {visibleAccounts.map((account) => {
-                const { latest, series, previous, current, delta } = summaries.get(account.id)!;
+                const summary = summaries.get(account.id)!;
+                const { latest, series, current } = summary;
+                // Rounded counts show a trend direction only when the change is outside the rounding.
+                const delta =
+                  summary.delta ??
+                  (summary.roundedDelta && !summary.roundedDelta.withinRounding
+                    ? summary.roundedDelta.value
+                    : null);
                 const DeltaIcon =
                   delta === null || delta === 0 ? Minus : delta > 0 ? TrendingUp : TrendingDown;
                 const platformName =
@@ -782,10 +786,22 @@ export default function AudiencePage() {
                         <button
                           type="button"
                           className="intel-icon-button"
-                          aria-label={`Edit label for ${account.handle}`}
+                          aria-label={`Refresh ${account.handle} now`}
+                          title="Refresh this profile"
+                          disabled={busy}
+                          onClick={() => void refresh([account.id])}
+                        >
+                          <RefreshCw size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="intel-icon-button"
+                          aria-label={`Edit profile ${account.handle}`}
+                          title="Edit profile"
                           onClick={() => {
                             setEditingAccount(account.id);
                             setEditLabel(account.label || "");
+                            setEditUrl(account.url);
                           }}
                         >
                           <Pencil size={14} />
@@ -815,14 +831,41 @@ export default function AudiencePage() {
                         className="intel-form mt-4"
                         onSubmit={(event) => {
                           event.preventDefault();
+                          const urlChanged = editUrl.trim() !== account.url;
+                          const check = urlChanged
+                            ? validateProfileUrl(account.platform, editUrl, accounts, account.id)
+                            : null;
+                          if (check && !check.ok) {
+                            toast.error(check.message, check.description ? { description: check.description } : undefined);
+                            return;
+                          }
                           void changeAccount(account.id, async () => {
                             await db.audienceAccounts.update(account.id, {
                               label: editLabel.trim(),
+                              // A new URL keeps saved readings (only the same provider
+                              // identity joins the old series) but clears the old status, so
+                              // the card never shows the previous identity's state as current.
+                              ...(check?.ok
+                                ? {
+                                    url: check.url,
+                                    handle: check.handle,
+                                    lastStatus: undefined,
+                                    lastCheckedAt: undefined,
+                                    lastSuccessAt: undefined,
+                                    lastError: undefined,
+                                    lastAction: undefined,
+                                    lastEvidence: undefined,
+                                  }
+                                : {}),
                             });
                             markCloudRecordDirty("audienceAccounts", account.id);
                             queueCloudPush();
                             setEditingAccount("");
-                            toast.success("Profile label updated");
+                            toast.success(check?.ok ? "Profile updated" : "Profile label updated", {
+                              description: check?.ok
+                                ? "Refresh this profile to measure the new URL. Saved readings are kept."
+                                : undefined,
+                            });
                           });
                         }}
                       >
@@ -834,9 +877,22 @@ export default function AudiencePage() {
                             placeholder="Optional · e.g. GearUpToFit main channel"
                           />
                         </label>
+                        <label className="intel-field">
+                          Profile URL
+                          <input
+                            value={editUrl}
+                            onChange={(event) => setEditUrl(event.target.value)}
+                            placeholder={PLATFORMS.find((item) => item.id === account.platform)?.hint}
+                            required
+                          />
+                          <small>
+                            Same platform only. Readings from a different account never join this
+                            profile&apos;s history.
+                          </small>
+                        </label>
                         <div className="flex gap-2">
                           <button type="submit" className="btn-primary" disabled={Boolean(pending)}>
-                            Save label
+                            Save profile
                           </button>
                           <button
                             type="button"
@@ -868,18 +924,25 @@ export default function AudiencePage() {
                         className={`flex items-center gap-1 text-sm font-semibold tabular-nums ${delta !== null && delta > 0 ? "text-success" : delta !== null && delta < 0 ? "text-destructive" : "text-muted-foreground"}`}
                       >
                         <DeltaIcon size={15} />
-                        {delta === null ? "—" : `${delta > 0 ? "+" : ""}${nf.format(delta)}`}
+                        {changeLabel(summary) ?? "—"}
                       </div>
                     </div>
                     <p className="text-[11px] leading-relaxed text-muted-foreground">
-                      {delta !== null && previous
-                        ? `Change since ${new Date(previous.capturedAt).toLocaleString()} · same provider and metric`
-                        : latest?.metricSemantics === "rounded"
-                          ? "Rounded source count. Exact growth is not calculated."
-                          : latest?.metricSemantics === "approximate"
-                            ? "Approximate source count. Exact growth is not calculated."
-                            : "Growth requires two comparable exact measurements."}
+                      {changeDetail(summary) ??
+                        (latest?.metricSemantics === "approximate"
+                          ? "Approximate source count. Exact growth is not calculated."
+                          : "Growth requires two comparable readings at least 20 hours apart.")}
                     </p>
+                    {sameChannel.has(account.id) && (
+                      <p className="mt-2 rounded-lg border border-warning/25 bg-warning/5 p-2 text-[11px] leading-relaxed">
+                        Same {latest?.provider || "provider"} account as{" "}
+                        {sameChannel
+                          .get(account.id)!
+                          .map(accountName)
+                          .join(", ")}
+                        . Remove one of these profiles so this audience is not tracked twice.
+                      </p>
+                    )}
                     <div className="intel-profile-spark">
                       <Sparkline readings={series} />
                     </div>
@@ -1036,7 +1099,12 @@ export default function AudiencePage() {
                   Public profile URL
                   <input
                     value={url}
-                    onChange={(event) => setUrl(event.target.value)}
+                    onChange={(event) => {
+                      setUrl(event.target.value);
+                      // Pre-select the platform the pasted URL belongs to.
+                      const detected = detectAudiencePlatform(event.target.value);
+                      if (detected) setPlatform(detected as AudiencePlatform);
+                    }}
                     placeholder={PLATFORMS.find((item) => item.id === platform)?.hint}
                     required
                   />
