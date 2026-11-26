@@ -43,6 +43,23 @@ export type SocialPerformance = {
   publerInsights?: PublerWorkspaceInsight[]; topPosts?: TopPost[];
 };
 
+/**
+ * Queue totals that never present a Publer failure as 0. `queued`/`empty` are null when no
+ * account's queue is known; `lowerBound` is set when some queues are unknown or a list was capped.
+ */
+export function publerQueueSummary(accounts: readonly PublerAccount[]) {
+  const known = accounts.filter((a) => a.scheduled !== null);
+  const unknown = accounts.length - known.length;
+  const allUnknown = accounts.length > 0 && known.length === 0;
+  return {
+    queued: allUnknown ? null : known.reduce((s, a) => s + (a.scheduled as number), 0),
+    lowerBound: unknown > 0 || known.some((a) => a.scheduledCapped),
+    empty: allUnknown ? null : known.filter((a) => !a.locked && a.scheduled === 0 && !a.scheduledCapped).length,
+    known: known.length,
+    unknown,
+  };
+}
+
 type Metric = { value?: number | null } | undefined;
 const mv = (m: Metric) => (typeof m?.value === "number" && Number.isFinite(m.value) ? m.value : null);
 /** Engagement as Publer defines it: reactions + comments + shares + post clicks (+ saves where reported). */

@@ -4,7 +4,7 @@ import { AlertTriangle, CalendarClock, Copy, ExternalLink, Lock, RefreshCw, Sear
 import { toast } from "sonner";
 import { useServerFn } from "@tanstack/react-start";
 import { getSocialPerformance } from "@/lib/growthData.functions";
-import { RATE_MIN_REACH, audienceSeries, growth, pctChange, sortTopPosts, sumPeriod, totalAudience, unifiedBrands, type PeriodValue, type PublerAccount, type SocialPerformance, type TopPostSort } from "@/lib/socialPerformance";
+import { RATE_MIN_REACH, audienceSeries, growth, pctChange, publerQueueSummary, sortTopPosts, sumPeriod, totalAudience, unifiedBrands, type PeriodValue, type PublerAccount, type SocialPerformance, type TopPostSort } from "@/lib/socialPerformance";
 import { readOwnerPasscode } from "@/lib/ownerPasscode";
 import OwnerUnlock from "@/components/OwnerUnlock";
 import { Delta, Kpi, Segmented, Spark, chartTooltip, nf } from "./GrowthUI";
@@ -14,6 +14,8 @@ const NET_LABEL: Record<string, string> = { instagram: "Instagram", facebook: "F
 const label = (n: string) => NET_LABEL[n] ?? NET_LABEL[n.split("_")[0]] ?? n;
 /** A failed queue read is "unknown"; a capped list is a lower bound ("100+"). */
 const queueText = (a: PublerAccount) => a.scheduled === null ? null : `${a.scheduled}${a.scheduledCapped ? "+" : ""}`;
+/** Top posts rendered at once; the sort and filters still run over every account's selection. */
+const POSTS_PAGE = 60;
 
 export default function SocialPerformanceDashboard() {
   const load = useServerFn(getSocialPerformance);
@@ -28,6 +30,7 @@ export default function SocialPerformanceDashboard() {
   const [postWs, setPostWs] = useState("all");
   const [postQ, setPostQ] = useState("");
   const [acctSort, setAcctSort] = useState<"workspace" | "reach" | "engagement" | "queue">("workspace");
+  const [postLimit, setPostLimit] = useState(POSTS_PAGE);
 
   // `force` (the Refresh button) bypasses the server's short cache; period changes stay cached.
   const run = useCallback(async (force = false) => {
@@ -44,21 +47,22 @@ export default function SocialPerformanceDashboard() {
   const channelCount = brands.reduce((s, b) => s + b.channels.length, 0);
   const pub = data?.publerAccounts ?? [];
   const all = useMemo(() => (data ? unifiedBrands(data) : []), [data]);
-  const queued = pub.reduce((s, a) => s + (a.scheduled ?? 0), 0);
-  const queueCapped = pub.some((a) => a.scheduledCapped);
-  const queueUnknown = pub.filter((a) => a.scheduled === null).length;
-  const idle = pub.filter((a) => !a.locked && a.scheduled === 0 && !a.scheduledCapped).length;
+  // Unknown queues (Publer errors) are never summed as 0: "—" when none is known, "N+" when some are.
+  const queue = publerQueueSummary(pub);
   const ins = data?.publerInsights ?? [];
   const pReach = sumPeriod(ins.map((i) => i.reach));
   const pEng = sumPeriod(ins.map((i) => i.engagement));
   const pViews = sumPeriod(ins.map((i) => i.videoViews));
   const pClicks = sumPeriod(ins.map((i) => i.linkClicks));
+  // Publer insights are per workspace, so this KPI row ignores the network filter; say so on every card.
+  const allNets = network === "all" ? "" : "all networks · ";
   const rate = (e: PeriodValue, r: PeriodValue) => (e.current !== null && r.current ? (e.current / r.current) * 100 : null);
   const posts = useMemo(() => {
     const q = postQ.trim().toLowerCase();
     const list = (data?.topPosts ?? []).filter((p) => (postWs === "all" || p.workspace === postWs) && (network === "all" || p.provider === network || p.provider.startsWith(network)) && (!q || `${p.text} ${p.accountName}`.toLowerCase().includes(q)));
     return sortTopPosts(list, postSort);
   }, [data, postSort, postWs, postQ, network]);
+  useEffect(() => setPostLimit(POSTS_PAGE), [data, postSort, postWs, postQ, network]);
   const workspaces = useMemo(() => [...new Set(pub.map((a) => a.workspace))].sort((a, b) => a.localeCompare(b)), [pub]);
   const accounts = useMemo(() => {
     const k = (a: (typeof pub)[number]) => acctSort === "reach" ? a.stats?.reach ?? -1 : acctSort === "engagement" ? a.stats?.engagement ?? -1 : a.scheduled ?? -1;
@@ -101,17 +105,17 @@ export default function SocialPerformanceDashboard() {
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Kpi label="Total followers" value={nf.format(tot.latest)} hint={`${channelCount} tracked channels`} delta={tot.measured ? <span className={`text-xs font-semibold tabular-nums ${tot.change >= 0 ? "text-success" : "text-destructive"}`}>{tot.change >= 0 ? "+" : ""}{nf.format(tot.change)}</span> : <span className="text-xs text-muted-foreground">Change not measured</span>} />
         <Kpi label="Instagram reach" value={igChannels.length && igReachFailed === igChannels.length ? "—" : nf.format(igReach)} accent="info" hint={igReachFailed ? `${igReachFailed} of ${igChannels.length} Instagram channels unavailable` : `sum over ${days} days`} />
-        <Kpi label="Posts queued" value={`${queued}${queueCapped ? "+" : ""}`} accent="success" hint={queueUnknown ? `queue unknown for ${queueUnknown} accounts (Publer error)` : "scheduled in Publer"} />
-        <Kpi label="Accounts with empty queue" value={String(idle)} accent="warning" hint={`of ${pub.length - queueUnknown} Publer accounts with a known queue`} />
+        <Kpi label="Posts queued" value={queue.queued === null ? "—" : `${queue.queued}${queue.lowerBound ? "+" : ""}`} accent="success" hint={queue.unknown ? `queue unknown for ${queue.unknown} of ${pub.length} accounts (Publer error)` : "scheduled in Publer"} />
+        <Kpi label="Accounts with empty queue" value={queue.empty === null ? "—" : String(queue.empty)} accent="warning" hint={queue.empty === null ? "no Publer account's queue could be read" : `of ${queue.known} Publer accounts with a known queue`} />
       </div>
 
       {ins.length > 0 && (
         <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
-          <Kpi label="Post reach" value={pReach.current === null ? "—" : nf.format(pReach.current)} accent="info" hint={`Publer · ${network === "all" ? "" : "all networks · "}${days} days vs previous ${days}`} delta={<Delta pct={pctChange(pReach)} />} />
-          <Kpi label="Engagements" value={pEng.current === null ? "—" : nf.format(pEng.current)} accent="success" hint="reactions, comments, shares, clicks" delta={<Delta pct={pctChange(pEng)} />} />
-          <Kpi label="Engagement rate" value={rate(pEng, pReach) === null ? "—" : `${rate(pEng, pReach)!.toFixed(2)}%`} hint="engagements per 100 people reached" delta={<Delta pct={pReach.previous && pEng.previous !== null && rate(pEng, pReach) !== null ? ((rate(pEng, pReach)! - (pEng.previous / pReach.previous) * 100) / ((pEng.previous / pReach.previous) * 100 || 1)) * 100 : null} />} />
-          <Kpi label="Video views" value={pViews.current === null ? "—" : nf.format(pViews.current)} hint="3-second plays" delta={<Delta pct={pctChange(pViews)} />} />
-          <Kpi label="Link clicks" value={pClicks.current === null ? "—" : nf.format(pClicks.current)} accent="warning" hint="clicks to your sites" delta={<Delta pct={pctChange(pClicks)} />} />
+          <Kpi label="Post reach" value={pReach.current === null ? "—" : nf.format(pReach.current)} accent="info" hint={`Publer · ${allNets}${days} days vs previous ${days}`} delta={<Delta pct={pctChange(pReach)} />} />
+          <Kpi label="Engagements" value={pEng.current === null ? "—" : nf.format(pEng.current)} accent="success" hint={`${allNets}reactions, comments, shares, clicks`} delta={<Delta pct={pctChange(pEng)} />} />
+          <Kpi label="Engagement rate" value={rate(pEng, pReach) === null ? "—" : `${rate(pEng, pReach)!.toFixed(2)}%`} hint={`${allNets}engagements per 100 people reached`} delta={<Delta pct={pReach.previous && pEng.previous !== null && rate(pEng, pReach) !== null ? ((rate(pEng, pReach)! - (pEng.previous / pReach.previous) * 100) / ((pEng.previous / pReach.previous) * 100 || 1)) * 100 : null} />} />
+          <Kpi label="Video views" value={pViews.current === null ? "—" : nf.format(pViews.current)} hint={`${allNets}3-second plays`} delta={<Delta pct={pctChange(pViews)} />} />
+          <Kpi label="Link clicks" value={pClicks.current === null ? "—" : nf.format(pClicks.current)} accent="warning" hint={`${allNets}clicks to your sites`} delta={<Delta pct={pctChange(pClicks)} />} />
         </div>
       )}
 
@@ -120,10 +124,7 @@ export default function SocialPerformanceDashboard() {
           {all.map((u) => {
             const chans = u.brand?.channels ?? [];
             const fol = chans.reduce((s, c) => s + (growth(c.followers).latest ?? 0), 0);
-            const q = u.accounts.reduce((s, a) => s + (a.scheduled ?? 0), 0);
-            const qCapped = u.accounts.some((a) => a.scheduledCapped);
-            const qUnknown = u.accounts.filter((a) => a.scheduled === null).length;
-            const empty = u.accounts.filter((a) => !a.locked && a.scheduled === 0 && !a.scheduledCapped).length;
+            const bq = publerQueueSummary(u.accounts);
             const locked = u.accounts.filter((a) => a.locked).length;
             const nets = [...new Set([...chans.map((c) => c.network), ...u.accounts.map((a) => a.provider)])];
             return (
@@ -139,8 +140,8 @@ export default function SocialPerformanceDashboard() {
                 </div>
                 <div className="grid grid-cols-3 gap-2 text-center">
                   <div className="rounded-lg bg-muted/30 p-2"><div className="text-sm font-bold tabular-nums">{u.brand ? nf.format(fol) : "—"}</div><div className="text-[10px] text-muted-foreground">followers</div></div>
-                  <div className="rounded-lg bg-muted/30 p-2"><div className="text-sm font-bold tabular-nums text-success">{qUnknown && qUnknown === u.accounts.length ? "—" : `${q}${qCapped ? "+" : ""}`}</div><div className="text-[10px] text-muted-foreground">{qUnknown ? `queued · ${qUnknown} unknown` : "queued"}</div></div>
-                  <div className="rounded-lg bg-muted/30 p-2"><div className={`text-sm font-bold tabular-nums ${empty ? "text-warning" : ""}`}>{qUnknown && qUnknown === u.accounts.length ? "—" : empty}</div><div className="text-[10px] text-muted-foreground">empty queues</div></div>
+                  <div className="rounded-lg bg-muted/30 p-2"><div className="text-sm font-bold tabular-nums text-success">{bq.queued === null ? "—" : `${bq.queued}${bq.lowerBound ? "+" : ""}`}</div><div className="text-[10px] text-muted-foreground">{bq.unknown ? `queued · ${bq.unknown} unknown` : "queued"}</div></div>
+                  <div className="rounded-lg bg-muted/30 p-2"><div className={`text-sm font-bold tabular-nums ${bq.empty ? "text-warning" : ""}`}>{bq.empty === null ? "—" : bq.empty}</div><div className="text-[10px] text-muted-foreground">empty queues</div></div>
                 </div>
                 {(() => {
                   // Insights are attached by normalized workspace name; a brand may span several workspaces.
@@ -218,7 +219,7 @@ export default function SocialPerformanceDashboard() {
           </div>
           <p className="text-[11px] text-muted-foreground">Posts published in the last {days} days, measured by Publer (up to 3 pages per account). Per account: its 10 most engaged, 5 highest-reach, 5 most-viewed and 5 newest posts{postSort === "rate" ? `; Best rate ranks engagements per person reached for posts with at least ${RATE_MIN_REACH} reach` : ""}.</p>
           <div className="grid gap-2">
-            {posts.map((p, i) => (
+            {posts.slice(0, postLimit).map((p, i) => (
               <div key={p.id} className="card-glass flex flex-col gap-2 p-3 sm:flex-row sm:items-start">
                 <div className="flex shrink-0 items-center gap-2 sm:w-8 sm:flex-col"><span className="text-xs font-black tabular-nums text-muted-foreground">#{i + 1}</span></div>
                 <div className="min-w-0 flex-1">
@@ -243,6 +244,11 @@ export default function SocialPerformanceDashboard() {
               </div>
             ))}
             {!posts.length && <div className="text-xs text-muted-foreground">{busy ? "Loading…" : "No measured posts in this period."}</div>}
+            {posts.length > postLimit && (
+              <button type="button" className="btn-secondary justify-self-center text-xs" onClick={() => setPostLimit((n) => n + POSTS_PAGE)}>
+                Show more ({nf.format(posts.length - postLimit)} of {nf.format(posts.length)} left)
+              </button>
+            )}
           </div>
         </div>
       ) : (

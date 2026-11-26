@@ -38,17 +38,24 @@ export const MISSION_CONTROL_VOICE_VOCABULARY = [
   "AEO",
 ];
 
-function apiKey(): string | undefined {
-  return process.env["LOVABLE_API_KEY"];
+/**
+ * Keys come from the env passed in (callers read readCloudflareRuntimeEnv() once per request,
+ * because process.env can be empty on Cloudflare). A passed env is authoritative; without one,
+ * process.env is used as before.
+ */
+export type GatewayEnv = Record<string, string | undefined>;
+
+function apiKey(env: GatewayEnv = process.env): string | undefined {
+  return env["LOVABLE_API_KEY"];
 }
 
-function geminiKey(): string | undefined {
-  return process.env["GEMINI_API_KEY"];
+function geminiKey(env: GatewayEnv = process.env): string | undefined {
+  return env["GEMINI_API_KEY"];
 }
 
-export function gatewayStatus() {
-  const lovable = Boolean(apiKey());
-  const gemini = Boolean(geminiKey());
+export function gatewayStatus(env?: GatewayEnv) {
+  const lovable = Boolean(apiKey(env));
+  const gemini = Boolean(geminiKey(env));
   return {
     configured: lovable || gemini,
     lovable,
@@ -56,8 +63,8 @@ export function gatewayStatus() {
   };
 }
 
-export function hasGateway(): boolean {
-  return gatewayStatus().configured;
+export function hasGateway(env?: GatewayEnv): boolean {
+  return gatewayStatus(env).configured;
 }
 
 export class GatewayError extends Error {
@@ -75,9 +82,10 @@ export class GatewayError extends Error {
 export async function transcribeAudio(
   file: File,
   language?: string,
+  env?: GatewayEnv,
 ): Promise<{ text: string; provider: "lovable" | "gemini" } | null> {
-  const key = apiKey();
-  const directGemini = geminiKey();
+  const key = apiKey(env);
+  const directGemini = geminiKey(env);
   let triedDirectGemini = false;
 
   // Prefer direct Gemini 3.5 Transcribe when configured because it supports
@@ -85,7 +93,7 @@ export async function transcribeAudio(
   // proper nouns. Lovable remains the resilient fallback.
   if (directGemini) {
     triedDirectGemini = true;
-    const primary = await transcribeAudioWithGemini(file, language).catch(() => null);
+    const primary = await transcribeAudioWithGemini(file, language, env).catch(() => null);
     if (primary?.text) return primary;
   }
 
@@ -139,12 +147,12 @@ export async function transcribeAudio(
     }
     const trimmed = text.trim();
     if (trimmed) return { text: trimmed, provider: "lovable" };
-    return transcribeAudioWithGemini(file, language);
+    return transcribeAudioWithGemini(file, language, env);
   } catch (error) {
     // If the Lovable transcription path is unavailable or rate-limited, use
     // the configured direct Gemini key rather than dropping to browser STT.
     if (!triedDirectGemini) {
-      const fallback = await transcribeAudioWithGemini(file, language).catch(() => null);
+      const fallback = await transcribeAudioWithGemini(file, language, env).catch(() => null);
       if (fallback) return fallback;
     }
     throw error;
@@ -327,8 +335,9 @@ export function extractGeminiInteractionTranscript(payload: unknown): string {
 async function transcribeAudioWithGemini(
   file: File,
   language?: string,
+  env?: GatewayEnv,
 ): Promise<{ text: string; provider: "gemini" } | null> {
-  const key = geminiKey();
+  const key = geminiKey(env);
   if (!key) return null;
 
   const controller = new AbortController();
@@ -386,8 +395,9 @@ export async function responsesJson<T = Record<string, unknown>>(opts: {
   schema: Record<string, unknown>;
   effort?: "low" | "medium" | "high";
   signal?: AbortSignal;
+  env?: GatewayEnv;
 }): Promise<T | null> {
-  const key = apiKey();
+  const key = apiKey(opts.env);
   if (!key) return geminiResponsesJson<T>(opts);
 
   const res = await fetch(`${GATEWAY}/responses`, {
@@ -463,8 +473,9 @@ async function geminiResponsesJson<T>(opts: {
   schema: Record<string, unknown>;
   effort?: "low" | "medium" | "high";
   signal?: AbortSignal;
+  env?: GatewayEnv;
 }): Promise<T | null> {
-  const key = geminiKey();
+  const key = geminiKey(opts.env);
   if (!key) return null;
   const contents: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = opts.parts.map((part) => {
     if (part.type === "input_text") return { text: part.text };

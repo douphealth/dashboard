@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { ANTHROPIC_BASE, ANTHROPIC_KEY, ANTHROPIC_SMALL_MODEL } from "@/lib/anthropicServer";
 import { hasGateway, responsesJson, type ResponseInputPart } from "@/lib/aiGateway.server";
+import { readCloudflareRuntimeEnv } from "@/lib/cloudflareRuntimeEnv.server";
 
 const FileSchema = z.object({
   name: z.string().max(400),
@@ -275,8 +276,10 @@ function buildParts(data: z.infer<typeof InputSchema>): ResponseInputPart[] {
 export const aiParseImport = createServerFn({ method: "POST" })
   .inputValidator((input: unknown) => InputSchema.parse(input))
   .handler(async ({ data }) => {
+    // Gateway keys may exist only as Cloudflare bindings, so read the runtime env once per request.
+    const env = await readCloudflareRuntimeEnv();
     // ── Preferred path: Lovable AI Gateway (multimodal, strict JSON) ────────
-    if (hasGateway()) {
+    if (hasGateway(env)) {
       const parts = buildParts(data);
       const result = await responsesJson<GatewayResult>({
         system: SYSTEM_PROMPT,
@@ -284,6 +287,7 @@ export const aiParseImport = createServerFn({ method: "POST" })
         schemaName: "import_extraction",
         schema: STRICT_SCHEMA,
         effort: "low",
+        env,
       });
 
       if (result) {

@@ -522,7 +522,12 @@ const AUDIENCE_BATCH_SIZE = 10;
 const AUDIENCE_PARALLEL_CALLS = 2;
 const AUDIENCE_DEDUPE_MARKER = "mc-audience-reading-dedupe-v1";
 
-/** One-time removal of legacy same-day duplicate readings (random ids from before per-day ids). */
+/**
+ * One-time removal of legacy same-day duplicate readings (random ids from before per-day ids).
+ * Limitation: legacy duplicates pulled from another device after this device's marker is set are
+ * not swept here. They are still removed when a new reading for the same identity and day is
+ * written, and the 20h comparison rule keeps them out of the growth delta meanwhile.
+ */
 async function removeLegacyAudienceDuplicates() {
   try { if (localStorage.getItem(AUDIENCE_DEDUPE_MARKER)) return; } catch { /* Storage unavailable: the cleanup is idempotent. */ }
   const duplicates = duplicateAudienceReadingIds(await db.audienceReadings.toArray());
