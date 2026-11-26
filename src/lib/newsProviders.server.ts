@@ -1,5 +1,6 @@
 import { assertFeedDocument } from "./publicFeedFetch.server";
 import { attributedArticle, canonicalWebUrl } from "./intelligenceQuality";
+import { isSearchRedirect, titleKeys } from "./researchStories";
 import {
   googleNewsUrl,
   hostOf,
@@ -253,7 +254,29 @@ export function mergeNewsCoverage(
     }
   }
 
-  return [...merged.values()];
+  // Second pass: Google News links to an opaque redirect while Bing links to the
+  // publisher, so one article arrives under two URLs. Same headline, publisher
+  // host and day is the same article; keep the direct publisher URL.
+  const byTitle = new Map<string, NewsCoverageItem>();
+  const out: NewsCoverageItem[] = [];
+  for (const item of merged.values()) {
+    const keys = titleKeys(item);
+    const existing = keys.map((key) => byTitle.get(key)).find(Boolean);
+    if (!existing) {
+      for (const key of keys) byTitle.set(key, item);
+      out.push(item);
+      continue;
+    }
+    for (const key of keys) if (!byTitle.has(key)) byTitle.set(key, existing);
+    for (const provider of item.retrievalProviders) {
+      if (!existing.retrievalProviders.includes(provider)) existing.retrievalProviders.push(provider);
+    }
+    if (isSearchRedirect(existing.url) && !isSearchRedirect(item.url)) existing.url = item.url;
+    if (!existing.summary && item.summary) existing.summary = item.summary;
+    if (!existing.publishedAt && item.publishedAt) existing.publishedAt = item.publishedAt;
+    if (!existing.sourceUrl && item.sourceUrl) existing.sourceUrl = item.sourceUrl;
+  }
+  return out;
 }
 
 async function searchNewsCoverageUncached(query: string, days: number): Promise<NewsCoverageResult> {

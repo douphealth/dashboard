@@ -9,12 +9,8 @@ import {
   type RawItem,
 } from "./controlCenter.server";
 import { anthropicComplete, isAnthropicAvailable } from "@/lib/anthropicServer";
-import {
-  canonicalWebUrl,
-  queryRelevance,
-  isRecentIso,
-  independentPublisherCorroboration,
-} from "@/lib/intelligenceQuality";
+import { canonicalWebUrl } from "@/lib/intelligenceQuality";
+import { rankResearchCoverage } from "@/lib/researchRanking";
 import {
   searchNewsCoverage,
   summarizeProviderFailures,
@@ -127,46 +123,28 @@ export const searchIndustryTopic = createServerFn({ method: "POST" })
       };
     }
 
-    const items = coverage.items.filter(item => isRecentIso(item.publishedAt, data.days)).slice(0, 90).map((item) => ({
-      ...item,
-      source: item.source || hostOf(item.sourceUrl || "") || "News coverage",
-      sourceUrl: item.sourceUrl,
-    }));
-
-    const enriched = items
-      .map((item, index) => {
-        const corroboration = independentPublisherCorroboration(item, items);
-        // Search-engine duplication is not independent reporting or fact verification.
-        const corroborationCount = Math.max(0, corroboration.independentPublishers - 1);
-        const relevanceScore = queryRelevance(query, item.title, item.summary);
+    // Rank every recent result before truncating (see researchRanking.ts).
+    const enriched = rankResearchCoverage(query, coverage.items, data.days, Date.now(), hostOf)
+      .map(({ publisherHosts, ...item }) => {
         const evidence = evidenceStrength({
           source: item.source,
           sourceUrl: item.sourceUrl,
-          corroborationCount,
+          corroborationCount: item.corroborationCount,
         });
         return {
           ...item,
-          corroborationCount,
-          relevanceScore,
           evidenceLevel: evidence.level,
           evidenceReason: [
             evidence.reason,
-            corroboration.publisherHosts.length
-              ? `Publisher domains: ${corroboration.publisherHosts.join(", ")}.`
+            publisherHosts.length
+              ? `Publisher domains: ${publisherHosts.join(", ")}.`
               : "Publisher domain could not be verified.",
             item.retrievalProviders.length > 1
               ? `Indexed by ${item.retrievalProviders.length} retrieval providers; this does not increase publisher corroboration.`
               : undefined,
           ].filter(Boolean).join(" "),
         };
-      })
-      .filter((item) => item.relevanceScore >= 40)
-      .sort(
-        (a, b) =>
-          b.relevanceScore - a.relevanceScore ||
-          (b.corroborationCount ?? 0) - (a.corroborationCount ?? 0) ||
-          new Date(b.publishedAt || 0).getTime() - new Date(a.publishedAt || 0).getTime(),
-      );
+      });
 
     return {
       query,

@@ -1,4 +1,4 @@
-import { canonicalWebUrl } from "./intelligenceQuality";
+import { canonicalWebUrl, publisherHost } from "./intelligenceQuality";
 
 export type SearchStory = {
   title: string; url: string; summary?: string; publishedAt?: string;
@@ -10,17 +10,32 @@ export type SearchStory = {
 };
 const strength = (story: SearchStory) => story.evidenceLevel === "high" ? 2 : story.evidenceLevel === "medium" ? 1 : 0;
 
-/** Normalised headline + publisher + day; null when too short to be a safe identity. */
-export function titleKey(story: SearchStory): string | null {
+/**
+ * Normalised headline + publisher + day identities; empty when the headline is
+ * too short to be safe. Both the publisher host and the publisher name are
+ * used: Google News and Bing spell the name differently for one article, while
+ * the host agrees; an unresolved redirect has no host but keeps the name.
+ */
+export function titleKeys(story: SearchStory): string[] {
   const title = story.title
     .toLowerCase()
     .replace(/\s[-|–—]\s[^-|–—]{2,60}$/, "")
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
-  if (title.length < 25) return null;
+  if (title.length < 25) return [];
   const day = story.publishedAt ? story.publishedAt.slice(0, 10) : "";
-  const source = (story.source || "").toLowerCase().trim();
-  return title + "|" + source + "|" + day;
+  const host = publisherHost(story);
+  const name = (story.source || "").toLowerCase().trim();
+  return [...new Set([host && `host:${host}`, name && `name:${name}`].filter(Boolean))].map((publisher) => title + "|" + publisher + "|" + day);
+}
+
+/** Normalised headline + publisher + day; null when too short to be a safe identity. */
+export function titleKey(story: SearchStory): string | null {
+  return titleKeys(story)[0] ?? null;
+}
+
+export function isSearchRedirect(url: string): boolean {
+  try { return new URL(url).hostname.toLowerCase() === "news.google.com"; } catch { return false; }
 }
 
 /** Article identity, provenance and topic relevance are independent signals. */
@@ -35,15 +50,18 @@ export function mergeResearchStories(stories: SearchStory[]): SearchStory[] {
     }
     const urlKey = canonicalWebUrl(story.url);
     // Syndicated copies of one story (same headline, same publisher, same day) merge too.
-    const tKey = titleKey(story);
-    const key = merged.has(urlKey) ? urlKey : (tKey && titleIndex.get(tKey)) || urlKey;
-    if (tKey && !titleIndex.has(tKey)) titleIndex.set(tKey, key);
+    const tKeys = titleKeys(story);
+    const key = merged.has(urlKey) ? urlKey : tKeys.map((tKey) => titleIndex.get(tKey)).find(Boolean) || urlKey;
+    for (const tKey of tKeys) if (!titleIndex.has(tKey)) titleIndex.set(tKey, key);
     const existing = merged.get(key);
     if (!existing) { merged.set(key, { ...story }); continue; }
     const stronger = strength(story) > strength(existing) ? story : existing;
     const other = stronger === story ? existing : story;
+    // Link to the publisher rather than an opaque news.google.com redirect.
+    const direct = [stronger, other].find((candidate) => !isSearchRedirect(candidate.url))?.url ?? stronger.url;
     merged.set(key, {
       ...other, ...stronger,
+      url: direct,
       summary: stronger.summary || other.summary,
       publishedAt: stronger.publishedAt || other.publishedAt,
       source: stronger.source || other.source,
