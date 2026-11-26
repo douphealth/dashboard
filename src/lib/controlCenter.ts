@@ -452,6 +452,8 @@ async function collectIndustryOnce(useAi: boolean, retryDiscovery = false) {
     return failedAt ? failedAt + DISCOVERY_RETRY_MS : 0;
   };
   const paused = new Set<string>();
+  // Sources in a batch that Cloudflare Access refused: no provider was contacted.
+  const refused = new Set<string>();
   for (const source of retryDiscovery ? [] : sources) {
     const until = discoveryPausedUntil(source);
     if (until <= Date.now()) continue;
@@ -476,8 +478,12 @@ async function collectIndustryOnce(useAi: boolean, retryDiscovery = false) {
       });
       return response.results;
     } catch (error) {
-      accessBlocked = accessBlockedMessage(error) ?? accessBlocked;
-      return batch.map(source => ({ sourceId: source.id, feedUrl: null, items: [], error: accessBlockedMessage(error) ?? "Feed service unavailable. Other batches can still refresh." }));
+      const blocked = accessBlockedMessage(error);
+      if (blocked) {
+        accessBlocked = blocked;
+        batch.forEach(source => refused.add(source.id));
+      }
+      return batch.map(source => ({ sourceId: source.id, feedUrl: null, items: [], error: blocked ?? "Feed service unavailable. Other batches can still refresh." }));
     }
   });
   for (const batch of batches) results.push(...batch);
@@ -491,7 +497,10 @@ async function collectIndustryOnce(useAi: boolean, retryDiscovery = false) {
 
   for (const r of results) {
     const src = sources.find((s) => s.id === r.sourceId);
-    if (src) {
+    // A refused call is not a check: stamping it would mark the feed fresh on
+    // every synced device and stop background collection for six hours. The
+    // refusal is recorded only in this device's collector health.
+    if (src && !refused.has(src.id)) {
       const discoveryFailed = !r.feedUrl && !src.feedUrl && !!r.error && DISCOVERY_FAILED.test(r.error);
       for (const id of src.memberIds) {
         await db.feedSources.update(id, {
@@ -582,6 +591,7 @@ async function collectMentionsOnce(_useAi: boolean, options: { staleOnly?: boole
   // Six rules per call, two calls at a time (the server runs three rules at once and
   // limits each RSS host to two requests in flight).
   let accessBlocked: string | null = null;
+  const refused = new Set<string>();
   const batches = await mapLimited(chunksOf(terms, 6), 2, async (batch): Promise<MentionResult[]> => {
     try {
       const response = await collectMentions({ data: { ownedHosts, terms: batch.map(t => ({ id: t.id, term: t.term, type: t.type,
@@ -590,7 +600,10 @@ async function collectMentionsOnce(_useAi: boolean, options: { staleOnly?: boole
       return response.results;
     } catch (error) {
       const blocked = accessBlockedMessage(error);
-      accessBlocked = blocked ?? accessBlocked;
+      if (blocked) {
+        accessBlocked = blocked;
+        batch.forEach(t => refused.add(t.id));
+      }
       return batch.map(t => ({ termId: t.id, term: t.term, items: [], checked: false,
         candidates: 0, excludedOwned: 0, rejected: 0, unverified: 0, muted: 0, rejectedSamples: [], partial: true, providers: [],
         fetchedAt: new Date().toISOString(), cached: false, cacheAgeMinutes: 0, paidUsed: false,
@@ -602,7 +615,8 @@ async function collectMentionsOnce(_useAi: boolean, options: { staleOnly?: boole
   const payload: Omit<StreamItem, "id" | "kind" | "status" | "discoveredAt">[] = [];
   for (const result of results) {
     const watch = terms.find(t => t.id === result.termId);
-    for (const id of watch?.memberIds || [result.termId]) {
+    // A refused call is not a check (see collectIndustryOnce); keep the rule stale.
+    for (const id of refused.has(result.termId) ? [] : watch?.memberIds || [result.termId]) {
       await db.watchTerms.update(id, { lastCheckedAt: now,
         lastSuccessAt: result.checked ? result.fetchedAt : watch?.lastSuccessAt, lastError: result.error || undefined,
         ...(result.paidUsed ? { lastPaidAt: now } : {}) });
@@ -682,18 +696,25 @@ async function collectAudienceOnce(ids?: string[]) {
   const wanted = ids ? new Set(ids) : null;
   const accounts = (await db.audienceAccounts.toArray()).filter(a => !wanted || wanted.has(a.id));
   let accessBlocked: string | null = null;
+  const refused = new Set<string>();
   const batches = await mapLimited(chunksOf(accounts, AUDIENCE_BATCH_SIZE), AUDIENCE_PARALLEL_CALLS, async batch => {
     try {
       return (await collectAudience({ data: { accounts: batch.map(a => ({ id: a.id, platform: a.platform, url: a.url })) } })).readings;
     } catch (error) {
       const blocked = accessBlockedMessage(error);
-      accessBlocked = blocked ?? accessBlocked;
+      if (blocked) {
+        accessBlocked = blocked;
+        batch.forEach(account => refused.add(account.id));
+      }
       return batch.map(account => ({ accountId: account.id, followers: null, posts: null, status: "unavailable" as const, method: "none" as const, provider: "Audience service", confidence: "low" as const, evidence: blocked ? `${blocked} Previous verified readings are retained.` : "Audience service did not respond. Previous verified readings are retained.", action: blocked ? "Open Mission Control through its Cloudflare Access URL, or unlock with the owner passcode, then refresh." : "Retry and inspect provider configuration.", errorCode: blocked ? "access-required" : "service-unavailable", approximate: false, identityVerified: false, capturedAt: new Date().toISOString(), sourceUrl: account.url, metricSemantics: "unavailable" as const }));
     }
   });
   const readings: Awaited<ReturnType<typeof collectAudience>>["readings"] = batches.flat();
   let succeeded = 0;
   for (const reading of readings) {
+    // A refused call is not a check (see collectIndustryOnce): the profile keeps
+    // its last real status and stays due for a refresh.
+    if (refused.has(reading.accountId)) continue;
     const trusted = isTrustedAudienceReading(reading);
     const account = accounts.find(a => a.id === reading.accountId);
     if (trusted) {

@@ -50,7 +50,11 @@ describe("collectors blocked by origin Cloudflare Access", () => {
     const health = await db.syncHealth.get("feeds");
     expect(health?.status).toBe("error");
     expect(health?.detail).toMatch(ACCESS);
-    expect((await db.feedSources.get("src-01"))?.lastError).toMatch(ACCESS);
+    // A refused call contacted no provider, so it is not stamped on the synced
+    // source as a check (final review E2E-1); collector health carries the reason.
+    const stored = await db.feedSources.get("src-01");
+    expect(stored?.lastError).toBeUndefined();
+    expect(stored?.lastCheckedAt).toBeUndefined();
   });
 
   it("Mentions says to sign in through Access", async () => {
@@ -67,7 +71,10 @@ describe("collectors blocked by origin Cloudflare Access", () => {
     const health = await db.syncHealth.get("mentions");
     expect(health?.status).toBe("error");
     expect(health?.detail).toMatch(ACCESS);
-    expect((await db.watchTerms.get("w1"))?.lastError).toMatch(ACCESS);
+    // Not stamped on the synced rule either (E2E-1).
+    const rule = await db.watchTerms.get("w1");
+    expect(rule?.lastError).toBeUndefined();
+    expect(rule?.lastCheckedAt).toBeUndefined();
   });
 
   it("Audience says to sign in through Access and stores no reading", async () => {
@@ -86,5 +93,9 @@ describe("collectors blocked by origin Cloudflare Access", () => {
     expect(health?.status).toBe("error");
     expect(health?.detail).toMatch(ACCESS);
     expect(await db.audienceReadings.count()).toBe(0);
+    // The profile keeps its last real state instead of a refused "unavailable" (E2E-1).
+    const profile = await db.audienceAccounts.get("a1");
+    expect(profile?.lastStatus).toBeUndefined();
+    expect(profile?.lastCheckedAt).toBeUndefined();
   });
 });
