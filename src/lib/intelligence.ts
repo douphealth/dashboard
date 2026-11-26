@@ -3,10 +3,12 @@
 // No RSS river on Home: three items maximum, each with a stated reason.
 // Matching is token-bounded ('ai' never matches 'said', 'seo' never 'Seoul')
 // and relevance is explained in the owner's own terms: a website niche, a
-// tracked feed topic, or a verified brand mention.
+// tracked feed topic, or a verified brand mention. Mentions follow the Mentions
+// page: pages on the owner's own sites and muted publishers are not shown.
 
-import type { FeedSource, StreamItem, Website, Task } from "@/lib/db";
+import type { FeedSource, StreamItem, Website, Task, WatchTerm } from "@/lib/db";
 import { deduplicateStreamItems } from "./intelligencePresentation";
+import { externalMentionFilter } from "./mentionVisibility";
 import {
   buildNicheProfiles,
   compileTopics,
@@ -55,10 +57,13 @@ export function selectIntelligence(input: {
   websites: Website[];
   tasks?: Task[];
   feedSources?: FeedSource[];
+  /** Watch rules, so publishers muted on Mentions stay hidden here too. */
+  watchTerms?: WatchTerm[];
   limit?: number;
   now?: number;
 }): IntelItem[] {
   const now = input.now ?? Date.now();
+  const external = externalMentionFilter({ websites: input.websites, watchTerms: input.watchTerms });
   const profiles = buildNicheProfiles(input.websites);
   // Same enabled rule as the collector and the morning email: explicitly enabled only.
   const owned = (input.feedSources ?? [])
@@ -72,8 +77,9 @@ export function selectIntelligence(input: {
   );
   const ranked: Array<IntelItem & { rank: number }> = [];
 
-  for (const item of deduplicateStreamItems(input.stream)) {
-    // A row synced without a status counts as active, as in Trends and the email.
+  for (const item of deduplicateStreamItems(input.stream.filter(external))) {
+    // Every writer sets a status. Home passes rows from the active status index,
+    // so this default only matters for callers that pass whole-table reads.
     if ((item.status || "active") !== "active" || item.read) continue;
     const mention = item.kind === "mention";
     const identity = mention ? mentionIdentityRelevance(item) : 0;

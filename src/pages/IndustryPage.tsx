@@ -26,7 +26,7 @@ import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 import { accessBlockedMessage, localScore, onIndustryCollectorChange, runIndustryCollector } from "@/lib/controlCenter";
 import { buildNicheProfiles, compileTopics, effectiveStoryTime } from "@/lib/intelligenceScore";
 import { saveResearchStory } from "@/lib/researchCapture";
-import { nicheStarterSources, trackTopicSource, tradePressSources } from "@/lib/trendSources";
+import { feedTopics, nicheStarterSources, trackTopicSource, tradePressSources } from "@/lib/trendSources";
 import { ensureFeedSource } from "@/lib/intelligenceSources";
 import { removeFeedSources, restoreFeedSources } from "@/lib/intelligenceSourceManagement";
 import { deduplicateStreamItems, groupFeedSources } from "@/lib/intelligencePresentation";
@@ -41,7 +41,14 @@ import { canonicalWebUrl, queryRelevance } from "@/lib/intelligenceQuality";
 import { searchIndustryTopic } from "@/lib/controlCenter.functions";
 import { CCHeader, EmptyState, Panel, StreamRow, relTime } from "@/components/controlcenter/ui";
 
-import { mergeResearchStories, matchesResearchEvidence, isRecentPublication, type SearchStory } from "@/lib/researchStories";
+import {
+  mergeResearchStories,
+  matchesResearchEvidence,
+  isRecentPublication,
+  monitoredStoryKeys,
+  researchKeptState,
+  type SearchStory,
+} from "@/lib/researchStories";
 import { Button } from "@/components/ui/button";
 
 const RESEARCH_SESSION_KEY = "mc-trends-research-v1";
@@ -54,6 +61,8 @@ type ResearchSession = {
   lookupStatus: string;
   providerStatus: Awaited<ReturnType<typeof searchIndustryTopic>>["providers"];
   stories: SearchStory[];
+  /** Result URLs captured as review tasks from this search. */
+  captured?: string[];
 };
 /** The last search survives tab switches and navigation within this browser session. */
 function readResearchSession(): ResearchSession | null {
@@ -113,7 +122,17 @@ export default function IndustryPage() {
   const [searchStories, setSearchStories] = useState<SearchStory[]>(session?.stories ?? []);
   const [evidenceFilter, setEvidenceFilter] = useState<"all" | "medium" | "high">("medium");
   const [researchPending, setResearchPending] = useState("");
-  const [researchKept, setResearchKept] = useState<Record<string, "saved" | "captured">>({});
+  // Saved results come from the stories in Monitor, so they stay marked after
+  // navigation and on other devices; captures are remembered with the search.
+  const [researchCaptured, setResearchCaptured] = useState<string[]>(() =>
+    Array.isArray(session?.captured)
+      ? session.captured.filter((url): url is string => typeof url === "string")
+      : [],
+  );
+  const capturedResults = useMemo(() => new Set(researchCaptured), [researchCaptured]);
+  const monitoredResults = useMemo(() => monitoredStoryKeys(items), [items]);
+  const keptState = (story: SearchStory) =>
+    researchKeptState(story, capturedResults, monitoredResults);
   const researchLock = useRef(false);
   const deferredStreamQuery = useDeferredValue(streamQuery);
 
@@ -261,10 +280,8 @@ export default function IndustryPage() {
     const record = {
       name: name.trim() || host,
       url: normalised,
-      topics: topics
-        .split(",")
-        .map((topic) => topic.trim())
-        .filter(Boolean),
+      // Up to 20 topics of 120 characters, the limits the feed service accepts.
+      topics: feedTopics(topics.split(",")),
       enabled: true,
       createdAt: new Date().toISOString(),
     };
@@ -373,7 +390,7 @@ export default function IndustryPage() {
       setResolvedQuery(clean);
       setCachedResult(response.cached);
       setLookupStatus(status);
-      setResearchKept({});
+      setResearchCaptured([]);
       writeResearchSession({
         query: clean,
         days,
@@ -453,7 +470,15 @@ export default function IndustryPage() {
     try {
       const result = await saveResearchStory(story, { capture, topics: enabledTopics, profiles });
       queueCloudPush();
-      setResearchKept((kept) => ({ ...kept, [story.url]: capture ? "captured" : "saved" }));
+      if (capture) {
+        setResearchCaptured((list) => (list.includes(story.url) ? list : [...list, story.url]));
+        const current = readResearchSession();
+        if (current)
+          writeResearchSession({
+            ...current,
+            captured: [...new Set([...(current.captured ?? []), story.url])],
+          });
+      }
       if (!capture) {
         toast.success(result.added ? "Saved to Monitor" : "Already in Monitor", {
           description: "Search-attributed story · open it from the Monitor tab.",
@@ -949,9 +974,9 @@ export default function IndustryPage() {
                         <button
                           type="button"
                           className="intel-icon-button"
-                          disabled={Boolean(researchPending) || Boolean(researchKept[story.url])}
+                          disabled={Boolean(researchPending) || Boolean(keptState(story))}
                           aria-label={`Save to Monitor: ${story.title}`}
-                          title={researchKept[story.url] ? "Kept in Monitor" : "Save to Monitor"}
+                          title={keptState(story) ? "Kept in Monitor" : "Save to Monitor"}
                           onClick={() => void keepResearchStory(story, false)}
                         >
                           <BookmarkPlus size={16} />
@@ -959,9 +984,9 @@ export default function IndustryPage() {
                         <button
                           type="button"
                           className="intel-icon-button"
-                          disabled={Boolean(researchPending) || researchKept[story.url] === "captured"}
+                          disabled={Boolean(researchPending) || keptState(story) === "captured"}
                           aria-label={`Capture for review: ${story.title}`}
-                          title={researchKept[story.url] === "captured" ? "Captured" : "Capture as a review task"}
+                          title={keptState(story) === "captured" ? "Captured" : "Capture as a review task"}
                           onClick={() => void keepResearchStory(story, true)}
                         >
                           <ClipboardList size={16} />
@@ -1060,8 +1085,8 @@ export default function IndustryPage() {
                     placeholder="AI search, technical SEO, running technology"
                   />
                   <small>
-                    Comma-separated phrases. Topic matches influence priority, not source
-                    credibility.
+                    Up to 20 comma-separated phrases of 120 characters. Topic matches
+                    influence priority, not source credibility.
                   </small>
                 </label>
               </div>
@@ -1160,14 +1185,7 @@ export default function IndustryPage() {
                           void mutateSource(source.id, async () => {
                             const patch = {
                               name: editName.trim() || source.name,
-                              topics: [
-                                ...new Set(
-                                  editTopics
-                                    .split(",")
-                                    .map((value) => value.trim())
-                                    .filter(Boolean),
-                                ),
-                              ],
+                              topics: feedTopics(editTopics.split(",")),
                             };
                             await db.transaction("rw", db.feedSources, async () => {
                               for (const id of source.memberIds)

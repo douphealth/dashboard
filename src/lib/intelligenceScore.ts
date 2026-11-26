@@ -99,6 +99,14 @@ const NICHE_GENERIC = new Set(
     "smart",
     "devices",
     "subscription",
+    // Everyday words that only mean something inside their niche phrase
+    // ("pest prevention", "mouse control", "live status board").
+    "control",
+    "prevention",
+    "next",
+    "steps",
+    "using",
+    "live",
   ].map(stemToken),
 );
 
@@ -113,6 +121,8 @@ export interface NicheProfile {
   hostTokens: string[];
   phrases: Sequence[];
   tokens: Map<string, string>;
+  /** Niche words of each multi-word niche phrase, in the phrase's order. */
+  orders: string[][];
 }
 
 export interface SiteMatch {
@@ -213,15 +223,20 @@ export function buildNicheProfiles(websites: readonly WebsiteLike[] = []): Niche
     const phrases: Sequence[] = [];
     const seen = new Set<string>();
     const tokens = new Map<string, string>();
+    const orders: string[][] = [];
     for (const segment of [site.niche, site.category, ...tags].flatMap((value) =>
       typeof value === "string" ? segments(value) : [],
     )) {
       const stems = relevanceTokens(segment);
-      const words = intelTokens(segment);
+      // The written word of each stem, for labels (function words are not stems).
+      const words = intelTokens(segment).filter((word) => relevanceTokens(word).length > 0);
+      const order: string[] = [];
       stems.forEach((stem, index) => {
-        if (stem.length >= 3 && !NICHE_GENERIC.has(stem) && !tokens.has(stem))
-          tokens.set(stem, words[index] ?? stem);
+        if (stem.length < 3 || NICHE_GENERIC.has(stem)) return;
+        order.push(stem);
+        if (!tokens.has(stem)) tokens.set(stem, words[index] ?? stem);
       });
+      if (order.length > 1) orders.push(order);
       const distinctive =
         stems.length === 1 && stems[0].length >= 8 && !NICHE_GENERIC.has(stems[0]);
       if (stems.length < 2 && !distinctive) continue;
@@ -247,9 +262,19 @@ export function buildNicheProfiles(websites: readonly WebsiteLike[] = []): Niche
       hostTokens: host.includes(".") ? intelTokens(host) : [],
       phrases,
       tokens,
+      orders,
     });
   }
   return out;
+}
+
+/** Two niche words count only when they are this close in the story text. */
+const PAIR_WINDOW = 3;
+
+/** Words of one niche phrase must keep that phrase's order ("prompt … engineers", not "engineers … prompts"). */
+function keepsPhraseOrder(profile: NicheProfile, first: string, second: string): boolean {
+  const shared = profile.orders.filter((order) => order.includes(first) && order.includes(second));
+  return !shared.length || shared.some((order) => order.indexOf(first) < order.indexOf(second));
 }
 
 type PreparedText = { raw: string; stems: string[]; plain: string[] };
@@ -260,7 +285,9 @@ function prepare(text: string): PreparedText {
 
 /**
  * A site matches when its name or host appears, a multi-word (or distinctive)
- * niche phrase appears, or at least two distinct niche words appear.
+ * niche phrase appears, or two distinct niche words appear close together
+ * (words of one niche phrase in that phrase's order). Two niche words far
+ * apart in a long summary are not a niche match.
  */
 export function matchWebsites(
   text: string | PreparedText,
@@ -287,7 +314,19 @@ export function matchWebsites(
     const phraseHits = profile.phrases.filter((phrase) =>
       containsSequence(prepared.stems, phrase.tokens),
     );
-    const tokenHits = [...profile.tokens.entries()].filter(([stem]) => present.has(stem));
+    let tokenHits = [...profile.tokens.entries()].filter(([stem]) => present.has(stem));
+    if (!phraseHits.length) {
+      const paired = new Set<string>();
+      prepared.stems.forEach((first, at) => {
+        if (!profile.tokens.has(first)) return;
+        for (let next = at + 1; next <= at + PAIR_WINDOW && next < prepared.stems.length; next += 1) {
+          const second = prepared.stems[next];
+          if (second !== first && profile.tokens.has(second) && keepsPhraseOrder(profile, first, second))
+            paired.add(first).add(second);
+        }
+      });
+      tokenHits = tokenHits.filter(([stem]) => paired.has(stem));
+    }
     if (!phraseHits.length && tokenHits.length < 2) continue;
     const score = phraseHits.length
       ? Math.min(45, 35 + 5 * (phraseHits.length - 1) + 2 * tokenHits.length)
