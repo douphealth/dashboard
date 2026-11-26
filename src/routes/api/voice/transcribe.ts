@@ -8,6 +8,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { anthropicToolUse, isAnthropicAvailable } from "@/lib/anthropicServer";
 import { gatewayStatus, hasGateway, responsesJson, transcribeAudio } from "@/lib/aiGateway.server";
+import { readCloudflareRuntimeEnv } from "@/lib/cloudflareRuntimeEnv.server";
 import { chooseGroundedTranscript, transcriptAgreement } from "@/lib/voiceTranscriptGrounding";
 
 function json(body: unknown, status = 200) {
@@ -90,7 +91,8 @@ export const Route = createFileRoute("/api/voice/transcribe")({
   server: {
     handlers: {
       GET: async () => {
-        const gateway = gatewayStatus();
+        // Gateway keys may exist only as Cloudflare bindings, so read the runtime env per request.
+        const gateway = gatewayStatus(await readCloudflareRuntimeEnv());
         return json({
           ok: true,
           transcriptionConfigured: gateway.configured,
@@ -108,6 +110,7 @@ export const Route = createFileRoute("/api/voice/transcribe")({
           return json({ error: "Expected multipart/form-data upload." }, 400);
         }
 
+        const env = await readCloudflareRuntimeEnv();
         const form = await request.formData();
         const file = form.get("audio");
         const browserTranscript = String(form.get("browserTranscript") ?? "").trim();
@@ -129,7 +132,7 @@ export const Route = createFileRoute("/api/voice/transcribe")({
           try {
             // The AI audio model can genuinely detect language. Keep "auto"
             // truly automatic instead of forcing a browser-derived hint.
-            const result = await transcribeAudio(file as File, requestedLanguage);
+            const result = await transcribeAudio(file as File, requestedLanguage, env);
             if (result?.text) {
               transcript = result.text;
               source = "ai";
@@ -172,7 +175,7 @@ export const Route = createFileRoute("/api/voice/transcribe")({
         const today = localDate;
 
         // ── 2. Structure the transcript ─────────────────────────────────────
-        if (hasGateway()) {
+        if (hasGateway(env)) {
           try {
             const structured = await responsesJson<Record<string, unknown>>({
               system: `${SYSTEM_PROMPT}\nCurrent date: ${today}.`,
@@ -191,6 +194,7 @@ export const Route = createFileRoute("/api/voice/transcribe")({
               schemaName: "capture_item",
               schema: STRICT_SCHEMA,
               effort: "low",
+              env,
             });
             if (structured) {
               const cleanedTranscript =
