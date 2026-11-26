@@ -1,4 +1,4 @@
-import { coverageOutcome, isOwnedDomainCoverage } from "./intelligenceRunQuality";
+import { coverageOutcome, isOwnedDomainCoverage, mapLimited } from "./intelligenceRunQuality";
 // Client-side orchestration for the Control Center collectors.
 // Deterministic ranking always works; AI reranking is a bonus layer.
 
@@ -170,8 +170,11 @@ export function runIndustryCollector(useAi = false) {
   if (!industryFlight) industryFlight = collectIndustryOnce(useAi).finally(() => { industryFlight = null; });
   return industryFlight;
 }
+const DISCOVERY_RETRY_MS = 24 * 3_600_000;
+const DISCOVERY_FAILED = /No readable RSS\/Atom feed found/;
 async function collectIndustryOnce(useAi: boolean) {
-  const sources = groupFeedSources(await db.feedSources.toArray()).filter((s) => s.enabled);
+  const rows = await db.feedSources.toArray();
+  const sources = groupFeedSources(rows).filter((s) => s.enabled);
   if (!sources.length) {
     await writeCollectorHealth("feeds", "Trends", "not-configured", "No enabled trend sources.");
     queueCloudPush();
@@ -179,25 +182,44 @@ async function collectIndustryOnce(useAi: boolean) {
   }
   const results: Awaited<ReturnType<typeof collectIndustry>>["results"] = [];
   let accessBlocked: string | null = null;
-  for (const batch of chunksOf(sources, 4)) {
+  // A source whose page advertised no feed is not rediscovered on every refresh
+  // (up to 6 s + 6 × 4.5 s each time); it is retried after 24 hours.
+  const rowById = new Map(rows.map(row => [row.id, row]));
+  const discoveryPausedUntil = (source: (typeof sources)[number]) => {
+    if (source.feedUrl) return 0;
+    const failedAt = Math.max(0, ...source.memberIds.map(id => Date.parse(rowById.get(id)?.discoveryFailedAt || "") || 0));
+    return failedAt ? failedAt + DISCOVERY_RETRY_MS : 0;
+  };
+  const paused = new Set<string>();
+  for (const source of sources) {
+    const until = discoveryPausedUntil(source);
+    if (until <= Date.now()) continue;
+    paused.add(source.id);
+    results.push({ sourceId: source.id, feedUrl: null, items: [],
+      error: `No RSS/Atom feed was found on this page; automatic discovery resumes after ${new Date(until).toLocaleString()}. Add the publisher's exact feed URL.` });
+  }
+  // Batches run concurrently (three at a time), so refresh time no longer grows
+  // with every source and one slow feed delays only its own batch.
+  const batches = await mapLimited(chunksOf(sources.filter(source => !paused.has(source.id)), 4), 3, async batch => {
     try {
-    const response = await collectIndustry({
-      data: {
-        sources: batch.map((source) => ({
-          id: source.id,
-          name: source.name,
-          url: source.url,
-          feedUrl: source.feedUrl,
-          topics: source.topics,
-        })),
-      },
-    });
-    results.push(...response.results);
+      const response = await collectIndustry({
+        data: {
+          sources: batch.map((source) => ({
+            id: source.id,
+            name: source.name,
+            url: source.url,
+            feedUrl: source.feedUrl,
+            topics: source.topics,
+          })),
+        },
+      });
+      return response.results;
     } catch (error) {
       accessBlocked = accessBlockedMessage(error) ?? accessBlocked;
-      for (const source of batch) results.push({ sourceId: source.id, feedUrl: null, items: [], error: accessBlockedMessage(error) ?? "Feed service unavailable. Other batches can still refresh." });
+      return batch.map(source => ({ sourceId: source.id, feedUrl: null, items: [], error: accessBlockedMessage(error) ?? "Feed service unavailable. Other batches can still refresh." }));
     }
-  }
+  });
+  for (const batch of batches) results.push(...batch);
 
   const allTopics = sources.flatMap((s) => s.topics ?? []);
   const errors: string[] = [];
@@ -207,11 +229,14 @@ async function collectIndustryOnce(useAi: boolean) {
   for (const r of results) {
     const src = sources.find((s) => s.id === r.sourceId);
     if (src) {
+      const discoveryFailed = !r.feedUrl && !src.feedUrl && !!r.error && DISCOVERY_FAILED.test(r.error);
       for (const id of src.memberIds) {
         await db.feedSources.update(id, {
           lastCheckedAt: now,
           feedUrl: r.feedUrl ?? src.feedUrl,
           lastError: r.error ?? undefined,
+          // A paused source keeps its original failure time so the 24 h retry still happens.
+          ...(paused.has(src.id) ? {} : { discoveryFailedAt: discoveryFailed ? now : undefined }),
         });
         markCloudRecordDirty("feedSources", id);
       }

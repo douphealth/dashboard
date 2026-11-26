@@ -606,6 +606,8 @@ export interface FeedSource {
   enabled: boolean;
   lastCheckedAt?: string;
   lastError?: string;
+  /** When automatic feed discovery last found no feed; discovery pauses for 24 h. Not indexed. */
+  discoveryFailedAt?: string;
   createdAt: string;
 }
 
