@@ -555,10 +555,12 @@ export interface UserSettings {
   vaultRecovery?: { envelope: { version: 1; salt: string; iv: string; data: string }; createdAt: string; covers: string[] };
   navigationPreference?: { sidebarLayout?: unknown; pinnedSections: string[]; closedGroups: string[]; changedAt: string };
   /**
-   * Stream identities pruned by retention, keyed by stream-v2 id. Row
-   * "intelligence-stream-tombstones" holds mentions (id → prunedAt, never evicted);
-   * row "intelligence-trend-tombstones" holds trend stories (id → last time a feed
-   * still listed it). Stops a pruned story or mention from returning as new.
+   * Stream identities pruned by retention, keyed by stream-v2 id (one per URL of
+   * the row; mentions also by a "stream-v2-subject" id that ignores the rule's
+   * anchors and exclusions). Row "intelligence-stream-tombstones" holds mentions
+   * (id → prunedAt, never evicted); row "intelligence-trend-tombstones" holds
+   * trend stories (id → last time a feed still listed it). Stops a pruned story
+   * or mention from returning as new.
    */
   streamTombstones?: Record<string, string>;
   /** Provider resources deleted from this app (row "deleted-resources"); merged per key across devices. */
@@ -626,6 +628,12 @@ export interface StreamItem {
   kind: StreamKind;
   title: string;
   url: string;
+  /**
+   * Canonical URLs of other copies of the same article merged into this row
+   * (e.g. the Google News link of a publisher page). Not indexed; dedupe and
+   * retention treat each one like `url`.
+   */
+  alternateUrls?: string[];
   source: string; // publisher/source name
   sourceUrl?: string; // publisher/source homepage when known
   sourceId?: string; // feedSources.id or watch term id

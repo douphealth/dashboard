@@ -19,7 +19,7 @@ import {
 } from "@/lib/controlCenter.functions";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 import { buildIntelligenceCapture } from "./intelligenceCapture";
-import { groupWatchTerms, watchIdentityKey } from "./watchTerms";
+import { groupWatchTerms, watchIdentityKey, watchSubjectKey } from "./watchTerms";
 import { stableBootstrapId } from "./bootstrapIdentity";
 import { groupFeedSources } from "./intelligencePresentation";
 import { buildNicheProfiles, compileTopics, mentionIdentityRelevance, scoreStory, type CompiledTopics, type NicheProfile } from "./intelligenceScore";
@@ -111,6 +111,39 @@ function streamKeyOf(watches: WatchTerm[]) {
 }
 
 /**
+ * Retention-only identity of a mention under its rule's subject (term and type,
+ * without anchors or exclusions). A pruned mention is tombstoned under this key
+ * as well, so editing the rule's anchors or exclusions cannot bring it back.
+ */
+function subjectKeyOf(watches: WatchTerm[]) {
+  const subjects = new Map(watches.map(watch => [watch.id, watchSubjectKey(watch)]));
+  return (item: { url: string; sourceId?: string; matchedTerm?: string }) =>
+    JSON.stringify(["mention", canonicalUrl(item.url), subjects.get(item.sourceId || "") || item.sourceId || item.matchedTerm || ""]);
+}
+
+type StreamIdentity = { url: string; alternateUrls?: string[]; sourceId?: string; matchedTerm?: string };
+const MAX_ALTERNATE_URLS = 5;
+/** The item's own URL and the URLs of other copies of the same article merged into it. */
+function urlsOf(item: StreamIdentity): string[] {
+  return [...new Set([item.url, ...(item.alternateUrls ?? []).slice(0, MAX_ALTERNATE_URLS)].filter(Boolean))];
+}
+
+/** Every tombstone id an item is blocked under: each of its URLs, and for a mention also under its rule's subject. */
+async function tombstoneIdsOf(
+  kind: StreamKind,
+  item: StreamIdentity,
+  streamKey: ReturnType<typeof streamKeyOf>,
+  subjectKey: ReturnType<typeof subjectKeyOf>,
+): Promise<string[]> {
+  const ids: string[] = [];
+  for (const url of urlsOf(item)) {
+    ids.push(await stableBootstrapId("stream-v2", streamKey(kind, { ...item, url })));
+    if (kind === "mention") ids.push(await stableBootstrapId("stream-v2-subject", subjectKey({ ...item, url })));
+  }
+  return ids;
+}
+
+/**
  * Tombstones live in two synced settings rows so Trends churn can never evict
  * a mention the owner archived. Mention (and other non-trend) tombstones are
  * permanent: id → prunedAt. Trend tombstones map id → the last time a feed
@@ -135,12 +168,16 @@ export async function persistCollectedItems(
   if (!incoming.length) return 0;
   const watches = kind === "mention" ? await db.watchTerms.toArray() : [];
   const streamKey = streamKeyOf(watches);
+  const subjectKey = subjectKeyOf(watches);
   const keyOf = (item: { url: string; sourceId?: string; matchedTerm?: string }) => streamKey(kind, item);
+  const keysOf = (item: StreamIdentity) => urlsOf(item).map(url => keyOf({ ...item, url }));
   // Finish cryptographic identities before opening a transaction; a native
   // promise inside IndexedDB could otherwise close its transaction early.
   const prepared = await Promise.all(incoming.filter(item => item.title && item.url).map(async raw => {
-    const item = attributedArticle(raw), key = keyOf(item);
-    return { item, key, id: await stableBootstrapId("stream-v2", key) };
+    const item = attributedArticle(raw);
+    const blockers = await tombstoneIdsOf(kind, item, streamKey, subjectKey);
+    // The first blocker is the stream-v2 id of the item's own URL: its row id.
+    return { item, keys: keysOf(item), id: blockers[0], blockers };
   }));
   const now = Date.now();
   const { added: fresh, wrote } = await db.transaction("rw", db.streamItems, db.settings, async () => {
@@ -149,24 +186,27 @@ export async function persistCollectedItems(
     const tombstoneRow = await db.settings.get(tombstoneRowFor(kind));
     const tombstones = tombstoneRow?.streamTombstones ?? {};
     const existing = await db.streamItems.where("kind").equals(kind).toArray();
-    const seen = new Set(existing.map(keyOf));
+    // Every URL of a stored row counts, so a copy of the same article found
+    // later through another provider is not stored as a new row.
+    const seen = new Set(existing.flatMap(keysOf));
     const added: StreamItem[] = [];
     const stillListed: string[] = [];
     const revived: string[] = [];
-    for (const { item, key, id } of prepared) {
-      if (tombstones[id]) {
-        if (!options.revive) { stillListed.push(id); continue; }
-        revived.push(id);
+    for (const { item, keys, id, blockers } of prepared) {
+      const blocked = blockers.filter(blocker => tombstones[blocker]);
+      if (blocked.length) {
+        if (!options.revive) { stillListed.push(...blocked); continue; }
+        revived.push(...blocked);
       }
-      if (seen.has(key)) continue;
-      seen.add(key);
+      if (keys.some(key => seen.has(key))) continue;
+      keys.forEach(key => seen.add(key));
       added.push({ ...item, id, kind, status: "active", discoveredAt: new Date(now).toISOString() });
     }
     if (added.length) await db.streamItems.bulkAdd(added);
     // A trend tombstone is kept while a feed still lists its story; record that
     // at most once a week so a refresh does not rewrite the synced row each time.
     const refreshBefore = new Date(now - STREAM_RETENTION.trendTombstoneSeenRefreshDays * DAY_MS).toISOString();
-    const refresh = kind === "industry" ? stillListed.filter(id => tombstones[id] < refreshBefore) : [];
+    const refresh = kind === "industry" ? [...new Set(stillListed)].filter(id => tombstones[id] < refreshBefore) : [];
     if (!refresh.length && !revived.length) return { added, wrote: false };
     const listedAt = new Date(now).toISOString();
     const merged = { ...tombstones };
@@ -203,6 +243,20 @@ export const STREAM_RETENTION = {
   audienceDetailDays: 30,
 } as const;
 
+/** Canonical source URLs recorded on intelligence capture tasks ("Source: <url>"), read once per prune. */
+function capturedSourceLookup() {
+  let sources: Promise<Set<string>> | null = null;
+  return async (row: StreamItem) => {
+    sources ??= db.tasks.toArray().then(tasks => new Set(tasks.flatMap(task => {
+      if (!task.tags?.includes("intelligence")) return [];
+      const source = /^Source: (\S+)/m.exec(task.description || "")?.[1];
+      return source ? [canonicalUrl(source)] : [];
+    })));
+    const captured = await sources;
+    return urlsOf(row).some(url => captured.has(canonicalUrl(url)));
+  };
+}
+
 let pruneFlight: Promise<{ removed: number }> | null = null;
 /**
  * Bound streamItems without losing anything the owner acted on: rows linked to
@@ -237,11 +291,15 @@ async function pruneOnce({ now = Date.now(), maxIndustryItems = STREAM_RETENTION
     const watches = await db.watchTerms.toArray();
     const watchIdentities = new Map(watches.map(watch => [watch.id, watchIdentityKey(watch)]));
     const streamKey = streamKeyOf(watches);
+    const subjectKey = subjectKeyOf(watches);
+    const capturedSource = capturedSourceLookup();
     for (const row of doomed.values()) {
       const captureIds = [await stableBootstrapId("intel-capture-v2", captureIdentityOf(watchIdentities, row)), `intel-capture-${row.id}`];
-      const captured = (await db.tasks.bulkGet(captureIds)).some(Boolean);
+      // A mention's capture id includes its rule's anchors and exclusions, so
+      // after a rule edit the capture is found by its recorded source URL.
+      const captured = (await db.tasks.bulkGet(captureIds)).some(Boolean) || (row.kind === "mention" && await capturedSource(row));
       if (linked.has(row.id) || captured) { doomed.delete(row.id); continue; }
-      (row.kind === "industry" ? trendIds : permanentIds).push(await stableBootstrapId("stream-v2", streamKey(row.kind, row)));
+      (row.kind === "industry" ? trendIds : permanentIds).push(...await tombstoneIdsOf(row.kind, row, streamKey, subjectKey));
     }
   }
 
