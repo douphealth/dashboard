@@ -556,6 +556,9 @@ export interface PushableTask {
   area?: string;
   blocks?: { date: string; start: string; end: string; done?: boolean }[];
   deletedAt?: string;
+  /** Reminder keys ("15min", "1day", "custom:90", …) measured back from the due time. */
+  reminders?: string[];
+  reminder?: string;
 }
 
 export type TaskEventBody = {
@@ -567,7 +570,56 @@ export type TaskEventBody = {
   start: { date?: string; dateTime?: string; timeZone?: string };
   end: { date?: string; dateTime?: string; timeZone?: string };
   recurrence?: string[];
+  reminders?: { useDefault: false; overrides: Array<{ method: "popup"; minutes: number }> };
 };
+
+const REMINDER_PRESET_MINUTES: Record<string, number> = {
+  "at-time": 0,
+  "5min": 5,
+  "15min": 15,
+  "30min": 30,
+  "1hr": 60,
+  "2hr": 120,
+  "1day": 1440,
+};
+// Google Calendar accepts popups up to four weeks before an event, and five of them.
+const MAX_POPUP_MINUTES = 40_320;
+
+function reminderMinutes(key: string): number | null {
+  if (key in REMINDER_PRESET_MINUTES) return REMINDER_PRESET_MINUTES[key];
+  const custom = /^custom:(\d+)$/.exec(key);
+  return custom ? Number(custom[1]) : null;
+}
+
+/**
+ * Phone popups for a task's reminders. The app reminds relative to the due date (at its start
+ * time, or 09:00), but the event may sit on a work block or start date, so each popup is
+ * placed at the same absolute moment, measured back from the event's own start. A reminder
+ * that falls after the event start cannot be expressed and is left out rather than fired on
+ * the wrong day.
+ */
+function taskReminderOverrides(task: PushableTask, eventStartMs: number) {
+  const keys = task.reminders?.length ? task.reminders : task.reminder ? [task.reminder] : [];
+  if (!keys.length || !task.dueDate || !Number.isFinite(eventStartMs)) return undefined;
+  const dueTime = task.allDay === false && task.startTime ? task.startTime : "09:00";
+  const dueMs = new Date(`${task.dueDate}T${dueTime}`).getTime();
+  if (!Number.isFinite(dueMs)) return undefined;
+  const minutes = new Set<number>();
+  for (const key of keys) {
+    const offset = reminderMinutes(key);
+    if (offset === null) continue;
+    const before = Math.round((eventStartMs - (dueMs - offset * 60_000)) / 60_000);
+    if (before >= 0 && before <= MAX_POPUP_MINUTES) minutes.add(before);
+  }
+  if (!minutes.size) return undefined;
+  return {
+    useDefault: false as const,
+    overrides: [...minutes]
+      .sort((a, b) => a - b)
+      .slice(0, 5)
+      .map((value) => ({ method: "popup" as const, minutes: value })),
+  };
+}
 
 /**
  * The calendar event that represents a task. Pure apart from reading the "personal as busy"
@@ -622,6 +674,15 @@ export function buildTaskEventBody(
     body.end = { dateTime: `${eventDate}T${endTime || "10:00"}:00`, timeZone };
   }
   if (task.recurring && task.recurringInterval && rrule) body.recurrence = [rrule];
+  // Only tasks with reminders get the key, so every other event keeps an identical body
+  // (and hash) and is not rewritten. A "Busy" projection carries no reminder.
+  if (!busy && task.status !== "done") {
+    const startMs = new Date(
+      isAllDay ? `${eventDate}T00:00` : `${eventDate}T${startTime || "09:00"}`,
+    ).getTime();
+    const reminders = taskReminderOverrides(task, startMs);
+    if (reminders) body.reminders = reminders;
+  }
   return body;
 }
 
