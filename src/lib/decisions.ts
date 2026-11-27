@@ -659,8 +659,11 @@ export function mergeObservations(observations: readonly FindingObservation[]): 
     );
     const keys = new Set(group.flatMap((o) => [o.groupKey, ...(o.aliasKeys ?? [])]));
     keys.delete(primary.groupKey);
+    // Acting on an SEO finding links the action planned for its SEO issue, when there is one.
+    const issue = group.find((o) => scopeOf(o.groupKey) === "seo" && o.sourceRef);
     return {
       ...primary,
+      ...(primary.source === "seo" && issue ? { sourceRef: issue.sourceRef } : {}),
       aliasKeys: [...keys],
       create: group.some((o) => o.create !== false) ? undefined : false,
       retireNote: group.every((o) => o.retireNote) ? primary.retireNote : undefined,

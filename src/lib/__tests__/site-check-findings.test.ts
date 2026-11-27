@@ -7,7 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, type Decision } from "../db";
 import { writeSnapshot } from "../snapshotCache";
 import type { WpProbe } from "../wpProbe";
-import { findingsToDecide, ignoreDecision, mergeDuplicateDecisions } from "../decisions";
+import {
+  actOnDecision,
+  findingsToDecide,
+  ignoreDecision,
+  mergeDuplicateDecisions,
+} from "../decisions";
+import { stableBootstrapId } from "../bootstrapIdentity";
+import { ensureSeoActionTask, seoActionTaskId } from "../seoActionTasks";
 
 vi.mock("@/lib/growthData.functions", () => ({
   getSearchPerformance: vi.fn(async () => {
@@ -82,6 +89,8 @@ beforeEach(async () => {
     db.seoIssues.clear(),
     db.syncMeta.clear(),
     db.syncHealth.clear(),
+    db.seoActions.clear(),
+    db.tasks.clear(),
   ]);
   await db.websites.put({ ...site, status: "active", tags: ["wordpress"] } as never);
   await writeSnapshot("private:wp-probe-sweep-v1", {});
@@ -129,6 +138,33 @@ describe("one site problem, one finding", () => {
     await runSignalSweep({ force: true, now: NOW });
     expect(await open()).toHaveLength(0);
     expect((await db.decisions.toArray()).map((d) => d.status)).toEqual(["ignored"]);
+  });
+
+  it("acting on the one finding links the SEO action planned for the Worker's issue", async () => {
+    await workerConfirms({ noindex: true });
+    const issueId = await stableBootstrapId("site-health-v1", `${site.id}|noindex`);
+    await db.seoActions.put({
+      id: "fix-noindex",
+      websiteId: site.id,
+      issueId,
+      title: "Remove noindex",
+      priority: "critical",
+      status: "ready",
+      rationale: "r",
+      expectedMechanism: "m",
+      rollback: "b",
+      validation: "v",
+      source: "issue",
+      createdAt: NOW.toISOString(),
+      updatedAt: NOW.toISOString(),
+    } as never);
+    await ensureSeoActionTask("fix-noindex");
+    await writeSnapshot("private:wp-fleet-v1", {
+      gear: { probe: probe("2026-11-27T09:00:00Z", { noindex: true }) },
+    });
+    await runSignalSweep({ force: true, now: NOW });
+    const [finding] = await open();
+    expect(await actOnDecision(finding)).toBe(seoActionTaskId("fix-noindex"));
   });
 
   it("copies two devices created before they synced fold into one, keeping the owner's decision", async () => {
