@@ -876,6 +876,32 @@ export async function ignoreDecision(decision: Decision, reason: string): Promis
   });
 }
 
+/**
+ * Reopen a resolved finding (the Findings page's Reopen). A merged copy is
+ * not a finding of its own: its problem lives on the row it was merged into.
+ */
+export async function reopenDecision(decision: Decision): Promise<void> {
+  const current = await db.decisions.get(decision.id);
+  if (!current) throw new Error("This finding no longer exists. Refresh the findings list.");
+  if (current.mergedInto)
+    throw new Error("This is a merged copy of another finding. Reopen that finding instead.");
+  if (current.status === "open") return;
+  await persist({
+    ...current,
+    status: "open",
+    deferUntil: undefined,
+    cooldownUntil: undefined,
+    resolvedAt: undefined,
+    updatedAt: nowISO(),
+  });
+  await logAudit({
+    action: "decision",
+    collection: "decisions",
+    recordId: current.id,
+    label: `Reopened: ${current.title}`,
+  });
+}
+
 export async function deferDecision(decision: Decision, days = 7): Promise<void> {
   const current = await db.decisions.get(decision.id);
   if (!current || current.status !== "open")

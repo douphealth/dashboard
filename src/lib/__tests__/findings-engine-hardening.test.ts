@@ -8,6 +8,7 @@ import {
   mergeDuplicateDecisions,
   observeFindings,
   reconcileDecisions,
+  reopenDecision,
 } from "../decisions";
 
 // LOOP-2 / BG-4: the findings engine must be safe to run automatically:
@@ -260,5 +261,19 @@ describe("findings engine", () => {
       createdAt: "2026-08-01T00:00:00Z",
     } as Task;
     expect(await generateDecisions({ tasks: [task] })).toBe(0);
+  });
+});
+
+describe("reopening from the Cleared tab", () => {
+  it("reopens a cleared finding but refuses a merged copy", async () => {
+    await generateDecisions({ seoIssues: [issue("a")] });
+    await reconcileDecisions({ observations: [], completeScopes: new Set(["seo"]) });
+    const [cleared] = await db.decisions.toArray();
+    await reopenDecision(cleared);
+    expect((await db.decisions.get(cleared.id))?.status).toBe("open");
+    const copy: Decision = { ...cleared, id: "copy", status: "cleared", mergedInto: cleared.id };
+    await db.decisions.put(copy);
+    await expect(reopenDecision(copy)).rejects.toThrow(/merged/i);
+    expect((await db.decisions.get("copy"))?.status).toBe("cleared");
   });
 });

@@ -20,12 +20,12 @@ import {
   useTasks,
   useAuditLog,
   usePayments,
-  useUpdateItem,
 } from "@/hooks/useTableData";
 import {
   actOnDecision,
   ignoreDecision,
   deferDecision,
+  reopenDecision,
   upsertDecision,
   SEVERITY_STYLE,
 } from "@/lib/decisions";
@@ -78,7 +78,6 @@ export default function DecisionsPage() {
   const tasks = useTasks();
   const payments = usePayments();
   const audit = useAuditLog(40);
-  const updateItem = useUpdateItem();
   const navigate = useNavigationStore((state) => state.setActiveSection);
   const focusTask = useNavigationStore((state) => state.setFocusTaskId);
   const cd = useConfirmDialog();
@@ -465,23 +464,21 @@ export default function DecisionsPage() {
                           <ArrowRight size={14} />
                         </button>
                       )}
-                      <button
-                        disabled={busy}
-                        className={button}
-                        onClick={() =>
-                          void operation(async () => {
-                            await updateItem<Decision>("decisions", finding.id, {
-                              status: "open",
-                              deferUntil: undefined,
-                              cooldownUntil: undefined,
-                              resolvedAt: undefined,
-                            });
-                            toast.success("Finding reopened");
-                          })
-                        }
-                      >
-                        Reopen
-                      </button>
+                      {/* A merged copy's problem lives on the finding it was merged into. */}
+                      {!finding.mergedInto && (
+                        <button
+                          disabled={busy}
+                          className={button}
+                          onClick={() =>
+                            void operation(async () => {
+                              await reopenDecision(finding);
+                              toast.success("Finding reopened");
+                            })
+                          }
+                        >
+                          Reopen
+                        </button>
+                      )}
                     </>
                   )}
                 </div>
