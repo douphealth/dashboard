@@ -126,7 +126,48 @@ export interface ObservedFindings {
   completeScopes: Set<string>;
   /** groupKey → note: positive evidence (e.g. this device's health is ok) that clears a finding. */
   positiveClears: Map<string, string>;
+  /**
+   * groupKey → when it was read: a reading that no longer reports a problem shared by every
+   * device (the email sender). It clears only a finding last seen before then (see reconcile).
+   */
+  readings: Map<string, string>;
 }
+
+/** Health of something every device shares (the morning email's sender): one finding for all. */
+const SHARED_HEALTH = new Set(["email-sender"]);
+
+/** The morning email's own health rows: their own wording, and any non-error reading clears them. */
+const EMAIL_HEALTH: Record<string, { title: string; recommendation: (error: string) => string }> = {
+  "email-sender": {
+    title: "Morning email is not being sent",
+    recommendation: (error) =>
+      /never checked in/i.test(error)
+        ? "Deploy the email Worker and give it the same DIGEST_CRON_SECRET as the site"
+        : /DIGEST_CRON_SECRET differs|no DIGEST_CRON_SECRET/i.test(error)
+          ? "Set the email Worker's DIGEST_CRON_SECRET to the site's value"
+          : /not checked in since/i.test(error)
+            ? "Check the email Worker's deployments and cron trigger in Cloudflare, then redeploy it"
+            : "Open Settings › Morning email and check the email Worker's last error",
+  },
+  "briefing-snapshot": {
+    title: "Email data copy could not be refreshed",
+    recommendation: () =>
+      "On that device, sign in to Google or enter the current owner passcode in Settings so the email gets current data",
+  },
+};
+
+/**
+ * The problem a finding is about: its groupKey, except for problems once saved under
+ * another key. The email sender's health was briefly saved per device
+ * (sync|<device>|email-sender); every such copy is the one finding sync|email-sender.
+ */
+export function findingIdentity(groupKey: string): string {
+  const perDevice = /^sync\|[^|]+\|([^|]+)$/.exec(groupKey);
+  if (perDevice && SHARED_HEALTH.has(perDevice[1])) return `sync|${perDevice[1]}`;
+  return groupKey;
+}
+
+const validIso = (iso: string | undefined) => !!iso && Number.isFinite(Date.parse(iso));
 
 const VERIFIED = new Set(["exact-domain", "exact-handle", "anchored-name", "exact-brand"]);
 
@@ -156,6 +197,7 @@ export function observeFindings(input: {
   const observations: FindingObservation[] = [];
   const completeScopes = new Set<string>();
   const positiveClears = new Map<string, string>();
+  const readings = new Map<string, string>();
 
   if (input.seoIssues) {
     completeScopes.add("seo");
@@ -244,24 +286,39 @@ export function observeFindings(input: {
 
   if (input.health) {
     // Sync health is per device: a finding names this device, and only a positive
-    // reading on the same device clears it, so devices never undo each other.
+    // reading on the same device clears it, so devices never undo each other. The
+    // email sender is shared by every device: one finding, cleared by any device's
+    // reading taken after its last sighting.
     const device = input.deviceId || "this-device";
     for (const h of input.health) {
-      if (h.status === "ok") {
-        const note = `Cleared automatically: ${h.label} synced successfully on this device (checked ${today}).`;
-        positiveClears.set(`sync|${device}|${h.id}`, note);
-        positiveClears.set(`sync|${h.id}`, note);
+      const shared = SHARED_HEALTH.has(h.id);
+      const email = EMAIL_HEALTH[h.id];
+      const groupKey = shared ? `sync|${h.id}` : `sync|${device}|${h.id}`;
+      if (h.status !== "error") {
+        // A stale or paused morning email is not a failing one; other collectors clear on "ok" only.
+        if (shared) {
+          if (validIso(h.lastAttemptAt)) readings.set(groupKey, isoOf(h.lastAttemptAt!));
+        } else if (h.status === "ok" || email) {
+          const note = `Cleared automatically: ${h.label} ${h.status === "ok" ? "synced successfully" : "is no longer failing"} on this device (checked ${today}).`;
+          positiveClears.set(groupKey, note);
+          positiveClears.set(`sync|${h.id}`, note);
+        }
         continue;
       }
-      if (h.status !== "error" || isAccessRefusal(h)) continue;
+      if (isAccessRefusal(h)) continue;
+      const error = (h.error ?? "The last sync attempt failed.").slice(0, 400);
       observations.push({
-        groupKey: `sync|${device}|${h.id}`,
-        title: `${h.label} is failing to sync`,
-        context: `${(h.error ?? "The last sync attempt failed.").slice(0, 400)}\n\nReported by one of your devices (${device.slice(0, 8)}).`,
+        groupKey,
+        aliasKeys: shared ? [`sync|${device}|${h.id}`] : undefined,
+        title: email?.title ?? `${h.label} is failing to sync`,
+        context: shared
+          ? `${error}\n\nLast checked from one of your devices (${device.slice(0, 8)}).`
+          : `${error}\n\nReported by one of your devices (${device.slice(0, 8)}).`,
         source: "sync",
         severity: "high",
         sourceRef: h.id,
-        recommendation: `Reconnect ${h.label} or stop relying on its data`,
+        recommendation: email ? email.recommendation(error) : `Reconnect ${h.label} or stop relying on its data`,
+        ...(shared && validIso(h.lastAttemptAt) ? { observedAt: h.lastAttemptAt } : {}),
       });
     }
   }
@@ -282,7 +339,7 @@ export function observeFindings(input: {
     }
   }
 
-  return { observations, completeScopes, positiveClears };
+  return { observations, completeScopes, positiveClears, readings };
 }
 
 // ─── Upsert ──────────────────────────────────────────────────────────────────
@@ -292,11 +349,20 @@ export type UpsertOutcome =
 
 /** The row that owns a groupKey: never a merged copy; the oldest when legacy copies exist. */
 async function canonicalFor(keys: string[]): Promise<Decision | undefined> {
-  const rows: Decision[] = [];
-  for (const key of [...new Set(keys)]) {
-    rows.push(...(await db.decisions.where("groupKey").equals(key).toArray()));
-  }
-  return rows
+  const rows = new Map<string, Decision>();
+  const add = (list: Decision[]) => list.forEach((row) => rows.set(row.id, row));
+  for (const key of [...new Set(keys)]) add(await db.decisions.where("groupKey").equals(key).toArray());
+  // Copies saved per device under a shared problem's other keys (see findingIdentity).
+  const shared = new Set(
+    keys.map(findingIdentity).filter((identity) => identity.startsWith("sync|") && SHARED_HEALTH.has(identity.slice(5))),
+  );
+  if (shared.size)
+    add(
+      (await db.decisions.where("groupKey").startsWith("sync|").toArray()).filter((row) =>
+        shared.has(findingIdentity(row.groupKey)),
+      ),
+    );
+  return [...rows.values()]
     .filter((row) => !row.mergedInto)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))[0];
 }
@@ -576,6 +642,7 @@ export async function reconcileDecisions(input: {
   for (const o of input.observations) {
     for (const key of [o.groupKey, ...(o.aliasKeys ?? [])]) {
       observed.add(key);
+      observed.add(findingIdentity(key));
       if (o.retireNote) retire.set(key, o.retireNote);
     }
   }
@@ -584,13 +651,16 @@ export async function reconcileDecisions(input: {
     if (d.mergedInto || !["open", "later", "acted"].includes(d.status)) continue;
     let note: string | undefined;
     let evidenceAt: string | undefined;
+    const identity = findingIdentity(d.groupKey);
     if (input.positiveClears?.has(d.groupKey)) note = input.positiveClears.get(d.groupKey);
-    else if (observed.has(d.groupKey)) {
+    else if (observed.has(d.groupKey) || observed.has(identity)) {
       if (d.status !== "acted") note = retire.get(d.groupKey);
     } else if (input.completeScopes.has(scopeOf(d.groupKey))) {
       note = `Cleared automatically: ${scopeLabel(d.groupKey)} no longer reports this (checked ${today}).`;
     } else {
-      const readAt = readingFor(d.groupKey, readings);
+      const readAt = [readingFor(d.groupKey, readings), readingFor(identity, readings)]
+        .filter((at): at is string => !!at)
+        .sort((a, b) => ms(b) - ms(a))[0];
       if (readAt && readingIsNewer(readAt, d)) {
         evidenceAt = isoOf(readAt);
         note = `Cleared automatically: ${scopeLabel(d.groupKey)} no longer reports this (checked ${fmtLocal(new Date(ms(readAt)))}).`;
@@ -628,7 +698,8 @@ export async function mergeDuplicateDecisions(now: Date = new Date()): Promise<n
   const groups = new Map<string, Decision[]>();
   for (const d of await db.decisions.toArray()) {
     if (d.mergedInto || !d.groupKey) continue;
-    groups.set(d.groupKey, [...(groups.get(d.groupKey) ?? []), d]);
+    const identity = findingIdentity(d.groupKey);
+    groups.set(identity, [...(groups.get(identity) ?? []), d]);
   }
   let merged = 0;
   const stamp = now.toISOString();

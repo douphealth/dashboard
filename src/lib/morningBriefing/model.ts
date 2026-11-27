@@ -318,6 +318,14 @@ function relativeDue(due: string, today: string) {
   return shortDate(due);
 }
 
+const EMAIL_OWN_HEALTH = /^sync\|(?:[^|]+\|)?(?:email-sender|briefing-snapshot)$/;
+/** A health finding the email reports another way: its own health, or a collector in the ops line. */
+function healthListedElsewhere(groupKey: string, failing: ReadonlySet<string>): boolean {
+  if (EMAIL_OWN_HEALTH.test(groupKey)) return true;
+  const collector = /^sync\|(?:[^|]+\|)?([^|]+)$/.exec(groupKey);
+  return !!collector && failing.has(collector[1]);
+}
+
 export function buildMorningBriefing(
   source: BriefingSource,
   opts: {
@@ -496,9 +504,13 @@ export function buildMorningBriefing(
 
   // One line per finding identity (two devices could each save one before ids were
   // stable; the newest copy wins). Overdue-task findings repeat the Overdue list.
+  // Collector health is reported once, in the ops line; the email's own sender and data
+  // copy are never listed as findings in the email they produce.
+  const failingHealth = new Set((opts.health ?? []).filter((row) => row.status === "error").map((row) => str(row.id)));
   const newestByIdentity = new Map<string, Rec>();
   for (const d of source.decisions) {
     if (!str(d.title) || d.source === "task" || str(d.mergedInto)) continue;
+    if (healthListedElsewhere(str(d.groupKey), failingHealth)) continue;
     if (!(d.status === "open" || (d.status === "later" && isoDay(d.deferUntil) && isoDay(d.deferUntil) <= today))) continue;
     const identity = str(d.groupKey) || str(d.id);
     const held = newestByIdentity.get(identity);

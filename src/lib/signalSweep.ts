@@ -690,6 +690,17 @@ async function observeProviders(websites: Website[], now: Date): Promise<Provide
   return out;
 }
 
+/** Device readings from every source, the newest per key. */
+function mergeReadings(...sources: ReadonlyMap<string, string>[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const source of sources)
+    for (const [key, readAt] of source) {
+      const held = out.get(key);
+      if (!held || Date.parse(readAt) > Date.parse(held)) out.set(key, readAt);
+    }
+  return out;
+}
+
 async function sweepOnce(opts: { force?: boolean; now?: Date }): Promise<SweepResult> {
   const now = opts.now ?? new Date();
   if (!opts.force) {
@@ -757,7 +768,7 @@ async function sweepOnce(opts: { force?: boolean; now?: Date }): Promise<SweepRe
       ...providers.completeScopes,
       ...audience.completeScopes,
     ]),
-    completePrefixes: providers.completePrefixes,
+    completePrefixes: mergeReadings(providers.completePrefixes, base.readings),
     positiveClears: base.positiveClears,
     now,
   });
