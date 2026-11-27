@@ -1,4 +1,4 @@
-import { dedupeBuildProjects, groupBuildProjects, type BuildProjectGroup } from "@/lib/buildProjectDedup";
+import type { BuildProjectGroup } from "@/lib/buildProjectDedup";
 // ─── Per-table live-query hooks ───────────────────────────────────────────────
 // Replaces consuming `useDashboard()` for data. Each hook subscribes ONLY to
 // its own Dexie table — components no longer re-render when unrelated tables
@@ -69,11 +69,27 @@ export const useTrashedTasks = () =>
   useLiveQuery(async () => (await db.tasks.toArray()).filter((t) => !!t.deletedAt), []) ??
   (EMPTY as Task[]);
 export const useRepos = () => useLiveQuery(() => db.repos.toArray(), []) ?? (EMPTY as GitHubRepo[]);
+// App de-duplication pulls in the public GitHub catalog (about 75 KB), and only pages use
+// these hooks, so it loads alongside the first read instead of with the app shell. The
+// table read starts first, inside the live query, so later edits still update the hook.
+const buildProjectDedup = () => import("@/lib/buildProjectDedup");
 /** One row per app: copies saved on several devices are collapsed for display (nothing is deleted). */
 export const useBuildProjects = () =>
-  useLiveQuery(async () => dedupeBuildProjects(await db.buildProjects.toArray()), []) ?? (EMPTY as BuildProject[]);
+  useLiveQuery(async () => {
+    const [rows, { dedupeBuildProjects }] = await Promise.all([
+      db.buildProjects.toArray(),
+      buildProjectDedup(),
+    ]);
+    return dedupeBuildProjects(rows);
+  }, []) ?? (EMPTY as BuildProject[]);
 export const useBuildProjectGroups = () =>
-  useLiveQuery(async () => groupBuildProjects(await db.buildProjects.toArray()), []) ?? (EMPTY as BuildProjectGroup[]);
+  useLiveQuery(async () => {
+    const [rows, { groupBuildProjects }] = await Promise.all([
+      db.buildProjects.toArray(),
+      buildProjectDedup(),
+    ]);
+    return groupBuildProjects(rows);
+  }, []) ?? (EMPTY as BuildProjectGroup[]);
 export const useLinks = () => useLiveQuery(() => db.links.toArray(), []) ?? (EMPTY as LinkItem[]);
 export const useNotes = () =>
   useLiveQuery(

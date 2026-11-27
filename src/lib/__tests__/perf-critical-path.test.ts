@@ -15,6 +15,15 @@ describe("startup critical path (PERF-5)", () => {
     expect(layout).toMatch(/"google-tasks": \(\) => import\("@\/pages\/GoogleTasksPage"\)/);
   });
 
+  it("keeps the private vault gate and the data-safety panels out of the app shell", () => {
+    // Only the credentials and family-vault sections use the gate and backup controls, and
+    // the device-status recorder renders nothing; none of them may delay the first page.
+    for (const module of ["PrivateVaultGate", "VaultBackupControls", "DataSafetyPanels"]) {
+      expect(layout).not.toMatch(new RegExp(`^import [^;]+ from "@/components/${module}";`, "m"));
+      expect(layout).toMatch(new RegExp(`import\\("@/components/${module}"\\)`));
+    }
+  });
+
   it("starts the first section's download at module load, honouring #section and ?section links", () => {
     const moduleScope = layout.slice(0, layout.indexOf("export default function DashboardLayout"));
     expect(moduleScope).toMatch(/sectionFromHash\(window\.location\.hash\)/);

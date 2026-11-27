@@ -10,7 +10,6 @@ import WorkspaceSectionNav from "@/components/WorkspaceSectionNav";
 import WorkspaceNavigationEffects from "@/components/WorkspaceNavigationEffects";
 import NavigationAccountSync from "@/components/NavigationAccountSync";
 import DeletedResourcesAccountSync from "@/components/DeletedResourcesAccountSync";
-import { DeviceStatusRecorder } from "@/components/DataSafetyPanels";
 import { BackgroundIntelligence } from "@/hooks/useBackgroundIntelligence";
 
 import { DashboardProvider, useDashboardOptional } from "@/contexts/DashboardContext";
@@ -23,10 +22,20 @@ import { useA11yStore } from "@/stores/a11yStore";
 import { lazyWithRetry as lazy } from "@/lib/lazyWithRetry";
 import RouteErrorBoundary from "@/components/RouteErrorBoundary";
 import SnapCapture from "@/components/SnapCapture";
-import PrivateVaultGate from "@/components/PrivateVaultGate";
-import VaultBackupControls from "@/components/VaultBackupControls";
 
 const VoiceCapture = lazy(() => import("@/components/VoiceCapture"));
+// Only the credentials and family-vault sections need the vault gate and its backup
+// controls, and the device-status recorder renders nothing, so none of them is part of the
+// app shell every open must download first.
+const importPrivateVaultGate = () => import("@/components/PrivateVaultGate");
+const PrivateVaultGate = lazy(importPrivateVaultGate);
+const VaultBackupControls = lazy(() => import("@/components/VaultBackupControls"));
+const DeviceStatusRecorder = lazy(() =>
+  import("@/components/DataSafetyPanels").then((module) => ({
+    default: module.DeviceStatusRecorder,
+  })),
+);
+const PRIVATE_SECTIONS = new Set(["credentials", "family-vault"]);
 
 type SectionModule = { default: React.ComponentType<any> };
 
@@ -98,6 +107,7 @@ if (typeof window !== "undefined") {
     ? importCustomModulePage
     : (sectionImporters[initial] ?? sectionImporters.dashboard);
   void importer().catch(() => undefined);
+  if (PRIVATE_SECTIONS.has(initial)) void importPrivateVaultGate().catch(() => undefined);
 }
 
 function LoadingSkeleton() {
@@ -206,7 +216,9 @@ export default function DashboardLayout() {
       <WorkspaceNavigationEffects />
       <NavigationAccountSync />
       <DeletedResourcesAccountSync />
-      <DeviceStatusRecorder />
+      <Suspense fallback={null}>
+        <DeviceStatusRecorder />
+      </Suspense>
       <BackgroundIntelligence />
       <div className="v10-aurora-bg" aria-hidden />
       <a href="#main-content" className="a11y-skip-link">
@@ -251,8 +263,8 @@ export default function DashboardLayout() {
                     key={activeSection}
                     className="animate-in fade-in-0 slide-in-from-bottom-1 duration-200"
                   >
-                    {activeSection === "credentials" || activeSection === "family-vault" ? (
-                      <PrivateVaultGate><VaultBackupControls /><Suspense fallback={<LoadingSkeleton />}><Section sectionId={activeSection} /></Suspense></PrivateVaultGate>
+                    {PRIVATE_SECTIONS.has(activeSection) ? (
+                      <PrivateVaultGate><Suspense fallback={null}><VaultBackupControls /></Suspense><Suspense fallback={<LoadingSkeleton />}><Section sectionId={activeSection} /></Suspense></PrivateVaultGate>
                     ) : <Section sectionId={activeSection} {...({ sectionId: activeSection } as any)} />}
                   </div>
                 </Suspense>
