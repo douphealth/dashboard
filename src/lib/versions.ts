@@ -5,6 +5,7 @@ import { versionDb, prepareVersionStorage, validateSnapshot } from './versionSto
 import { isSnapshotDataTable } from './snapshotValidation';
 import { stripSecretsForExport } from './secrets';
 import { preserveExcludedSecrets } from './versionSecrets';
+import { bumpCloudLocalEpoch } from './cloudLocalEpoch';
 export const SNAPSHOTS_TABLE = 'mc_snapshots';
 const DEVICE_KEY = 'mc-device-label';
 const AUTO_KEEP = 30;
@@ -146,6 +147,8 @@ export async function restoreVersion(id: string, opts: { safety?: boolean } = {}
       await db.settings.put({ ...settings, id:'default' });
     }
   });
+  // Records were replaced wholesale: cloud sync must not trust what it last verified.
+  bumpCloudLocalEpoch();
   // Collections absent from an older backup are not touched.
   return { restored };
 }

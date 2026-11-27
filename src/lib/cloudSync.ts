@@ -12,6 +12,8 @@ import { capturedChangeIsCurrent, mergeRemoteRecords, parseBackup, resolvePendin
 import { applyAndConfirm, createCommittedMutationBuffer } from '@/lib/syncTransactionSafety';
 import { readDurableJournal, persistJournalChanges, acknowledgeJournalChanges, newerJournalChange } from '@/lib/syncJournal';
 import { addTombstone } from '@/lib/googleSyncState';
+import { readCloudLocalEpoch } from '@/lib/cloudLocalEpoch';
+import type { Table } from 'dexie';
 
 export type CloudStatus = 'signed-out' | 'connecting' | 'syncing' | 'synced' | 'offline' | 'error';
 export type RecordSyncState = 'saved' | 'pending' | 'failed' | 'local-only';
@@ -68,9 +70,45 @@ let localSeedChecked = false;
 let mutationJournalInstalled = false;
 let firstQueuedAt = 0;
 let lastSyncInMemory: string | null = null;
+// Set when a sync proved, from the persisted applied state, that every local record
+// without a pending change already matches the cloud (receipts start empty on reopen).
+let verifiedClean = false;
+// An explicit sign-in always does one full check (download, backfill, apply).
+let fullCycleRequired = false;
 const MAX_PUSH_LATENCY_MS = 4_000;
 const JOURNAL_EXCLUDED = new Set(['auditLog', 'syncHealth']);
 const remoteCache = new Map<string, { modifiedTime: string; backup: RemoteBackup }>();
+/**
+ * What this device last fully verified, per account, in the device-local syncMeta table
+ * (never synced or exported): the Drive file versions it applied, whether its existing
+ * records were backfilled, and the local epoch (bumped when records are replaced
+ * wholesale). When the file list, the pending queue and the epoch are all unchanged, a
+ * sync has nothing to download, backfill or apply. Absence of the row only costs a full
+ * check; it never changes what is merged.
+ */
+type CloudAppliedRow = {
+  id: string; completedAt: string; fileMap: Record<string, string>;
+  seedChecked: boolean; localEpoch: string; remoteRows: number;
+};
+const appliedTable = () => db.syncMeta as unknown as Table<CloudAppliedRow, string>;
+const appliedId = (email: string) => `cloud-applied:${email}`;
+async function readApplied(email: string): Promise<CloudAppliedRow | null> {
+  try {
+    const row = await appliedTable().get(appliedId(email));
+    return row && row.fileMap && typeof row.fileMap === 'object' && typeof row.localEpoch === 'string' ? row : null;
+  } catch { return null; }
+}
+function sameFileMap(a: Record<string, string>, b: Record<string, string>) {
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(k => b[k] === a[k]);
+}
+async function sha256Hex(text: string): Promise<string | null> {
+  try {
+    if (!globalThis.crypto?.subtle) return null;
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  } catch { return null; }
+}
 // Disposable optimization only. Never put record receipts into localStorage.
 const receiptCache = new Map<string, string>();
 // Cloud revision each record had when this device last applied it. Unlike receipts it
@@ -259,7 +297,7 @@ async function driveJson<T>(url: string, accessToken: string, currentEpoch: numb
     return data;
   } finally { clearTimeout(timer); }
 }
-async function readRemote(accessToken: string, currentEpoch: number) {
+async function listRemote(accessToken: string, currentEpoch: number): Promise<DriveFile[]> {
   const files: DriveFile[] = [];
   let pageToken: string | undefined;
   do {
@@ -272,6 +310,9 @@ async function readRemote(accessToken: string, currentEpoch: number) {
   } while (pageToken);
   const listed = new Set(files.map(file => file.id));
   for (const id of remoteCache.keys()) if (!listed.has(id)) remoteCache.delete(id);
+  return files;
+}
+async function readRemote(files: DriveFile[], accessToken: string, currentEpoch: number) {
   const snapshots: RemoteRecords[] = [];
   for (let offset = 0; offset < files.length; offset += 4) {
     const group = await Promise.all(files.slice(offset, offset + 4).map(async file => {
@@ -286,21 +327,32 @@ async function readRemote(accessToken: string, currentEpoch: number) {
   }
   return { files, records: mergeRemoteRecords(...snapshots) };
 }
-async function writeRemote(fileId: string | undefined, backup: RemoteBackup, accessToken: string, currentEpoch: number): Promise<string> {
+type WrittenFile = { id: string; modifiedTime?: string; media: string; checksumMatched: boolean };
+async function writeRemote(fileId: string | undefined, backup: RemoteBackup, accessToken: string, currentEpoch: number): Promise<WrittenFile> {
   const name = `${PREFIX}${backup.writerId}.json`;
   const metadata = fileId ? { name } : { name, parents: ["appDataFolder"] };
   const boundary = `mc_${secureUuid()}`;
+  const media = JSON.stringify(backup);
+  // Drive reports the SHA-256 of the stored content; a match proves the upload byte for
+  // byte, so the full read-back download is only needed when it is missing or differs.
+  const expected = await sha256Hex(media);
   const body = [
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n`,
-    `--${boundary}\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(backup)}\r\n`, `--${boundary}--`,
+    `--${boundary}\r\nContent-Type: application/json\r\n\r\n${media}\r\n`, `--${boundary}--`,
   ].join('');
-  const target = fileId ? `${DRIVE_UPLOAD}/${encodeURIComponent(fileId)}?uploadType=multipart&fields=id` : `${DRIVE_UPLOAD}?uploadType=multipart&fields=id`;
-  const saved = await driveJson<{ id: string }>(target, accessToken, currentEpoch, {
+  const fields = 'fields=id,modifiedTime,sha256Checksum';
+  const target = fileId ? `${DRIVE_UPLOAD}/${encodeURIComponent(fileId)}?uploadType=multipart&${fields}` : `${DRIVE_UPLOAD}?uploadType=multipart&${fields}`;
+  const saved = await driveJson<{ id: string; modifiedTime?: unknown; sha256Checksum?: unknown }>(target, accessToken, currentEpoch, {
     method: fileId ? 'PATCH' : 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body,
   });
   if (!saved.id) throw new Error('Google Drive backup failed: Drive did not acknowledge the write. Changes remain queued.');
   remoteCache.delete(saved.id);
-  return saved.id;
+  return {
+    id: saved.id,
+    modifiedTime: typeof saved.modifiedTime === 'string' ? saved.modifiedTime : undefined,
+    media,
+    checksumMatched: !!expected && typeof saved.sha256Checksum === 'string' && saved.sha256Checksum.toLowerCase() === expected,
+  };
 }
 /**
  * Build initial cloud backfill in memory from durable IndexedDB records. If a
@@ -342,8 +394,29 @@ async function syncCycle(): Promise<SyncResult> {
     if (journalError || Object.keys(unsavedMutations).length) throw new Error('Pending changes are not durably queued. Keep this tab open and export a backup.');
     await bindIdentity(token.access_token, currentEpoch);
     await repairStaleCloudJournal();
-    const remote = await readRemote(token.access_token, currentEpoch);
-    const initialSeeds = !localSeedChecked ? await seedMissingRecords(remote.records) : {};
+    const files = await listRemote(token.access_token, currentEpoch);
+    const fileMap: Record<string, string> = Object.fromEntries(files.map(file => [file.id, file.modifiedTime]));
+    const localEpoch = readCloudLocalEpoch();
+    const applied = !fullCycleRequired && userEmail ? await readApplied(userEmail) : null;
+    const trusted = !!applied && localEpoch !== null && applied.localEpoch === localEpoch;
+    await flushJournal();
+    if (trusted && applied!.seedChecked && sameFileMap(applied!.fileMap, fileMap) && !Object.keys(readDirty()).length
+      && !journalError && !journalReadError && Object.keys(unsavedMutations).length === 0) {
+      // Nothing changed in the cloud or here since the last verified sync: no download,
+      // no backfill scan and no apply transaction.
+      verifiedClean = true;
+      lastSyncInMemory = new Date().toISOString();
+      try { localStorage.setItem(LAST_SYNC_KEY, lastSyncInMemory); } catch { /* display only */ }
+      clearRetry(); retryAttempt = 0; localSeedChecked = true;
+      setStatus('synced');
+      return { ok: true, restored: 0, remoteRows: applied!.remoteRows };
+    }
+    const remote = await readRemote(files, token.access_token, currentEpoch);
+    // A persisted backfill holds only while every cloud file it saw is still there; when a
+    // file disappeared, local records are backfilled again (absence never means deletion).
+    const vanished = !!applied && Object.keys(applied.fileMap).some(id => !(id in fileMap));
+    const seededBefore = trusted && applied!.seedChecked && !vanished;
+    const initialSeeds = vanished || (!localSeedChecked && !seededBefore) ? await seedMissingRecords(remote.records) : {};
     // Explicit user edits take precedence over inferred initial backfill.
     await flushJournal();
     const explicitDirty = readDirty();
@@ -383,15 +456,24 @@ async function syncCycle(): Promise<SyncResult> {
       merged[recordKey] = resolved.record;
       outboundKeys.push(recordKey);
     }
+    let appliedFileMap: Record<string, string> | null = { ...fileMap };
     if (outboundKeys.length) {
       const writer = writerId();
       const file = remote.files.filter(f => f.name === `${PREFIX}${writer}.json`).sort((a, b) => b.modifiedTime.localeCompare(a.modifiedTime) || a.id.localeCompare(b.id))[0];
       const backup: RemoteBackup = { version: 2, writerId: writer, updatedAt: new Date().toISOString(), records: merged };
-      const fileId = await writeRemote(file?.id, backup, token.access_token, currentEpoch);
-      const verified = parseBackup(await driveJson<unknown>(`${DRIVE_FILES}/${encodeURIComponent(fileId)}?alt=media`, token.access_token, currentEpoch));
+      const written = await writeRemote(file?.id, backup, token.access_token, currentEpoch);
+      // Either Drive's checksum proves the stored bytes, or the copy is read back and checked.
+      const verified = written.checksumMatched
+        ? parseBackup(JSON.parse(written.media))
+        : parseBackup(await driveJson<unknown>(`${DRIVE_FILES}/${encodeURIComponent(written.id)}?alt=media`, token.access_token, currentEpoch));
       for (const recordKey of outboundKeys) {
         if (!verified.records[recordKey] || revisionOf(verified.records[recordKey]) !== revisionOf(merged[recordKey])) throw new Error('Cloud read-back did not match the write. Changes remain queued.');
       }
+      // This device's own new file version is already known: the next poll must not download it.
+      if (written.modifiedTime) {
+        remoteCache.set(written.id, { modifiedTime: written.modifiedTime, backup: verified });
+        appliedFileMap[written.id] = written.modifiedTime;
+      } else appliedFileMap = null;
     }
     const currentSession = () => epoch === currentEpoch && readGoogleToken()?.access_token === token.access_token;
     if (!currentSession()) throw new Error('Account changed before applying sync.');
@@ -431,6 +513,15 @@ async function syncCycle(): Promise<SyncResult> {
     await acknowledgeJournalChanges(Object.fromEntries(Object.entries(captured).filter(([k]) => acknowledged.has(k))));
     await flushJournal();
     const current = readDirty();
+    // Remember what was verified, only when nothing is left pending, so a reopen or an idle
+    // poll with the same cloud files can skip the download, backfill and apply entirely.
+    if (!Object.keys(current).length && appliedFileMap && userEmail && localEpoch !== null && currentSession()) {
+      try {
+        await appliedTable().put({ id: appliedId(userEmail), completedAt: new Date().toISOString(), fileMap: appliedFileMap,
+          seedChecked: true, localEpoch, remoteRows: Object.keys(merged).length });
+      } catch { /* an optimization only: the next sync does a full check */ }
+    }
+    fullCycleRequired = false;
     lastSyncInMemory = new Date().toISOString();
     // A display timestamp is not a sync prerequisite; never undo a verified sync for it.
     try { localStorage.setItem(LAST_SYNC_KEY, lastSyncInMemory); } catch { /* display only */ }
@@ -467,7 +558,7 @@ export function getRecordSyncState(collection: string, id: string): RecordSyncSt
   if (!hasSession() || status === 'signed-out') return 'local-only';
   if (readDirty()[key(collection, id)]) return status === 'error' ? 'failed' : 'pending';
   if (journalReadError || journalError) return 'failed';
-  return receiptCache.has(key(collection, id)) ? 'saved' : 'pending';
+  return receiptCache.has(key(collection, id)) || verifiedClean ? 'saved' : 'pending';
 }
 export function markCloudRecordDirty(collection: string, id: string, operation: DirtyOperation = 'put', fields?: readonly string[]) {
   if (!COLLECTIONS[collection] || !id) return;
@@ -537,6 +628,7 @@ export async function signInToCloud(): Promise<void> {
     setStatus('connecting');
     const token = await requestGoogleToken({ scope: GOOGLE_SCOPES, prompt: 'select_account' });
     epoch++; verifiedToken = ''; remoteCache.clear(); receiptCache.clear(); seenRevisions.clear(); clearRetry(); retryAttempt = 0; localSeedChecked = false;
+    verifiedClean = false; fullCycleRequired = true;
     await bindIdentity(token.access_token, epoch);
     installRefreshListeners();
     if (activeSync) await activeSync;
@@ -546,6 +638,7 @@ export async function signInToCloud(): Promise<void> {
 }
 export async function signOutOfCloud() {
   epoch++; verifiedToken = ''; remoteCache.clear(); receiptCache.clear(); seenRevisions.clear(); clearRetry(); localSeedChecked = false;
+  verifiedClean = false;
   if (pushTimer) clearTimeout(pushTimer);
   pushTimer = null; firstQueuedAt = 0;
   clearGoogleToken(); userEmail = null; setStatus('signed-out');

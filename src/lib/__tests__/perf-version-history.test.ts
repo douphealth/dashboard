@@ -97,3 +97,14 @@ describe("automatic version history (PERF-7)", () => {
     expect(manualA.id).not.toBe(manualB.id);
   });
 });
+
+describe("version restore and cloud sync (PERF-1)", () => {
+  it("restoring a version tells cloud sync to re-check everything", async () => {
+    const { readCloudLocalEpoch } = await import("@/lib/cloudLocalEpoch");
+    const saved = await saveVersion({ type: "manual" });
+    const before = readCloudLocalEpoch();
+    const { restoreVersion } = await import("@/lib/versions");
+    await restoreVersion(saved.id, { safety: false });
+    expect(readCloudLocalEpoch()).not.toBe(before);
+  });
+});
