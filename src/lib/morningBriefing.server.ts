@@ -806,7 +806,7 @@ export async function composeFromSnapshot(
   const source = mergeCollectedIntoSource(sourceFromBackupRecords(snap?.records || {}), collected);
   // Stories the Worker read in the last 12 hours stand in for reading feeds now. Otherwise a few
   // saved feeds are read, one request each: the Worker's run has no room for a discovery crawl.
-  const extraNews = collectedNews(collected, now)
+  const extraNews = collectedNews(collected, now, source)
     ?? await trendTopUpCandidates(source.feedSources ?? [], { now, read: readSavedFeed }).catch(() => []);
   const calendarAt = lastCalendarRead(snap);
   let calendarNote: string | undefined;

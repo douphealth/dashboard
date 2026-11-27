@@ -308,3 +308,58 @@ describe("the Worker reads saved feed URLs only, within its subrequest budget (L
     expect(urls.every((url) => /^https:\/\/news\d+\.example\.com\/blog\/feed\/$/.test(url))).toBe(true);
   });
 });
+
+describe("the email keeps only what today's sources and rules still ask for (LOOP-R2)", () => {
+  const story = (sourceId: string, title: string, url: string) => ({
+    sourceId, title, url, source: "Noisy Deals", sourceUrl: "https://deals.example.net/", publishedAt: ago(5 * HOUR), firstSeenAt: ago(2 * HOUR),
+  });
+  const mention = {
+    termId: "w1", term: "GearUpToFit", title: "GearUpToFit discount codes and coupons", url: "https://spam.example.org/gearuptofit-coupons",
+    source: "Spam Example", sourceUrl: "https://spam.example.org", publishedAt: ago(14 * HOUR), firstSeenAt: ago(14 * HOUR), fetchedAt: ago(14 * HOUR),
+    verification: "exact-brand" as const, verificationReason: "Brand matched.", confidence: "medium" as const, matchedAnchors: [],
+    retrievalProviders: ["Bing web RSS"], corroborationCount: 0,
+  };
+  const bundle = (): CollectedBundle => ({
+    feeds: { at: ago(2 * HOUR), sources: {}, items: [
+      story("f00", "Best running shoes for 2026 marathons, tested", "https://news0.example.com/best-running-shoes-tested"),
+      story("f02", "Best running shoes for marathon training in 2026", "https://deals.example.net/best-running-shoes"),
+    ] },
+    mentions: { at: ago(14 * HOUR), terms: {}, items: [mention] },
+  });
+  function snapshot(edit: (records: Record<string, { deleted: boolean; data: Record<string, unknown> }>) => void = () => {}): BriefingSnapshot {
+    const all: Record<string, { deleted: boolean; data: Record<string, unknown> }> = { ...records() };
+    all["feedSources::f02"] = { deleted: false, data: { id: "f02", name: "Noisy Deals", url: "https://deals.example.net/", feedUrl: "https://deals.example.net/feed",
+      topics: ["running shoes"], enabled: true, lastCheckedAt: ago(3 * DAY) } };
+    edit(all);
+    return { at: ago(HOUR), timeZone: "Europe/Athens", records: all as never, calendar: {} };
+  }
+  const compose = async (snap: BriefingSnapshot) => {
+    vi.stubGlobal("fetch", async () => { throw new Error("no network in this test"); });
+    return (await composeFromSnapshot(snap, "Europe/Athens", NOW, bundle())).briefing;
+  };
+  const newsUrls = (b: Awaited<ReturnType<typeof compose>>) => b.news.map((n) => n.url);
+  const watchLabels = (b: Awaited<ReturnType<typeof compose>>) => b.watch.map((w) => w.label);
+
+  it("uses stories and mentions from sources and rules that are still on", async () => {
+    const briefing = await compose(snapshot());
+    expect(newsUrls(briefing)).toEqual(expect.arrayContaining(["https://news0.example.com/best-running-shoes-tested", "https://deals.example.net/best-running-shoes"]));
+    expect(watchLabels(briefing)).toContain("1 new verified mention");
+  });
+
+  it("leaves out stories from a source switched off or deleted since the Worker read it", async () => {
+    const off = await compose(snapshot((all) => { all["feedSources::f02"]!.data.enabled = false; }));
+    expect(newsUrls(off)).not.toContain("https://deals.example.net/best-running-shoes");
+    expect(newsUrls(off)).toContain("https://news0.example.com/best-running-shoes-tested");
+    const deleted = await compose(snapshot((all) => { all["feedSources::f02"] = { deleted: true, data: { id: "f02" } }; }));
+    expect(newsUrls(deleted)).not.toContain("https://deals.example.net/best-running-shoes");
+  });
+
+  it("leaves out mentions from a watch rule paused or deleted since the Worker found them", async () => {
+    const paused = await compose(snapshot((all) => { all["watchTerms::w1"]!.data.enabled = false; }));
+    expect(watchLabels(paused)).not.toContain("1 new verified mention");
+    expect(newsUrls(paused)).not.toContain(mention.url);
+    const deleted = await compose(snapshot((all) => { all["watchTerms::w1"] = { deleted: true, data: { id: "w1" } }; }));
+    expect(watchLabels(deleted)).not.toContain("1 new verified mention");
+    expect(newsUrls(deleted)).not.toContain(mention.url);
+  });
+});
