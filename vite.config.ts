@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { loadEnv, defineConfig, searchForWorkspaceRoot } from "vite";
+import { loadEnv, defineConfig, searchForWorkspaceRoot, type Plugin } from "vite";
 import { tanstackStart } from "@tanstack/react-start/plugin/vite";
 import viteReact from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
@@ -53,6 +53,59 @@ function catalogFingerprint(): string {
   return hash.digest("hex").slice(0, 24);
 }
 
+// Startup JavaScript budget: everything the browser must download (the client entry, the app
+// shell and their static imports) before any page can render. The build fails when it grows
+// past this, so new heavy imports land behind a lazy import instead of slowing every open.
+// Measured at introduction: 45 files, about 1,126,000 bytes (it was 111 files before icons
+// were grouped into one chunk).
+const STARTUP_JS_BUDGET_BYTES = 1_200_000;
+const STARTUP_JS_BUDGET_FILES = 60;
+function startupBudgetPlugin(): Plugin {
+  return {
+    name: "mc-startup-budget",
+    apply: "build",
+    generateBundle(_options, bundle) {
+      if (this.environment?.name !== "client") return;
+      const chunks = new Map(
+        Object.values(bundle).flatMap((file) =>
+          file.type === "chunk" ? [[file.fileName, file] as const] : [],
+        ),
+      );
+      const startup = new Set<string>();
+      // The client entry, plus the app shell (route code is split, so the dashboard layout
+      // arrives in its own chunk that every page needs first).
+      const queue = [...chunks.values()]
+        .filter(
+          (chunk) =>
+            chunk.isEntry ||
+            chunk.moduleIds.some((id) => /[\\/]src[\\/]layouts[\\/]DashboardLayout\.tsx$/.test(id)),
+        )
+        .map((chunk) => chunk.fileName);
+      while (queue.length) {
+        const name = queue.pop()!;
+        if (startup.has(name)) continue;
+        startup.add(name);
+        queue.push(...(chunks.get(name)?.imports ?? []));
+      }
+      const bytes = [...startup].reduce(
+        (sum, name) => sum + Buffer.byteLength(chunks.get(name)?.code ?? ""),
+        0,
+      );
+      const summary =
+        `startup JS: ${startup.size} files, ${bytes} bytes ` +
+        `(budget ${STARTUP_JS_BUDGET_FILES} files, ${STARTUP_JS_BUDGET_BYTES} bytes)`;
+      // Only minified production builds are held to the budget (development builds are larger).
+      const enforced =
+        this.environment.config.mode === "production" &&
+        this.environment.config.build.minify !== false;
+      if (enforced && (bytes > STARTUP_JS_BUDGET_BYTES || startup.size > STARTUP_JS_BUDGET_FILES)) {
+        this.error(`${summary}. Load new heavy modules lazily.`);
+      }
+      this.info(summary);
+    },
+  };
+}
+
 // node_modules may be a symlink to a directory outside the project (sandbox
 // installs live in /persist). Vite 8 refuses to load files outside the allowed
 // roots, which breaks Nitro's dev entry, so allow the real install path too.
@@ -73,7 +126,21 @@ export default defineConfig(({ command }) => ({
     allowedHosts: ["terminal.local"],
     fs: { allow: [searchForWorkspaceRoot(process.cwd()), ...realNodeModules()] },
   },
+  environments: {
+    client: {
+      build: {
+        rolldownOptions: {
+          output: {
+            // lucide-react ships one tiny module per icon; one shared icons chunk replaces
+            // about 76 sub-kilobyte requests on every cold open.
+            codeSplitting: { groups: [{ name: "icons", test: /node_modules[\\/]lucide-react/ }] },
+          },
+        },
+      },
+    },
+  },
   plugins: [
+    startupBudgetPlugin(),
     tanstackStart({ server: { entry: "server" } }),
     viteReact(),
     tailwindcss(),
@@ -85,8 +152,14 @@ export default defineConfig(({ command }) => ({
       "@": path.resolve(process.cwd(), "src"),
       "entities/lib/decode.js": path.resolve(process.cwd(), "node_modules/entities/lib/decode.js"),
       "entities/lib/encode.js": path.resolve(process.cwd(), "node_modules/entities/lib/encode.js"),
-      "entities/decode": path.resolve(process.cwd(), "node_modules/htmlparser2/node_modules/entities/decode.js"),
-      "entities/escape": path.resolve(process.cwd(), "node_modules/htmlparser2/node_modules/entities/escape.js"),
+      "entities/decode": path.resolve(
+        process.cwd(),
+        "node_modules/htmlparser2/node_modules/entities/decode.js",
+      ),
+      "entities/escape": path.resolve(
+        process.cwd(),
+        "node_modules/htmlparser2/node_modules/entities/escape.js",
+      ),
       entities: path.resolve(process.cwd(), "node_modules/entities"),
     },
   },
