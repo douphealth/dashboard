@@ -48,8 +48,10 @@ async function persist(d: Decision) {
 /** Days a completed fix gets before the evidence still being seen counts as "did not work". */
 export function reviewDaysFor(groupKey: string): number {
   const scope = scopeOf(groupKey);
-  if (scope === "seo" || scope === "search" || scope === "mention") return 14;
-  if (scope === "cf-deploy" || scope === "cf-stuck" || scope === "wp") return 2;
+  if (scope === "seo" || scope === "search" || scope === "search-drop" || scope === "mention")
+    return 14;
+  if (scope === "cf-deploy" || scope === "cf-stuck" || scope === "wp" || scope === "wp-plugins")
+    return 2;
   return 7;
 }
 
@@ -68,7 +70,9 @@ const SCOPE_LABEL: Record<string, string> = {
   "cf-deploy": "Cloudflare",
   "cf-stuck": "Cloudflare",
   wp: "WordPress",
+  "wp-plugins": "WordPress",
   search: "Search Console and Bing",
+  "search-drop": "Search Console and Bing",
   "audience-drop": "Audience",
 };
 
@@ -480,9 +484,12 @@ export async function applyObservations(
 export async function reconcileDecisions(input: {
   observations: FindingObservation[];
   completeScopes: ReadonlySet<string>;
+  /** groupKey prefixes read completely (e.g. one site's fresh WordPress check: "wp|site-a|"). */
+  completePrefixes?: ReadonlySet<string>;
   positiveClears?: ReadonlyMap<string, string>;
   now?: Date;
 }): Promise<number> {
+  const prefixes = [...(input.completePrefixes ?? [])];
   const now = input.now ?? new Date();
   const today = fmtLocal(now);
   const observed = new Set<string>();
@@ -500,7 +507,10 @@ export async function reconcileDecisions(input: {
     if (input.positiveClears?.has(d.groupKey)) note = input.positiveClears.get(d.groupKey);
     else if (observed.has(d.groupKey)) {
       if (d.status !== "acted") note = retire.get(d.groupKey);
-    } else if (input.completeScopes.has(scopeOf(d.groupKey))) {
+    } else if (
+      input.completeScopes.has(scopeOf(d.groupKey)) ||
+      prefixes.some((prefix) => d.groupKey.startsWith(prefix))
+    ) {
       note = `Cleared automatically: ${scopeLabel(d.groupKey)} no longer reports this (checked ${today}).`;
     }
     if (!note) continue;

@@ -58,6 +58,14 @@ const SOURCES: Record<Decision["source"], { label: string; section: string }> = 
   site: { label: "Websites", section: "websites" },
   manual: { label: "Manual finding", section: "decisions" },
 };
+/** Where a finding's evidence lives, from its source family (groupKey prefix). */
+function sectionFor(finding: Decision): string {
+  const scope = finding.groupKey.slice(0, Math.max(0, finding.groupKey.indexOf("|")));
+  if (scope.startsWith("cf-")) return "cloudflare";
+  if (scope.startsWith("wp")) return "wp-manage";
+  if (scope.startsWith("search")) return "seo";
+  return (SOURCES[finding.source] || SOURCES.manual).section;
+}
 const button =
   "inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-border px-3 py-2 text-sm font-medium transition hover:bg-secondary disabled:opacity-50";
 const input = "min-h-11 w-full rounded-xl border border-border bg-background px-3 py-2 text-sm";
@@ -395,7 +403,7 @@ export default function DecisionsPage() {
                         onClick={() => {
                           if (finding.source === "task" && finding.sourceRef)
                             focusTask(finding.sourceRef);
-                          navigate(meta.section);
+                          navigate(sectionFor(finding));
                         }}
                       >
                         Open {meta.label}

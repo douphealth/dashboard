@@ -100,14 +100,18 @@ const OBSERVED_SCOPES = new Set([
   "cf-deploy",
   "cf-stuck",
   "wp",
+  "wp-plugins",
   "search",
+  "search-drop",
   "audience-drop",
 ]);
 
 const SECTION_OF_SCOPE: Record<string, string> = {
   seo: "seo",
   search: "seo",
-  wp: "wordpress",
+  "search-drop": "seo",
+  wp: "wp-manage",
+  "wp-plugins": "wp-manage",
   mention: "mentions",
   "cf-deploy": "cloudflare",
   "cf-stuck": "cloudflare",
