@@ -291,6 +291,8 @@ async function regressionOf(
     if (task && !task.deletedAt && !task.archived) {
       // The follow-up is still being worked on: seeing the problem again is expected.
       if (task.status !== "done") return null;
+      // A reviewed mention is done: the article staying online is not a failed fix.
+      if (scopeOf(existing.groupKey) === "mention") return null;
       const doneAt = Date.parse(task.completedAt || "");
       const waitMs = reviewDaysFor(existing.groupKey) * 86_400_000;
       if (Number.isFinite(doneAt) && now.getTime() - doneAt < waitMs) return null;
@@ -317,6 +319,13 @@ async function applyFinding(
         ? {}
         : { lastSeenOn: today, occurrences: (existing.occurrences || 0) + 1 };
     const touched = Object.keys(seen).length > 0;
+
+    // Still listed but too old to act on (an expired mention): count it, never reopen it.
+    if (existing.status !== "open" && input.retireNote) {
+      if (!touched) return { id: existing.id, outcome: "unchanged" };
+      await persist({ ...existing, ...seen });
+      return { id: existing.id, outcome: "touched" };
+    }
 
     if (existing.status !== "open") {
       const deferredDue =

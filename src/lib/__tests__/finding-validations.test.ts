@@ -112,3 +112,18 @@ describe("fixes are verified automatically", () => {
     expect(await db.validations.count()).toBe(0);
   });
 });
+
+describe("bookkeeping findings are not 'fixes' to verify", () => {
+  it("opens no validation for overdue payments or overdue tasks", async () => {
+    await upsertDecision({
+      title: "Review overdue payment: Hosting",
+      context: "Ledger",
+      source: "payment",
+      groupKey: "payment-overdue|p1",
+      severity: "medium",
+    });
+    await actAndFinish("2026-11-03");
+    await runSignalSweep();
+    expect(await db.validations.count()).toBe(0);
+  });
+});

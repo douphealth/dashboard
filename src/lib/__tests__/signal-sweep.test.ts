@@ -236,3 +236,14 @@ describe("Home findings count", () => {
     ).toBe(2);
   });
 });
+
+describe("forced review", () => {
+  it("runs after an automatic pass already in progress instead of joining it", async () => {
+    await runSignalSweep();
+    vi.setSystemTime(new Date("2026-11-03T14:05:00Z"));
+    const automatic = runSignalSweep();
+    const forced = runSignalSweep({ force: true });
+    expect((await automatic).ran).toBe(false);
+    expect((await forced).ran).toBe(true);
+  });
+});

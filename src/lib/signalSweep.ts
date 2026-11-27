@@ -672,6 +672,11 @@ type LockManagerLike = {
  * another tab is sweeping; `force` (the Findings button) waits its turn instead.
  */
 export function runSignalSweep(opts: { force?: boolean; now?: Date } = {}): Promise<SweepResult> {
+  // A forced review runs after a pass in progress (which may be skipping as throttled).
+  if (inflight && opts.force) {
+    const pending = inflight;
+    return pending.catch(() => undefined).then(() => runSignalSweep(opts));
+  }
   if (inflight) return inflight;
   const locks = (globalThis.navigator as { locks?: LockManagerLike } | undefined)?.locks;
   const work = () => sweepOnce(opts);

@@ -131,3 +131,29 @@ describe("one mention, one finding, one task", () => {
     expect((await db.decisions.get("legacy"))?.linkedTaskId).toBe("t-hosting");
   });
 });
+
+describe("mention findings never reopen as a failed fix", () => {
+  it("keeps a reviewed mention closed while the article is still listed", async () => {
+    await runSignalSweep();
+    const taskId = await actOnDecision(await mentionFinding());
+    await db.tasks.update(taskId, { status: "done", completedAt: "2026-11-03T15:00:00Z" });
+    vi.setSystemTime(new Date("2026-11-25T14:00:00Z"));
+    await db.streamItems.update("m1", { publishedAt: "2026-11-20T09:00:00Z" });
+    await runSignalSweep({ force: true });
+    const after = await mentionFinding();
+    expect(after.status).toBe("acted");
+    expect(after.regressions ?? 0).toBe(0);
+  });
+
+  it("an expired mention never revives a dismissed finding", async () => {
+    await runSignalSweep();
+    const finding = await mentionFinding();
+    await db.decisions.update(finding.id, {
+      status: "ignored",
+      cooldownUntil: "2026-11-10T00:00:00Z",
+    });
+    vi.setSystemTime(new Date("2026-12-20T14:00:00Z"));
+    await runSignalSweep({ force: true });
+    expect((await mentionFinding()).status).toBe("ignored");
+  });
+});

@@ -90,12 +90,13 @@ export async function recordValidation(input: {
   return v;
 }
 
-/** Scopes the signal sweep observes in full, so it can judge a fix by itself. */
+/**
+ * Scopes the signal sweep observes in full, so it can judge a fix by itself.
+ * Mentions are not here: whether a reply or link request worked is not
+ * observable yet, so those checks ask the owner.
+ */
 const OBSERVED_SCOPES = new Set([
   "seo",
-  "mention",
-  "payment-overdue",
-  "task-rot",
   "sync",
   "cf-deploy",
   "cf-stuck",
@@ -139,6 +140,8 @@ export async function settleFindingValidations(input: {
   for (const d of input.decisions) {
     if (d.mergedInto || !d.linkedTaskId) continue;
     byTask.set(d.linkedTaskId, d);
+    // Paying a bill or finishing an overdue task is bookkeeping, not a fix to verify.
+    if (d.source === "payment" || d.source === "task") continue;
     const task = input.tasks.get(d.linkedTaskId);
     if (!task || task.deletedAt || task.status !== "done") continue;
     const doneAt = new Date(task.completedAt || "");
