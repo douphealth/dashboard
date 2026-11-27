@@ -167,7 +167,8 @@ describe("Cloudflare builds", () => {
       severity: "high",
       websiteId: "app",
     });
-    expect(out.completeScopes.has("cf-deploy")).toBe(true);
+    // A complete, recent inventory may clear Cloudflare findings seen before it was read.
+    expect(out.completePrefixes.get("cf-deploy|")).toBe("2026-11-27T11:00:00.000Z");
   });
 
   it("flags a build stuck for 30 minutes or more", () => {
@@ -195,6 +196,7 @@ describe("Cloudflare builds", () => {
   it("never clears on a partial inventory and ignores stale snapshots", () => {
     const partial = cloudflareObservations(cfSnapshot([], { status: "partial" }), websites, NOW);
     expect(partial.completeScopes.size).toBe(0);
+    expect(partial.completePrefixes.size).toBe(0);
     const stale = cloudflareObservations(
       cfSnapshot([row({ health: "failing" })], { fetchedAt: "2026-11-25T11:00:00Z" }),
       websites,
@@ -224,7 +226,9 @@ describe("WordPress", () => {
       ["wp|gear|noindex", "critical"],
       ["wp|gear|robots", "critical"],
     ]);
-    expect(out.completePrefixes.has("wp|gear|")).toBe(true);
+    // A fresh, readable check of the site may clear the checks it read.
+    expect(out.completePrefixes.has("wp|gear|noindex")).toBe(true);
+    expect(out.completePrefixes.has("wp|gear|robots")).toBe(true);
   });
 
   it("treats unknown or unreadable fields as unknown, and old checks as nothing", () => {

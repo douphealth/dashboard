@@ -33,10 +33,15 @@ function nowISO() {
   return new Date().toISOString();
 }
 
-async function persist(d: Decision) {
+/**
+ * Save a finding and queue it for cloud sync. Background refreshes pass the
+ * fields they changed, so a sighting never overwrites a decision the owner
+ * made on another device in the meantime.
+ */
+async function persist(d: Decision, fields?: readonly string[]) {
   await db.decisions.put(d);
   try {
-    markCloudRecordDirty("decisions", d.id);
+    markCloudRecordDirty("decisions", d.id, "put", fields);
     queueCloudPush();
   } catch {
     /* offline-safe */
@@ -80,6 +85,14 @@ export function scopeLabel(groupKey: string): string {
   return SCOPE_LABEL[scopeOf(groupKey)] ?? "The source";
 }
 
+/** A page-2 search opportunity: acting on it is never a "fix" that can fail. */
+export function isOpportunity(groupKey: string): boolean {
+  return /^search\|[^|]+\|quick-win$/.test(groupKey);
+}
+
+const ms = (iso: string | undefined) => Date.parse(iso || "");
+const isoOf = (iso: string) => new Date(ms(iso)).toISOString();
+
 /** One observed problem, ready to become (or refresh) a finding. */
 export interface FindingObservation {
   groupKey: string;
@@ -97,6 +110,12 @@ export interface FindingObservation {
   create?: boolean;
   /** Still reported, but an open finding for it should close with this note. */
   retireNote?: string;
+  /**
+   * Device-local provider readings only: when the reading behind this
+   * observation was taken. An older reading than the one that last settled the
+   * finding (on any device) never reopens it.
+   */
+  observedAt?: string;
 }
 
 export interface ObservedFindings {
@@ -285,8 +304,9 @@ async function regressionOf(
   existing: Decision,
   incoming: Decision["severity"] | undefined,
   now: Date,
+  observedAt?: string,
 ): Promise<"fix-failed" | "regression" | null> {
-  if (existing.status === "acted" && existing.linkedTaskId) {
+  if (existing.status === "acted" && existing.linkedTaskId && !isOpportunity(existing.groupKey)) {
     const task = await db.tasks.get(existing.linkedTaskId);
     if (task && !task.deletedAt && !task.archived) {
       // The follow-up is still being worked on: seeing the problem again is expected.
@@ -296,6 +316,8 @@ async function regressionOf(
       const doneAt = Date.parse(task.completedAt || "");
       const waitMs = reviewDaysFor(existing.groupKey) * 86_400_000;
       if (Number.isFinite(doneAt) && now.getTime() - doneAt < waitMs) return null;
+      // A reading taken before the fix was finished says nothing about the fix.
+      if (observedAt && Number.isFinite(doneAt) && ms(observedAt) <= doneAt) return null;
       return "fix-failed";
     }
   }
@@ -313,27 +335,42 @@ async function applyFinding(
   const existing = await canonicalFor([groupKey, ...(input.aliasKeys ?? [])]);
 
   if (existing) {
+    // Device-local readings are ordered by when they were taken: one that is not
+    // newer than the reading that last settled this finding is old news.
+    const observedAt =
+      input.observedAt && Number.isFinite(ms(input.observedAt))
+        ? isoOf(input.observedAt)
+        : undefined;
+    const stale =
+      !!observedAt && !!existing.evidenceAt && ms(observedAt) <= ms(existing.evidenceAt);
+    // Already cleared by a newer reading (possibly on another device): leave it.
+    if (stale && existing.status === "cleared") return { id: existing.id, outcome: "unchanged" };
+
     // A sighting is counted once per local day; that alone never bumps updatedAt.
-    const seen =
-      existing.lastSeenOn === today
+    const seen: Partial<Decision> = {
+      ...(existing.lastSeenOn === today
         ? {}
-        : { lastSeenOn: today, occurrences: (existing.occurrences || 0) + 1 };
-    const touched = Object.keys(seen).length > 0;
+        : { lastSeenOn: today, occurrences: (existing.occurrences || 0) + 1 }),
+      ...(observedAt && !stale ? { evidenceAt: observedAt } : {}),
+    };
+    const seenFields = Object.keys(seen);
+    const touched = seenFields.length > 0;
 
     // Still listed but too old to act on (an expired mention): count it, never reopen it.
     if (existing.status !== "open" && input.retireNote) {
       if (!touched) return { id: existing.id, outcome: "unchanged" };
-      await persist({ ...existing, ...seen });
+      await persist({ ...existing, ...seen }, seenFields);
       return { id: existing.id, outcome: "touched" };
     }
 
     if (existing.status !== "open") {
       const deferredDue =
         existing.status === "later" && !isSuppressed(existing, now) && !!existing.deferUntil;
-      const why = deferredDue ? null : await regressionOf(existing, input.severity, now);
+      const why =
+        deferredDue || stale ? null : await regressionOf(existing, input.severity, now, observedAt);
       if (!deferredDue && !why) {
         if (!touched) return { id: existing.id, outcome: "unchanged" };
-        await persist({ ...existing, ...seen });
+        await persist({ ...existing, ...seen }, seenFields);
         return { id: existing.id, outcome: "touched" };
       }
       const reopened: Decision = {
@@ -373,15 +410,20 @@ async function applyFinding(
       (input.recommendation ?? existing.recommendation) !== existing.recommendation ||
       (!existing.websiteId && !!input.websiteId);
     if (!material && !touched) return { id: existing.id, outcome: "unchanged" };
-    await persist({
-      ...existing,
-      ...seen,
-      context: input.context || existing.context,
-      recommendation: input.recommendation ?? existing.recommendation,
-      severity: input.severity ?? existing.severity,
-      websiteId: existing.websiteId ?? input.websiteId,
-      ...(material ? { updatedAt: stamp } : {}),
-    });
+    await persist(
+      {
+        ...existing,
+        ...seen,
+        context: input.context || existing.context,
+        recommendation: input.recommendation ?? existing.recommendation,
+        severity: input.severity ?? existing.severity,
+        websiteId: existing.websiteId ?? input.websiteId,
+        ...(material ? { updatedAt: stamp } : {}),
+      },
+      material
+        ? [...seenFields, "context", "recommendation", "severity", "websiteId", "updatedAt"]
+        : seenFields,
+    );
     return { id: existing.id, outcome: material ? "changed" : "touched" };
   }
 
@@ -404,6 +446,9 @@ async function applyFinding(
     regressions: 0,
     cooldownDays: input.cooldownDays,
     lastSeenOn: today,
+    ...(input.observedAt && Number.isFinite(ms(input.observedAt))
+      ? { evidenceAt: isoOf(input.observedAt) }
+      : {}),
     createdAt: stamp,
     updatedAt: stamp,
   };
@@ -484,6 +529,24 @@ export async function applyObservations(
 
 // ─── Reconcile ───────────────────────────────────────────────────────────────
 
+/** The time of the device-local reading that covered this groupKey, if any. */
+function readingFor(groupKey: string, readings: ReadonlyMap<string, string>): string | undefined {
+  let at: string | undefined;
+  for (const [entry, time] of readings) {
+    const covers = groupKey === entry || (entry.endsWith("|") && groupKey.startsWith(entry));
+    if (covers && Number.isFinite(ms(time)) && (!at || ms(time) > ms(at))) at = time;
+  }
+  return at;
+}
+
+/** A reading may clear a finding only if it is newer than every sighting of it, on any device. */
+function readingIsNewer(readAt: string, d: Decision): boolean {
+  if (d.evidenceAt) return ms(readAt) > ms(d.evidenceAt);
+  // Rows saved before reading times were recorded: compare whole days only.
+  const lastSeen = d.lastSeenOn || fmtLocal(new Date(d.createdAt));
+  return fmtLocal(new Date(ms(readAt))) > lastSeen;
+}
+
 /**
  * Close findings whose source no longer reports them. Only scopes that were
  * read completely may clear (never on partial or failed data), and positive
@@ -492,13 +555,18 @@ export async function applyObservations(
  */
 export async function reconcileDecisions(input: {
   observations: FindingObservation[];
+  /** Shared (synced) sources read completely, e.g. "seo". */
   completeScopes: ReadonlySet<string>;
-  /** groupKey prefixes read completely (e.g. one site's fresh WordPress check: "wp|site-a|"). */
-  completePrefixes?: ReadonlySet<string>;
+  /**
+   * Device-local readings: exact groupKey, or a prefix ending in "|" (one site's
+   * fresh WordPress check: "wp|site-a|"), mapped to when the reading was taken.
+   * Only findings last seen before that time clear.
+   */
+  completePrefixes?: ReadonlyMap<string, string>;
   positiveClears?: ReadonlyMap<string, string>;
   now?: Date;
 }): Promise<number> {
-  const prefixes = [...(input.completePrefixes ?? [])];
+  const readings = input.completePrefixes ?? new Map<string, string>();
   const now = input.now ?? new Date();
   const today = fmtLocal(now);
   const observed = new Set<string>();
@@ -513,14 +581,18 @@ export async function reconcileDecisions(input: {
   for (const d of await db.decisions.toArray()) {
     if (d.mergedInto || !["open", "later", "acted"].includes(d.status)) continue;
     let note: string | undefined;
+    let evidenceAt: string | undefined;
     if (input.positiveClears?.has(d.groupKey)) note = input.positiveClears.get(d.groupKey);
     else if (observed.has(d.groupKey)) {
       if (d.status !== "acted") note = retire.get(d.groupKey);
-    } else if (
-      input.completeScopes.has(scopeOf(d.groupKey)) ||
-      prefixes.some((prefix) => d.groupKey.startsWith(prefix))
-    ) {
+    } else if (input.completeScopes.has(scopeOf(d.groupKey))) {
       note = `Cleared automatically: ${scopeLabel(d.groupKey)} no longer reports this (checked ${today}).`;
+    } else {
+      const readAt = readingFor(d.groupKey, readings);
+      if (readAt && readingIsNewer(readAt, d)) {
+        evidenceAt = isoOf(readAt);
+        note = `Cleared automatically: ${scopeLabel(d.groupKey)} no longer reports this (checked ${fmtLocal(new Date(ms(readAt)))}).`;
+      }
     }
     if (!note) continue;
     await persist({
@@ -530,6 +602,7 @@ export async function reconcileDecisions(input: {
       resolvedAt: now.toISOString(),
       deferUntil: undefined,
       cooldownUntil: undefined,
+      ...(evidenceAt ? { evidenceAt } : {}),
       updatedAt: now.toISOString(),
     });
     await logAudit({

@@ -806,6 +806,12 @@ export interface Decision {
   lastSeenOn?: string;
   /** Set when this row was a cross-device copy of another finding (kept, never deleted). */
   mergedInto?: string;
+  /**
+   * Device-local provider findings (Cloudflare, WordPress, Search): time of the
+   * newest reading that reported or cleared this. Unindexed. An older reading on
+   * any device never clears or reopens it, so two devices never undo each other.
+   */
+  evidenceAt?: string;
 }
 
 // ─── Audit history ───────────────────────────────────────────────────────────

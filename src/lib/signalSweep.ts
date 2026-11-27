@@ -7,7 +7,8 @@
 // - at most every 30 minutes, recorded in the device-local syncMeta table
 // - at most 10 new findings per pass, most severe first
 // - findings only clear for sources read in full; device-local sources clear
-//   only on positive evidence from this device
+//   only on positive evidence from this device, and only when that reading is
+//   newer than every sighting of the finding on any device
 // - an automatic pass waits until this device has pulled the cloud copy once
 
 import { db, type AudienceAccount, type AudienceReading, type Task, type Website } from "@/lib/db";
@@ -83,19 +84,23 @@ export async function lastSignalSweepAt(): Promise<string | null> {
 // ─── Provider signals (device-local snapshots) ───────────────────────────────
 // Provider data stays in this device's `private:` view cache (wiped on Lock);
 // only the derived finding (title, site, severity) syncs. A missing, stale or
-// failed reading produces no finding and clears nothing.
+// failed reading produces no finding and clears nothing. Each observation and
+// each completeness entry carries the time its reading was taken, so an older
+// reading on one device never undoes what a newer one on another device saw.
 
 export interface ProviderObservations {
   observations: FindingObservation[];
+  /** Shared (synced) sources read in full. */
   completeScopes: Set<string>;
-  completePrefixes: Set<string>;
+  /** Device-local readings: exact groupKey or prefix ending in "|" → when it was read. */
+  completePrefixes: Map<string, string>;
 }
 
 const HOUR = 3_600_000;
 const empty = (): ProviderObservations => ({
   observations: [],
   completeScopes: new Set(),
-  completePrefixes: new Set(),
+  completePrefixes: new Map(),
 });
 
 function bareHost(raw: string | null | undefined): string {
@@ -125,6 +130,7 @@ export function cloudflareObservations(
   const fetched = Date.parse(snapshot?.fetchedAt || inventory?.fetchedAt || "");
   if (!inventory || !Number.isFinite(fetched) || now.getTime() - fetched > 24 * HOUR) return out;
   const checked = fmtLocal(new Date(fetched));
+  const readAt = new Date(fetched).toISOString();
   const siteOf = (row: CloudflareDeploymentRow) =>
     [...row.domains, row.publicUrl, row.pagesDevUrl]
       .map((host) => siteForHost(websites, host || ""))
@@ -142,6 +148,7 @@ export function cloudflareObservations(
         websiteId: siteOf(row),
         sourceRef: row.key,
         recommendation: `Open the build log for ${row.name}, fix the error and redeploy`,
+        observedAt: readAt,
       });
     } else if (health === "building") {
       const started = Date.parse(row.latestProduction?.createdAt || row.deployedAt || "");
@@ -156,6 +163,7 @@ export function cloudflareObservations(
           websiteId: siteOf(row),
           sourceRef: row.key,
           recommendation: `Check whether the ${row.name} build is stuck and retry it`,
+          observedAt: readAt,
         });
       }
     }
@@ -166,8 +174,8 @@ export function cloudflareObservations(
     inventory.errors.length === 0 &&
     now.getTime() - fetched <= 12 * HOUR
   ) {
-    out.completeScopes.add("cf-deploy");
-    out.completeScopes.add("cf-stuck");
+    out.completePrefixes.set("cf-deploy|", readAt);
+    out.completePrefixes.set("cf-stuck|", readAt);
   }
   return out;
 }
@@ -188,6 +196,39 @@ export function isWordPressSite(site: Website): boolean {
   );
 }
 
+/** No response at all, or a server error: the site looks down (not merely blocking the check). */
+export function isWpOutage(probe: Pick<WpProbe, "ok" | "status">): boolean {
+  return !probe.ok && (probe.status === null || probe.status >= 500);
+}
+
+/** The sweep's own check; `outageSince` is the earlier failed check this one confirms. */
+export type SweepProbe = WpProbe & { outageSince?: string };
+
+/**
+ * A site is down only when its newest check failed and two separate failed
+ * checks (different times, both fresh) agree: the WordPress page's check and
+ * the sweep's, or two sweep passes. One timeout never raises it.
+ */
+export function confirmedOutage(
+  fleetProbe: WpProbe | undefined,
+  sweepProbe: SweepProbe | undefined,
+  freshSince: number,
+): boolean {
+  const newest = newestProbe(fleetProbe ? { probe: fleetProbe } : undefined, sweepProbe);
+  if (!newest || !isWpOutage(newest)) return false;
+  const failedAt = new Set<number>();
+  const note = (iso: string | undefined) => {
+    const at = Date.parse(iso || "");
+    if (Number.isFinite(at) && at >= freshSince) failedAt.add(at);
+  };
+  if (fleetProbe && isWpOutage(fleetProbe)) note(fleetProbe.checkedAt);
+  if (sweepProbe && isWpOutage(sweepProbe)) {
+    note(sweepProbe.checkedAt);
+    note(sweepProbe.outageSince);
+  }
+  return failedAt.size >= 2;
+}
+
 /** Newest public probe for a site: the WordPress page's check or the sweep's own. */
 export function newestProbe(
   fleet: WpFleetEntry | undefined,
@@ -199,19 +240,21 @@ export function newestProbe(
 
 /**
  * WordPress problems from observed evidence only: an unreadable field is
- * unknown and raises nothing. Each site's findings clear only after a fresh
- * reading of that site.
+ * unknown and raises nothing. Each check clears only after a fresh reading of
+ * that site that actually read it (a site that is down tells nothing about its
+ * robots.txt or noindex).
  */
 export function wordpressObservations(input: {
   websites: readonly Website[];
   fleet: Record<string, WpFleetEntry>;
-  sweepProbes: Record<string, WpProbe>;
+  sweepProbes: Record<string, SweepProbe>;
   now?: Date;
 }): ProviderObservations {
   const out = empty();
   const now = input.now ?? new Date();
   for (const site of input.websites.filter(isWordPressSite)) {
-    const probe = newestProbe(input.fleet[site.id], input.sweepProbes[site.id]);
+    const sweepProbe = input.sweepProbes[site.id];
+    const probe = newestProbe(input.fleet[site.id], sweepProbe);
     const age = now.getTime() - Date.parse(probe?.checkedAt || "");
     if (probe && Number.isFinite(age) && age <= WP_FRESH_MS) {
       const checked = probe.checkedAt.slice(0, 10);
@@ -231,9 +274,11 @@ export function wordpressObservations(input: {
           websiteId: site.id,
           sourceRef: site.id,
           recommendation,
+          observedAt: probe.checkedAt,
         });
-      const unreachable = !probe.ok && (probe.status === null || probe.status >= 500);
-      if (unreachable) {
+      const read = (rule: string) =>
+        out.completePrefixes.set(`wp|${site.id}|${rule}`, probe.checkedAt);
+      if (confirmedOutage(input.fleet[site.id]?.probe, sweepProbe, now.getTime() - WP_FRESH_MS)) {
         add(
           "unreachable",
           "critical",
@@ -242,6 +287,11 @@ export function wordpressObservations(input: {
           "site",
         );
       } else if (probe.ok) {
+        read("unreachable");
+        read("noindex");
+        read("sitemap");
+        if (probe.robots?.found || probe.robots?.blocksAll === false) read("robots");
+        if (probe.httpsRedirect !== null) read("https");
         if (probe.noindex === true)
           add(
             "noindex",
@@ -271,8 +321,7 @@ export function wordpressObservations(input: {
             "Force HTTPS for every request",
           );
       }
-      // A failed probe that is not clearly an outage proves nothing either way.
-      if (probe.ok || unreachable) out.completePrefixes.add(`wp|${site.id}|`);
+      // A failed check (outage or refusal) proves nothing about the other checks.
     }
     const entry = input.fleet[site.id];
     const pluginAge = now.getTime() - Date.parse(entry?.lastChecked || "");
@@ -288,8 +337,10 @@ export function wordpressObservations(input: {
           websiteId: site.id,
           sourceRef: site.id,
           recommendation: `Back up ${site.name}, then update its plugins`,
+          observedAt: entry.lastChecked,
         });
-      out.completePrefixes.add(`wp-plugins|${site.id}`);
+      // Exact key: a check of "s1" says nothing about "s10".
+      out.completePrefixes.set(`wp-plugins|${site.id}`, entry.lastChecked!);
     }
   }
   return out;
@@ -311,9 +362,29 @@ export function nextCrawlHistory(history: CrawlHistory, perf: SearchPerformance)
 
 const fmt = (n: number) => Math.round(n).toLocaleString("en-GB");
 
+/** Which engine an error belongs to; null when it names neither. */
+function engineOfError(error: string): "google" | "bing" | null {
+  if (/^\s*(google|search console)\b/i.test(error)) return "google";
+  if (/^\s*bing\b/i.test(error)) return "bing";
+  return null;
+}
+
+/** Engines an error list makes untrustworthy. An error naming neither blocks both. */
+function blockedEngines(errors: readonly string[] | undefined) {
+  const blocked = { google: false, bing: false };
+  for (const error of errors ?? []) {
+    const engine = engineOfError(error);
+    if (engine) blocked[engine] = true;
+    else blocked.google = blocked.bing = true;
+  }
+  return blocked;
+}
+
 /**
  * Search Console and Bing: click drops, Bing crawl errors and de-indexing,
- * and each site's best page-2 opportunity.
+ * and each site's best page-2 opportunity. Each engine's findings clear only
+ * when that engine was read for the site without any error, globally or for
+ * the site: a Bing outage never reads as "Bing reports no problems".
  */
 export function searchObservations(input: {
   perf: SearchPerformance | null;
@@ -332,9 +403,11 @@ export function searchObservations(input: {
     now.getTime() - generated > 48 * HOUR
   )
     return out;
+  const readAt = new Date(generated).toISOString();
+  const globalBlock = blockedEngines(perf.errors);
   for (const site of perf.sites) {
     const website = siteForHost(input.websites, site.host);
-    const base = { websiteId: website?.id, sourceRef: site.host };
+    const base = { websiteId: website?.id, sourceRef: site.host, observedAt: readAt };
     const name = website?.name || site.host;
     const window = `${perf.range.start} to ${perf.range.end} vs the previous ${perf.days} days`;
     for (const [engine, data] of [
@@ -393,20 +466,28 @@ export function searchObservations(input: {
         });
     }
     const [win] = quickWins([site], 1);
+    // One opportunity per site, refreshed when the best query changes.
     if (win)
       out.observations.push({
         ...base,
-        groupKey: `search|${site.host}|quick-win|${win.key.toLowerCase().slice(0, 80)}`,
-        title: `Page-2 opportunity on ${name}: “${win.key}”`,
-        context: `Google position ${win.position?.toFixed(1)} with ${fmt(win.impressions)} impressions (${window}).`,
+        groupKey: `search|${site.host}|quick-win`,
+        title: `Page-2 search opportunity: ${name}`,
+        context: `Best page-2 query “${win.key}”: Google position ${win.position?.toFixed(1)} with ${fmt(win.impressions)} impressions (${window}).`,
         source: "seo",
         severity: "low",
         cooldownDays: 30,
         recommendation: `Refresh the page ranking for “${win.key}” (pos ${win.position?.toFixed(1)}, ${fmt(win.impressions)} impr.)`,
       });
-    if (!site.errors.length) {
-      out.completePrefixes.add(`search|${site.host}|`);
-      out.completePrefixes.add(`search-drop|${site.host}|`);
+    const siteBlock = blockedEngines(site.errors);
+    if (site.google && !globalBlock.google && !siteBlock.google) {
+      out.completePrefixes.set(`search-drop|${site.host}|google`, readAt);
+      out.completePrefixes.set(`search|${site.host}|quick-win`, readAt);
+    }
+    if (!globalBlock.bing && !siteBlock.bing) {
+      if (site.bing) out.completePrefixes.set(`search-drop|${site.host}|bing`, readAt);
+      if (site.crawl)
+        for (const rule of ["bing-5xx", "bing-4xx", "bing-not-indexed"])
+          out.completePrefixes.set(`search|${site.host}|${rule}`, readAt);
     }
   }
   return out;
@@ -468,14 +549,46 @@ const CF_REFRESH_MS = 6 * HOUR;
 const SEARCH_REFRESH_MS = 24 * HOUR;
 const WP_REFRESH_MS = 24 * HOUR;
 const MAX_WP_PROBES_PER_SWEEP = 12;
+/** Background WordPress checks stop after this long; the rest wait for the next pass. */
+const WP_PROBE_BUDGET_MS = 2 * 60_000;
 const PROVIDER_TIMEOUT_MS = 60_000;
+const WP_PROBE_TIMEOUT_MS = 30_000;
+/** The probe server caches each site for 15 minutes, failures included: re-check after that. */
+const WP_RECHECK_MS = 20 * 60_000;
 
-function withTimeout<T>(work: Promise<T>): Promise<T> {
+function withTimeout<T>(work: Promise<T>, limitMs = PROVIDER_TIMEOUT_MS): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const limit = new Promise<T>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("Timed out")), PROVIDER_TIMEOUT_MS);
+    timer = setTimeout(() => reject(new Error("Timed out")), limitMs);
   });
   return Promise.race([work, limit]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Background public checks, one site per server call (as the WordPress page
+ * does), so one slow site cannot exhaust a call's outbound budget. A failed
+ * check remembers the earlier failed check it follows, so an outage is raised
+ * only from two separate failures (see confirmedOutage).
+ */
+async function probeStaleWordPressSites(
+  stale: readonly Website[],
+  previous: Record<string, SweepProbe>,
+  probeOne: (url: string) => Promise<WpProbe | null>,
+): Promise<Record<string, SweepProbe>> {
+  const results: Record<string, SweepProbe> = {};
+  const deadline = Date.now() + WP_PROBE_BUDGET_MS;
+  for (const site of stale) {
+    if (Date.now() > deadline) break;
+    const probe = await probeOne(site.url);
+    if (!probe?.checkedAt) continue;
+    const before = previous[site.id];
+    const follows =
+      isWpOutage(probe) && before && isWpOutage(before) && before.checkedAt !== probe.checkedAt;
+    results[site.id] = follows
+      ? { ...probe, outageSince: before.outageSince || before.checkedAt }
+      : probe;
+  }
+  return results;
 }
 
 /**
@@ -489,7 +602,10 @@ async function observeProviders(websites: Website[], now: Date): Promise<Provide
   const merge = (part: ProviderObservations) => {
     out.observations.push(...part.observations);
     part.completeScopes.forEach((scope) => out.completeScopes.add(scope));
-    part.completePrefixes.forEach((prefix) => out.completePrefixes.add(prefix));
+    part.completePrefixes.forEach((readAt, key) => {
+      const held = out.completePrefixes.get(key);
+      if (!held || Date.parse(readAt) > Date.parse(held)) out.completePrefixes.set(key, readAt);
+    });
   };
 
   // Cloudflare: failed and stuck builds for every Pages project and Worker, this app included.
@@ -534,24 +650,34 @@ async function observeProviders(websites: Website[], now: Date): Promise<Provide
   try {
     const fleet = (await readSnapshot<Record<string, WpFleetEntry>>(WP_FLEET_KEY))?.value ?? {};
     const sweepProbes =
-      (await readSnapshot<Record<string, WpProbe>>(WP_SWEEP_PROBES_KEY))?.value ?? {};
+      (await readSnapshot<Record<string, SweepProbe>>(WP_SWEEP_PROBES_KEY))?.value ?? {};
     if (unlocked) {
       const stale = websites
         .filter(isWordPressSite)
         .filter((site) => {
           const probe = newestProbe(fleet[site.id], sweepProbes[site.id]);
-          return !probe || now.getTime() - Date.parse(probe.checkedAt) > WP_REFRESH_MS;
+          const age = now.getTime() - Date.parse(probe?.checkedAt || "");
+          if (!probe || !(age <= WP_REFRESH_MS)) return true;
+          // A single failed check: check again once the server's cached result has expired.
+          const confirmed = confirmedOutage(
+            fleet[site.id]?.probe,
+            sweepProbes[site.id],
+            now.getTime() - WP_FRESH_MS,
+          );
+          return isWpOutage(probe) && !confirmed && age >= WP_RECHECK_MS;
         })
         .slice(0, MAX_WP_PROBES_PER_SWEEP);
       if (stale.length) {
         const { probeWordPressSites } = await import("@/lib/wpProbe.functions");
-        const probes = await withTimeout(
-          probeWordPressSites({ data: { urls: stale.map((site) => site.url) } }),
-        ).catch(() => null);
-        if (probes?.length === stale.length) {
-          stale.forEach((site, index) => {
-            if (probes[index]?.checkedAt) sweepProbes[site.id] = probes[index];
-          });
+        const fresh = await probeStaleWordPressSites(stale, sweepProbes, async (url) => {
+          const probes = await withTimeout(
+            probeWordPressSites({ data: { urls: [url] } }),
+            WP_PROBE_TIMEOUT_MS,
+          ).catch(() => null);
+          return probes?.length === 1 ? probes[0] : null;
+        });
+        if (Object.keys(fresh).length) {
+          Object.assign(sweepProbes, fresh);
           await writeSnapshot(WP_SWEEP_PROBES_KEY, sweepProbes);
         }
       }
