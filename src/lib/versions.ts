@@ -54,22 +54,58 @@ export async function listVersions(): Promise<SnapshotMeta[]> {
   await versionDb.snapshots.orderBy('createdAt').reverse().each(snapshot => { summaries.push(stripPayload(snapshot)); });
   return summaries;
 }
+/** Automatic version ids, newest first, from the indexes alone (no stored copy is read). */
+async function automaticIdsNewestFirst(): Promise<string[]> {
+  const autos = new Set(await versionDb.snapshots.where('type').equals('auto').primaryKeys());
+  return (await versionDb.snapshots.orderBy('createdAt').reverse().primaryKeys()).filter(id => autos.has(id));
+}
+// The newest automatic copy's content hash, so an unchanged database is not stored again.
+// Device-local convenience only: when it is missing or unreadable a new copy is saved.
+const AUTO_FINGERPRINT_KEY = 'mc-auto-version-fingerprint-v1';
+interface AutoFingerprint { hash: string; meta: SnapshotMeta }
+function readAutoFingerprint(): AutoFingerprint | null {
+  try {
+    const value = JSON.parse(localStorage.getItem(AUTO_FINGERPRINT_KEY) || 'null');
+    return value && typeof value.hash === 'string' && typeof value.meta?.id === 'string' ? value : null;
+  } catch { return null; }
+}
+function writeAutoFingerprint(value: AutoFingerprint) {
+  try { localStorage.setItem(AUTO_FINGERPRINT_KEY, JSON.stringify(value)); } catch { /* next save stores a copy */ }
+}
+async function contentHash(serialized: string): Promise<string | null> {
+  try {
+    if (!globalThis.crypto?.subtle) return null;
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(serialized));
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  } catch { return null; }
+}
 export async function saveVersion(opts: { name?: string; type?: SnapshotMeta['type'] } = {}): Promise<SnapshotMeta> {
   await prepareVersionStorage();
   const { payload, settings, counts } = await captureLocal();
   const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
   const type = opts.type ?? 'manual';
+  const serialized = JSON.stringify({ payload, settings });
+  const hash = type === 'auto' ? await contentHash(serialized) : null;
+  if (hash) {
+    // Nothing changed since the newest automatic copy, and it still exists: keep that one
+    // instead of writing another full copy of the database.
+    const previous = readAutoFingerprint();
+    if (previous?.hash === hash && (await automaticIdsNewestFirst())[0] === previous.meta.id) return previous.meta;
+  }
   const stamp = new Date().toLocaleString();
   const name = opts.name?.trim() || (type === 'auto' ? `Auto · ${stamp}` : type === 'safety' ? `Safety · before restore · ${stamp}` : `Manual · ${stamp} · ${total} items`);
   const snapshot: Snapshot = { id: `snap_${secureUuid()}`, name, type, createdAt: new Date().toISOString(), device: getDeviceLabel(), counts,
-    sizeBytes: new Blob([JSON.stringify({ payload, settings })]).size, payload, settings };
+    sizeBytes: new Blob([serialized]).size, payload, settings };
   await versionDb.snapshots.add(snapshot);
-  if (!await versionDb.snapshots.get(snapshot.id)) throw new Error('The version could not be verified after saving.');
+  // Key-only check: reading the copy back would deserialize the whole database again.
+  if (!await versionDb.snapshots.where(':id').equals(snapshot.id).count()) throw new Error('The version could not be verified after saving.');
+  const meta = stripPayload(snapshot);
+  if (hash) writeAutoFingerprint({ hash, meta });
   try {
-    const autos = (await listVersions()).filter(item => item.type === 'auto');
-    if (autos.length > AUTO_KEEP) await versionDb.snapshots.bulkDelete(autos.slice(AUTO_KEEP).map(item => item.id));
+    const autos = await automaticIdsNewestFirst();
+    if (autos.length > AUTO_KEEP) await versionDb.snapshots.bulkDelete(autos.slice(AUTO_KEEP));
   } catch (error) { console.warn('Old automatic versions could not be pruned', error); }
-  return stripPayload(snapshot);
+  return meta;
 }
 async function fetchFullSnapshot(id: string): Promise<Snapshot | null> {
   await prepareVersionStorage();
