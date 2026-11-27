@@ -4,6 +4,8 @@ import { createFileRoute } from "@tanstack/react-router";
  * Morning briefing endpoint. Public path, so every action verifies its caller:
  *  - cron: the shared scheduler secret header (the hourly Worker normally sends
  *    by itself; this stays as a manual/backup trigger)
+ *  - health: same-origin + Cloudflare Access or the owner passcode (the gate of
+ *    the intelligence functions), so Today can check the sender without Google
  *  - everything else: same-origin + a Google access token whose verified email
  *    is the briefing owner (MC_ADMIN_EMAILS or the fixed recipient).
  */
@@ -50,6 +52,18 @@ export const Route = createFileRoute("/api/public/morning-briefing")({
           }
 
           if (!sameOrigin(request)) return json({ ok: false, error: "Cross-site request refused." }, 403);
+
+          if (action === "health") {
+            const { CloudflareAccessError, requireCloudflareViewer } = await import("@/lib/cloudflareAccess.server");
+            const { readCloudflareRuntimeEnv } = await import("@/lib/cloudflareRuntimeEnv.server");
+            try {
+              await requireCloudflareViewer(request, await readCloudflareRuntimeEnv());
+            } catch (e) {
+              const notConfigured = e instanceof CloudflareAccessError && e.code === "not_configured";
+              return json({ ok: false, code: notConfigured ? "access-not-configured" : "access-required", error: e instanceof Error ? e.message : "Access check failed." }, notConfigured ? 503 : 401);
+            }
+            return json(await m.senderHealth(env));
+          }
 
           if (action === "connect") {
             const code = optStr(body.code) || "";

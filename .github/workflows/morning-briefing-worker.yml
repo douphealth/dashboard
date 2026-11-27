@@ -52,11 +52,23 @@ jobs:
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      # Optional: the same value as the Pages project's DIGEST_CRON_SECRET, synced after each deploy.
+      DIGEST_CRON_SECRET: ${{ secrets.DIGEST_CRON_SECRET }}
     steps:
       - uses: actions/checkout@v4
-      - name: Skip when Cloudflare deploy secrets are not set
+      # The app also shows "the email sender has never checked in" until the Worker runs.
+      - name: Report that the Worker was not deployed (deploy secrets missing)
         if: env.CLOUDFLARE_API_TOKEN == '' || env.CLOUDFLARE_ACCOUNT_ID == ''
-        run: echo "::notice::Add CLOUDFLARE_API_TOKEN (Workers Scripts Edit + Workers KV Storage Edit) and CLOUDFLARE_ACCOUNT_ID repo secrets to deploy automatically."
+        run: |
+          echo "::warning title=Morning email sender not deployed::Add the CLOUDFLARE_API_TOKEN (Workers Scripts Edit + Workers KV Storage Edit) and CLOUDFLARE_ACCOUNT_ID repository secrets. Until then email changes on main never reach the Worker."
+          {
+            echo "### Morning email sender was not deployed"
+            echo ""
+            echo "The repository secrets \`CLOUDFLARE_API_TOKEN\` (Workers Scripts Edit + Workers KV Storage Edit) and \`CLOUDFLARE_ACCOUNT_ID\` are not set, so this commit did not reach the email Worker."
+            echo "Add them and re-run this workflow, or deploy once by hand from the repository root:"
+            echo ""
+            echo "\`npx --yes wrangler@4.168.0 deploy --config workers/morning-briefing-cron/wrangler.toml\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-node@v4
         if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
         with:
@@ -66,6 +78,10 @@ jobs:
       - name: Install
         if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
         run: bun install --frozen-lockfile
+      # BUILD_SHA lets the app show which commit the sender runs (in its heartbeat).
       - name: Deploy
         if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
-        run: npx --yes wrangler@4.168.0 deploy --config workers/morning-briefing-cron/wrangler.toml
+        run: npx --yes wrangler@4.168.0 deploy --config workers/morning-briefing-cron/wrangler.toml --var "BUILD_SHA:${GITHUB_SHA}"
+      - name: Sync the scheduler secret
+        if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != '' && env.DIGEST_CRON_SECRET != ''
+        run: printf '%s' "$DIGEST_CRON_SECRET" | npx --yes wrangler@4.168.0 secret put DIGEST_CRON_SECRET --config workers/morning-briefing-cron/wrangler.toml

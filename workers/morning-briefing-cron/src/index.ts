@@ -1,16 +1,28 @@
-// Mission Control morning email — self-contained hourly sender.
+// Mission Control morning email — self-contained scheduled sender.
 // Runs entirely on Cloudflare from this repo: reads the encrypted settings and
 // data snapshot in the MC_BRIEFING_KV namespace (shared with the Pages site),
 // decides whether today's email is due (owner's time zone, once per day) and
 // sends it from the owner's Gmail. It never calls the website, so Cloudflare
 // Access in front of the site can't block it.
-import { deliverAuto, type BriefingEnv, type KVLike } from "../../../src/lib/morningBriefing.server";
+//
+// Every run leaves a heartbeat (sender-heartbeat:v1) the site reads, and a run
+// that fails for a real reason rejects, so Cloudflare's cron history shows it.
+import { runSenderTick, type BriefingEnv, type KVLike } from "../../../src/lib/morningBriefing.server";
 
 interface Env {
   MC_BRIEFING_KV: KVLike;
-  DIGEST_CRON_SECRET: string;
+  DIGEST_CRON_SECRET?: string;
   GOOGLE_OAUTH_CLIENT_ID?: string;
   GOOGLE_OAUTH_CLIENT_SECRET?: string;
+  /** Commit this Worker was deployed from (wrangler deploy --var BUILD_SHA:<sha>). */
+  BUILD_SHA?: string;
+}
+interface ScheduledEvent {
+  scheduledTime: number;
+  cron?: string;
+}
+interface Context {
+  waitUntil(p: Promise<unknown>): void;
 }
 
 const toBriefingEnv = (env: Env): BriefingEnv => ({
@@ -21,16 +33,11 @@ const toBriefingEnv = (env: Env): BriefingEnv => ({
   adminEmails: ["papalexios@gmail.com"],
 });
 
-async function tick(env: Env, force = false) {
-  try {
-    const result = await deliverAuto(toBriefingEnv(env), { force });
-    console.log("morning-briefing", JSON.stringify(result));
-    return { ok: true, ...result };
-  } catch (e) {
-    const error = e instanceof Error ? e.message : String(e);
-    console.error("morning-briefing failed", error);
-    return { ok: false, sent: false, error };
-  }
+async function tick(env: Env, now: Date, force = false) {
+  const result = await runSenderTick(toBriefingEnv(env), { build: env.BUILD_SHA, now, force });
+  if (result.ok) console.log("morning-briefing", JSON.stringify(result));
+  else console.error("morning-briefing failed", JSON.stringify(result));
+  return result;
 }
 
 function safeEqual(a: string, b: string) {
@@ -41,8 +48,16 @@ function safeEqual(a: string, b: string) {
 }
 
 export default {
-  async scheduled(_event: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }) {
-    ctx.waitUntil(tick(env));
+  async scheduled(event: ScheduledEvent, env: Env, ctx: Context) {
+    const now = new Date(Number.isFinite(event?.scheduledTime) ? event.scheduledTime : Date.now());
+    const run = (async () => {
+      const email = await tick(env, now);
+      // Reject on a real failure so the cron run is marked failed, not quietly "success".
+      if (!email.ok) throw new Error(`Morning email run failed (${email.reason}): ${email.error || "unknown error"}`);
+      return email;
+    })();
+    ctx.waitUntil(run);
+    await run;
   },
   // Manual trigger for checks: POST with the scheduler secret. {"force":true} sends now.
   async fetch(request: Request, env: Env) {
@@ -50,6 +65,6 @@ export default {
     if (!safeEqual(request.headers.get("x-mission-control-cron") || "", (env.DIGEST_CRON_SECRET || "").trim()))
       return Response.json({ ok: false, error: "Unauthorized." }, { status: 401 });
     const body = (await request.json().catch(() => ({}))) as { force?: boolean };
-    return Response.json(await tick(env, body.force === true));
+    return Response.json(await tick(env, new Date(), body.force === true));
   },
 };

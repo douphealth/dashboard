@@ -12,7 +12,7 @@ import * as React from "react";
 import { render } from "@react-email/render";
 import { mergeRemoteRecords, parseBackup, type RemoteRecords } from "@/lib/cloudSyncProtocol";
 import {
-  BRIEFING_DEFAULT_HOUR, BRIEFING_DEFAULT_TIMEZONE, BRIEFING_RECIPIENT, addDaysISO, briefingDue,
+  BRIEFING_DEFAULT_HOUR, BRIEFING_DEFAULT_TIMEZONE, BRIEFING_RECIPIENT, BRIEFING_RETRY_HOURS, addDaysISO, briefingDue,
   briefingPlainText, briefingSubject, buildMorningBriefing, sourceFromBackupRecords, zonedMidnightUtc,
   zonedParts, type BriefingCalendarEvent, type MorningBriefing,
 } from "@/lib/morningBriefing/model";
@@ -61,10 +61,36 @@ export interface DeliveryState {
   lastSubject?: string;
   lastAttemptAt?: string;
   lastError?: string;
+  /** Machine-readable cause of lastError, e.g. "secret_mismatch". */
+  lastErrorCode?: string;
   needsReconnect?: boolean;
   attemptsDate?: string;
   attempts?: number;
 }
+
+/**
+ * Proof of life from the scheduled sender. Plain JSON (never secrets), written on
+ * every run, so the site can tell a quiet morning from a sender that never runs.
+ */
+export interface SenderHeartbeat {
+  at: string;
+  /** Commit the Worker was deployed from (BUILD_SHA), when known. */
+  build: string | null;
+  /** "sent", "too-early", "already-sent", ... or the error code of a failed run. */
+  reason: string;
+  sent: boolean;
+  error: string | null;
+}
+const HEARTBEAT_KEY = "sender-heartbeat:v1";
+/** The Worker runs at least hourly; two hours without a heartbeat means it is not running. */
+export const SENDER_HEALTHY_MS = 2 * 3_600_000;
+/** Runs that end without sending for an ordinary reason. Anything else is a failure. */
+const QUIET_REASONS = new Set(["sent", "too-early", "already-sent", "disabled", "window-closed", "not-set-up", "not-connected", "too-many-attempts"]);
+const SECRET_CODES = new Set(["secret_mismatch", "worker-missing-secret"]);
+const MISSING_SECRET_MESSAGE =
+  "The email sender has no DIGEST_CRON_SECRET, so it cannot open the saved Gmail password. Set it on the Worker to the same value as on the site.";
+const SECRET_MISMATCH_MESSAGE =
+  "The email sender cannot open the saved Gmail password: its DIGEST_CRON_SECRET differs from the site's. Set the Worker's secret to the site's value.";
 
 export class BriefingError extends Error {
   constructor(message: string, public code: string, public status = 400) { super(message); }
@@ -139,6 +165,23 @@ async function loadState(env: BriefingEnv): Promise<DeliveryState> {
 }
 async function saveState(env: BriefingEnv, state: DeliveryState) {
   if (env.kv) await env.kv.put(STATE_KEY, JSON.stringify(state));
+}
+/** Record why the sender could not run, where the site's status shows it. Plain JSON only. */
+async function recordSenderError(env: BriefingEnv, now: Date, error: unknown) {
+  if (!env.kv) return;
+  const state = await loadState(env);
+  await saveState(env, {
+    ...state, lastAttemptAt: now.toISOString(),
+    lastError: error instanceof Error ? error.message : String(error),
+    lastErrorCode: error instanceof BriefingError ? error.code : undefined,
+  });
+}
+export async function loadHeartbeat(env: BriefingEnv): Promise<SenderHeartbeat | null> {
+  if (!env.kv) return null;
+  try {
+    const value = JSON.parse((await env.kv.get(HEARTBEAT_KEY)) || "null") as SenderHeartbeat | null;
+    return value && typeof value.at === "string" ? value : null;
+  } catch { return null; }
 }
 
 // ─── Google ──────────────────────────────────────────────────────────────────
@@ -341,7 +384,7 @@ export async function connectOwner(env: BriefingEnv, input: { code: string; clie
   await saveConfig(env, cfg);
   const state = await loadState(env);
   await saveState(env, { ...state, needsReconnect: false, lastError: undefined });
-  return publicStatus(env, cfg, { ...state, needsReconnect: false, lastError: undefined });
+  return publicStatus(env, cfg, { ...state, needsReconnect: false, lastError: undefined }, new Date(), await loadHeartbeat(env));
 }
 
 export function validTimeZone(tz: unknown): string | null {
@@ -353,11 +396,48 @@ export function validHour(h: unknown): number | null {
   return Number.isInteger(n) && n >= 0 && n <= 23 ? n : null;
 }
 
-export function publicStatus(env: BriefingEnv, cfg: OwnerConfig | null, state: DeliveryState, now = new Date()) {
+/**
+ * What the scheduled sender did (or failed to do), for Settings and Today. `active` means an
+ * email is expected (connected and switched on); only then is a silent sender a problem.
+ */
+export function senderView(
+  schedule: { enabled: boolean; sendHour: number; timeZone: string },
+  state: DeliveryState,
+  heartbeat: SenderHeartbeat | null,
+  now: Date,
+  active: boolean,
+) {
+  const age = heartbeat ? now.getTime() - Date.parse(heartbeat.at) : NaN;
+  const senderHealthy = Number.isFinite(age) && age > -5 * 60_000 && age < SENDER_HEALTHY_MS;
+  const local = zonedParts(now, schedule.timeZone);
+  const attemptedToday = !!state.lastAttemptAt && zonedParts(new Date(state.lastAttemptAt), schedule.timeZone).date === local.date;
+  const todayOutcome: "sent" | "failed" | "skipped" | "pending" | "off" =
+    state.lastSentDate === local.date ? "sent"
+      : !schedule.enabled ? "off"
+        : attemptedToday && !!state.lastError && local.hour >= schedule.sendHour ? "failed"
+          : local.hour >= schedule.sendHour + BRIEFING_RETRY_HOURS ? "skipped"
+            : "pending";
+  let problem: string | null = null;
+  if (active && !heartbeat)
+    problem = "The email sender (the Cloudflare Worker) has never checked in, so no email is sent automatically. Deploy it and give it the same DIGEST_CRON_SECRET as the site.";
+  else if (active && heartbeat && !senderHealthy) {
+    const hours = Math.max(1, Math.round(age / 3_600_000));
+    problem = `The email sender has not checked in since ${heartbeat.at.slice(0, 16).replace("T", " ")} UTC (${hours} h ago), so no email is sent automatically.`;
+  } else if (active && heartbeat?.error && !QUIET_REASONS.has(heartbeat.reason)) problem = heartbeat.error;
+  return {
+    senderHealthy,
+    heartbeat: heartbeat ? { at: heartbeat.at, build: heartbeat.build, reason: heartbeat.reason, sent: heartbeat.sent, error: heartbeat.error } : null,
+    todayOutcome,
+    senderProblem: problem,
+  };
+}
+
+export function publicStatus(env: BriefingEnv, cfg: OwnerConfig | null, state: DeliveryState, now = new Date(), heartbeat: SenderHeartbeat | null = null) {
   const tz = cfg?.timeZone || BRIEFING_DEFAULT_TIMEZONE;
   const hour = cfg?.sendHour ?? BRIEFING_DEFAULT_HOUR;
   const local = zonedParts(now, tz);
   const nextDate = state.lastSentDate === local.date || local.hour >= hour ? addDaysISO(local.date, 1) : local.date;
+  const sender = senderView({ enabled: cfg?.enabled ?? false, sendHour: hour, timeZone: tz }, state, heartbeat, now, !!cfg?.enabled);
   return {
     ok: true,
     automaticAvailable: !!env.kv,
@@ -377,16 +457,19 @@ export function publicStatus(env: BriefingEnv, cfg: OwnerConfig | null, state: D
     nextSend: cfg?.enabled ? `${nextDate} ${String(hour).padStart(2, "0")}:00` : null,
     lastSentAt: state.lastSentAt || null,
     lastSubject: state.lastSubject || null,
-    lastError: state.lastError || null,
+    lastAttemptAt: state.lastAttemptAt || null,
+    lastError: state.lastError || sender.senderProblem || null,
     needsReconnect: !!state.needsReconnect,
+    ...sender,
   };
 }
 
-export async function ownerStatus(env: BriefingEnv) {
+export async function ownerStatus(env: BriefingEnv, now = new Date()) {
   let cfg: OwnerConfig | null = null;
   const state = await loadState(env);
-  try { cfg = await loadConfig(env); } catch (e) { return { ...publicStatus(env, null, state), needsReconnect: true, lastError: (e as Error).message }; }
-  return publicStatus(env, cfg, state);
+  const heartbeat = await loadHeartbeat(env);
+  try { cfg = await loadConfig(env); } catch (e) { return { ...publicStatus(env, null, state, now, heartbeat), needsReconnect: true, lastError: (e as Error).message }; }
+  return publicStatus(env, cfg, state, now, heartbeat);
 }
 
 export async function updateSettings(env: BriefingEnv, changes: { enabled?: boolean; sendHour?: number; timeZone?: string }) {
@@ -399,14 +482,14 @@ export async function updateSettings(env: BriefingEnv, changes: { enabled?: bool
     timeZone: validTimeZone(changes.timeZone) || cfg.timeZone,
   };
   await saveConfig(env, next);
-  return publicStatus(env, next, await loadState(env));
+  return publicStatus(env, next, await loadState(env), new Date(), await loadHeartbeat(env));
 }
 
 export async function disconnectOwner(env: BriefingEnv) {
   const cfg = await loadConfig(env).catch(() => null);
   if (cfg?.refreshToken) await fetch(`https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(cfg.refreshToken)}`, { method: "POST" }).catch(() => undefined);
   if (env.kv) await env.kv.delete(CONFIG_KEY);
-  return publicStatus(env, null, await loadState(env));
+  return publicStatus(env, null, await loadState(env), new Date(), await loadHeartbeat(env));
 }
 
 /** Deliver for the stored owner. `force` ignores the clock (Send now). */
@@ -479,10 +562,19 @@ export async function saveSchedule(env: BriefingEnv, changes: Partial<Schedule>)
   return next;
 }
 
+/**
+ * No saved password → null ("not set up"). A saved one this server cannot open is
+ * a configuration fault, not "not set up": a missing or different scheduler secret.
+ */
 async function loadMail(env: BriefingEnv): Promise<MailConfig | null> {
   const raw = env.kv ? await env.kv.get(MAIL_KEY) : null;
   if (!raw) return null;
-  try { return await openJson<MailConfig>(raw, env.cronSecret); } catch { return null; }
+  return openSealed<MailConfig>(raw, env.cronSecret);
+}
+async function openSealed<T>(raw: string, secret: string): Promise<T> {
+  if (secret.length < 16) throw new BriefingError(MISSING_SECRET_MESSAGE, "worker-missing-secret", 503);
+  try { return await openJson<T>(raw, secret); }
+  catch { throw new BriefingError(SECRET_MISMATCH_MESSAGE, "secret_mismatch", 503); }
 }
 
 /** Verify the app password with Gmail (sign-in only, nothing sent), then store it encrypted. */
@@ -521,7 +613,7 @@ export async function storeSnapshot(env: BriefingEnv, accessToken: string, timeZ
 async function loadSnapshot(env: BriefingEnv): Promise<BriefingSnapshot | null> {
   const raw = env.kv ? await env.kv.get(SNAPSHOT_KEY) : null;
   if (!raw) return null;
-  try { return await openJson<BriefingSnapshot>(raw, env.cronSecret); } catch { return null; }
+  return openSealed<BriefingSnapshot>(raw, env.cronSecret);
 }
 
 export async function composeFromSnapshot(snap: BriefingSnapshot | null, timeZone: string, now = new Date()) {
@@ -542,14 +634,17 @@ export async function composeFromSnapshot(snap: BriefingSnapshot | null, timeZon
 /** Unified status for Settings (app password mode, or a saved Google grant if one exists). */
 export async function briefingStatus(env: BriefingEnv, now = new Date()) {
   const cfg = await loadConfig(env).catch(() => null);
-  if (cfg?.refreshToken && env.clientSecret) return { ...(await ownerStatus(env)), mode: "google" as const, snapshotAt: null as string | null, missing: [] as string[] };
+  if (cfg?.refreshToken && env.clientSecret) return { ...(await ownerStatus(env, now)), mode: "google" as const, snapshotAt: null as string | null, missing: [] as string[] };
   const sched = await loadSchedule(env);
   const state = await loadState(env);
-  const mail = await loadMail(env);
-  const snap = await loadSnapshot(env);
+  const heartbeat = await loadHeartbeat(env);
+  // A password this server cannot open reads as "not connected": saving it again fixes it.
+  const mail = await loadMail(env).catch(() => null);
+  const snap = await loadSnapshot(env).catch(() => null);
   const local = zonedParts(now, sched.timeZone);
   const nextDate = state.lastSentDate === local.date || local.hour >= sched.sendHour ? addDaysISO(local.date, 1) : local.date;
   const ready = !!env.kv && !!env.cronSecret;
+  const sender = senderView(sched, state, heartbeat, now, !!mail && sched.enabled);
   return {
     ok: true, mode: "app-password" as const,
     automaticAvailable: !!env.kv, serverReady: ready,
@@ -558,17 +653,47 @@ export async function briefingStatus(env: BriefingEnv, now = new Date()) {
     enabled: sched.enabled, sendHour: sched.sendHour, timeZone: sched.timeZone,
     nextSend: mail && sched.enabled ? `${nextDate} ${String(sched.sendHour).padStart(2, "0")}:00` : null,
     lastSentAt: state.lastSentAt || null, lastSubject: state.lastSubject || null,
-    lastError: state.lastError || null, needsReconnect: !!state.needsReconnect,
+    lastAttemptAt: state.lastAttemptAt || null,
+    lastError: state.lastError || sender.senderProblem || null, needsReconnect: !!state.needsReconnect,
     snapshotAt: snap?.at || null,
+    ...sender,
+  };
+}
+
+/** Sender health for Today (owner-gated route action): no Google token needed. */
+export async function senderHealth(env: BriefingEnv, now = new Date()) {
+  const status = await briefingStatus(env, now);
+  const active = status.connected && status.enabled;
+  return {
+    ok: true,
+    active,
+    senderHealthy: status.senderHealthy,
+    heartbeat: status.heartbeat,
+    todayOutcome: status.todayOutcome,
+    lastSentAt: status.lastSentAt,
+    lastAttemptAt: status.lastAttemptAt,
+    // Only something the owner must act on; a paused or unset email is not a problem.
+    problem: active ? status.senderProblem || (status.todayOutcome === "failed" ? status.lastError : null) : null,
   };
 }
 
 export async function deliverViaAppPassword(env: BriefingEnv, opts: { force?: boolean; now?: Date; connect?: SmtpConnect } = {}) {
   const now = opts.now || new Date();
-  const mail = await loadMail(env);
+  let mail: MailConfig | null;
+  try { mail = await loadMail(env); }
+  catch (e) {
+    // Record it where Settings shows it: otherwise this reads as "not set up" for weeks.
+    await recordSenderError(env, now, e);
+    throw e;
+  }
   if (!mail) return { sent: false, reason: "not-set-up" };
   const sched = await loadSchedule(env);
-  const state = await loadState(env);
+  let state = await loadState(env);
+  if (state.lastErrorCode && SECRET_CODES.has(state.lastErrorCode)) {
+    // The secret works again: drop the stale configuration error.
+    state = { ...state, lastError: undefined, lastErrorCode: undefined };
+    await saveState(env, state);
+  }
   const due = briefingDue(now, sched, state);
   if (!opts.force && !due.due) return { sent: false, reason: due.reason };
   const attempts = state.attemptsDate === due.localDate ? (state.attempts || 0) + 1 : 1;
@@ -580,20 +705,60 @@ export async function deliverViaAppPassword(env: BriefingEnv, opts: { force?: bo
     const boundary = `mc_${crypto.randomUUID().replace(/-/g, "")}`;
     const data = buildMime(mail.email, BRIEFING_RECIPIENT, composed.subject, composed.text, composed.html, boundary);
     await smtpSend(opts.connect || (await cloudflareSmtpConnect()), { user: mail.email, pass: mail.appPassword, from: mail.email, to: [BRIEFING_RECIPIENT], data });
-    await saveState(env, { ...base, lastSentDate: due.localDate, lastSentAt: new Date().toISOString(), lastSubject: composed.subject, lastError: undefined, needsReconnect: false });
+    await saveState(env, { ...base, lastSentDate: due.localDate, lastSentAt: new Date().toISOString(), lastSubject: composed.subject, lastError: undefined, lastErrorCode: undefined, needsReconnect: false });
     return { sent: true, reason: "sent", subject: composed.subject, dataAsOf: snap?.at || null };
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
-    await saveState(env, { ...base, lastError: message, needsReconnect: e instanceof SmtpError && e.kind === "auth" });
+    await saveState(env, { ...base, lastError: message, lastErrorCode: e instanceof BriefingError ? e.code : e instanceof SmtpError ? `smtp-${e.kind}` : undefined, needsReconnect: e instanceof SmtpError && e.kind === "auth" });
     throw e;
   }
 }
 
 /** A saved Google grant wins when the server has its secret; otherwise the Gmail app password. */
-export async function deliverAuto(env: BriefingEnv, opts: { force?: boolean; now?: Date } = {}) {
-  const cfg = await loadConfig(env).catch(() => null);
-  if (cfg?.refreshToken && env.clientSecret) return deliverStored(env, opts);
-  return deliverViaAppPassword(env, opts);
+export async function deliverAuto(env: BriefingEnv, opts: { force?: boolean; now?: Date; connect?: SmtpConnect } = {}) {
+  const now = opts.now || new Date();
+  if (env.cronSecret.length < 16) {
+    // Without the secret nothing saved can be opened. Say so, where Settings shows it.
+    const error = new BriefingError(MISSING_SECRET_MESSAGE, "worker-missing-secret", 503);
+    if (env.kv && ((await env.kv.get(MAIL_KEY)) || (await env.kv.get(CONFIG_KEY)))) await recordSenderError(env, now, error);
+    throw error;
+  }
+  let cfgError: unknown = null;
+  const cfg = await loadConfig(env).catch((e) => { cfgError = e; return null; });
+  if (cfg?.refreshToken && env.clientSecret) return deliverStored(env, { ...opts, now });
+  const result = await deliverViaAppPassword(env, { ...opts, now });
+  if (result.reason === "not-set-up" && cfgError) {
+    // A saved Google grant exists but cannot be opened with this secret.
+    const error = new BriefingError(SECRET_MISMATCH_MESSAGE, "secret_mismatch", 503);
+    await recordSenderError(env, now, error);
+    throw error;
+  }
+  return result;
+}
+
+/**
+ * One scheduled run of the sender, as the Worker does it: deliver if due, then always leave a
+ * heartbeat. Never throws; `ok: false` marks a real failure (not "too early" or "already sent").
+ */
+export async function runSenderTick(
+  env: BriefingEnv,
+  opts: { build?: string | null; force?: boolean; now?: Date; connect?: SmtpConnect } = {},
+): Promise<{ ok: boolean; sent: boolean; reason: string; error?: string; subject?: string }> {
+  const now = opts.now || new Date();
+  let result: { ok: boolean; sent: boolean; reason: string; error?: string; subject?: string };
+  try {
+    const delivered = await deliverAuto(env, { force: opts.force, now, connect: opts.connect });
+    result = { ok: QUIET_REASONS.has(delivered.reason), sent: delivered.sent, reason: delivered.reason, subject: "subject" in delivered ? delivered.subject : undefined };
+  } catch (e) {
+    const reason = e instanceof BriefingError ? e.code : e instanceof SmtpError ? `smtp-${e.kind}` : "error";
+    result = { ok: false, sent: false, reason, error: e instanceof Error ? e.message : String(e) };
+  }
+  const heartbeat: SenderHeartbeat = {
+    at: now.toISOString(), build: (opts.build || "").trim().slice(0, 64) || null,
+    reason: result.reason, sent: result.sent, error: result.error ? result.error.slice(0, 300) : null,
+  };
+  if (env.kv) await env.kv.put(HEARTBEAT_KEY, JSON.stringify(heartbeat)).catch(() => undefined);
+  return result;
 }
 
 export type { MorningBriefing };

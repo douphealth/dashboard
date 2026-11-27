@@ -2,6 +2,17 @@ import {
   GDRIVE_APPDATA_SCOPE, GMAIL_SEND_SCOPE, GOOGLE_EMAIL_SEND_SCOPES, GOOGLE_SCOPES,
   googleTokenHasScopes, readGoogleToken, requestGoogleOfflineCode, requestGoogleToken,
 } from "@/lib/googleDirectAuth";
+import { OWNER_PASSCODE_HEADER, readOwnerPasscode } from "@/lib/ownerPasscode";
+
+/** Non-secret proof of life from the scheduled email sender (the Cloudflare Worker). */
+export interface SenderHeartbeat {
+  at: string;
+  build: string | null;
+  reason: string;
+  sent: boolean;
+  error: string | null;
+}
+export type TodayOutcome = "sent" | "failed" | "skipped" | "pending" | "off";
 
 export interface MorningBriefingStatus {
   ok: boolean;
@@ -18,9 +29,27 @@ export interface MorningBriefingStatus {
   lastSentAt: string | null;
   lastSubject: string | null;
   lastError: string | null;
+  lastAttemptAt?: string | null;
   needsReconnect: boolean;
   mode?: "google" | "app-password";
   snapshotAt?: string | null;
+  /** The sender checked in within the last two hours. */
+  senderHealthy?: boolean;
+  heartbeat?: SenderHeartbeat | null;
+  todayOutcome?: TodayOutcome;
+  /** Why no email will arrive although it is switched on (never checked in, silent, failing). */
+  senderProblem?: string | null;
+}
+
+export interface SenderHealth {
+  ok: boolean;
+  active: boolean;
+  senderHealthy: boolean;
+  heartbeat: SenderHeartbeat | null;
+  todayOutcome: TodayOutcome;
+  lastSentAt: string | null;
+  lastAttemptAt: string | null;
+  problem: string | null;
 }
 
 const ENDPOINT = "/api/public/morning-briefing";
@@ -96,6 +125,35 @@ export async function refreshBriefingSnapshot(): Promise<void> {
   if (Date.now() - last < 20 * 60_000) return;
   localStorage.setItem(KEY, String(Date.now()));
   try { await call({ action: "snapshot", timeZone: browserTimeZone() }); } catch { localStorage.removeItem(KEY); }
+}
+
+/**
+ * Sender health for Today. Needs Cloudflare Access or the owner passcode, never a Google
+ * sign-in. Returns null when this device cannot ask (locked, offline, local preview).
+ */
+export async function fetchSenderHealth(): Promise<SenderHealth | null> {
+  try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const passcode = readOwnerPasscode();
+    if (passcode) headers[OWNER_PASSCODE_HEADER] = passcode;
+    const res = await fetch(ENDPOINT, { method: "POST", cache: "no-store", headers, body: JSON.stringify({ action: "health" }) });
+    const data = (await res.json().catch(() => null)) as SenderHealth | null;
+    return res.ok && data?.ok ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+/** At most once an hour per device: the morning email's problem, if it has one. */
+export async function morningEmailProblem(now = Date.now()): Promise<string | null> {
+  if (typeof window === "undefined") return null;
+  const KEY = "mc-briefing-health-at";
+  try {
+    if (now - Number(localStorage.getItem(KEY) || 0) < 60 * 60_000) return null;
+    localStorage.setItem(KEY, String(now));
+  } catch { /* storage unavailable: ask anyway */ }
+  const health = await fetchSenderHealth();
+  return health?.active ? health.problem : null;
 }
 
 /** Saves a Gmail app password (checked with Gmail first) and turns the daily email on. */

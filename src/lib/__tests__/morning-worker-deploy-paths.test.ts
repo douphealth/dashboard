@@ -140,3 +140,26 @@ describe("morning email Worker build (BG-1, OPS-9)", () => {
     expect(included).toBe(true);
   });
 });
+
+/** OPS-1: a skipped or stale deploy must be visible, and the Worker must know which commit it runs. */
+describe("morning email Worker deploy reporting (OPS-1)", () => {
+  const deploy = workflow.slice(workflow.indexOf("\n  deploy:\n"));
+
+  it("explains a skipped deploy as a warning in the run summary, not a quiet notice", () => {
+    expect(deploy).toMatch(/::warning[^\n]*not deployed/i);
+    expect(deploy).toContain("$GITHUB_STEP_SUMMARY");
+    expect(deploy).not.toContain("::notice::");
+  });
+
+  it("deploys with the commit it was built from", () => {
+    expect(deploy).toMatch(/wrangler@[\d.]+ deploy --config workers\/morning-briefing-cron\/wrangler\.toml --var "BUILD_SHA:\$\{GITHUB_SHA\}"/);
+  });
+
+  it("syncs the scheduler secret after deploying, only when the repository has it, never inline", () => {
+    const sync = deploy.slice(deploy.indexOf("secret put DIGEST_CRON_SECRET") - 400);
+    expect(deploy.indexOf("secret put DIGEST_CRON_SECRET")).toBeGreaterThan(deploy.indexOf("--var \"BUILD_SHA"));
+    expect(sync).toMatch(/if: [^\n]*env\.DIGEST_CRON_SECRET != ''/);
+    expect(deploy).toMatch(/DIGEST_CRON_SECRET: \$\{\{ secrets\.DIGEST_CRON_SECRET \}\}/);
+    expect(sync).toMatch(/printf '%s' "\$DIGEST_CRON_SECRET" \| npx --yes wrangler@[\d.]+ secret put DIGEST_CRON_SECRET/);
+  });
+});
