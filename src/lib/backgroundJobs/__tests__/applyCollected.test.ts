@@ -117,6 +117,18 @@ describe("merging the Worker's results (BG-2)", () => {
     expect(after.lastError).toBeUndefined();
   });
 
+  it("does not mark a check done when the Worker's attempt failed, so the app still tries itself", async () => {
+    // E.g. no provider key on the Worker, or its network refused: the app (with the site's keys) may succeed.
+    const failed = bundle();
+    failed.feeds!.sources.f1 = { checkedAt: WORKER_RUN, feedUrl: "https://news.example.com/feed", error: "Network connection failed", memberIds: ["f1"] };
+    failed.mentions!.terms.w1 = { checkedAt: WORKER_RUN, checked: false, error: "Bing web RSS: Provider HTTP 503", paidUsed: false, memberIds: ["w1"], term: "GearUpToFit" };
+    failed.audience!.accounts.a1 = { checkedAt: WORKER_RUN, trusted: false, status: "unavailable", evidence: "No YOUTUBE_API_KEY", errorCode: "not-configured" };
+    await applyCollectedResults(failed);
+    expect((await db.feedSources.get("f1"))!.lastCheckedAt).toBe(iso(NOW - 20 * HOUR));
+    expect((await db.watchTerms.get("w1"))!.lastCheckedAt).toBe(iso(NOW - 20 * HOUR));
+    expect((await db.audienceAccounts.get("a1"))!.lastCheckedAt).toBe(iso(NOW - 30 * HOUR));
+  });
+
   it("keeps one reading per profile and day under the shared id, and drops readings of another URL", async () => {
     await applyCollectedResults(bundle());
     const readings = await db.audienceReadings.toArray();

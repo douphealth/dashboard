@@ -5,7 +5,8 @@
  *   retention tombstones (an archived or pruned item never comes back) and dedupe across devices;
  * - audience readings keep their per-day ids, so a Worker copy and a device copy converge;
  * - check times are stamped with the Worker's run time, never "now", so the app skips work the
- *   Worker already did and repeats work it did not.
+ *   Worker already did and repeats work it did not. A check the Worker could not complete (no
+ *   provider key on the Worker, a refused network call) is not stamped: the app still tries.
  * Browser only (Dexie).
  */
 import { db, type AudienceReading, type SEOIssue } from "@/lib/db";
@@ -52,6 +53,7 @@ async function applyFeeds(bundle: CollectedBundle) {
   const added = await persistCollectedItems("industry", payload);
   const byId = new Map(rows.map((row) => [row.id, row]));
   for (const [id, check] of Object.entries(feeds.sources)) {
+    if (check.error) continue;
     for (const memberId of sources.get(id)?.memberIds ?? []) {
       const row = byId.get(memberId);
       if (!row || at(row.lastCheckedAt) >= at(check.checkedAt)) continue;
@@ -88,6 +90,7 @@ async function applyMentions(bundle: CollectedBundle) {
   const added = await persistCollectedItems("mention", payload);
   const byId = new Map(rows.map((row) => [row.id, row]));
   for (const [id, check] of Object.entries(mentions.terms)) {
+    if (!check.checked) continue;
     for (const memberId of watches.get(id)?.memberIds ?? []) {
       const row = byId.get(memberId);
       if (!row || at(row.lastCheckedAt) >= at(check.checkedAt)) continue;
@@ -119,13 +122,10 @@ async function applyAudience(bundle: CollectedBundle) {
   }
   for (const [id, check] of Object.entries(audience.accounts)) {
     const account = accounts.get(id);
-    if (!account || at(account.lastCheckedAt) >= at(check.checkedAt)) continue;
+    if (!check.trusted || !account || at(account.lastCheckedAt) >= at(check.checkedAt)) continue;
     await db.audienceAccounts.update(id, {
-      lastCheckedAt: check.checkedAt,
-      lastStatus: check.trusted ? "ok" : check.status === "ok" ? "unavailable" : (check.status as "unavailable" | "limited"),
-      lastEvidence: check.evidence, lastAction: check.action,
-      lastError: check.trusted ? undefined : check.errorCode || "metric-unavailable",
-      lastSuccessAt: check.trusted ? check.checkedAt : account.lastSuccessAt,
+      lastCheckedAt: check.checkedAt, lastStatus: "ok", lastEvidence: check.evidence, lastAction: check.action,
+      lastError: undefined, lastSuccessAt: check.checkedAt,
     });
     markCloudRecordDirty("audienceAccounts", id);
   }
