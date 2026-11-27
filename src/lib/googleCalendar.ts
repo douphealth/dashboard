@@ -146,6 +146,37 @@ function rememberAppAccount(available: boolean, owner = readOwnerPasscode()) {
   }
 }
 
+// A refusal for a device without a passcode is kept while this tab is open, so a locked device
+// reloading the app does not ask on every load. Entering a passcode, Connect, or a new tab asks
+// again; a refusal is never kept on the device.
+const APP_ACCOUNT_REFUSED_KEY = "mc-gcal-app-account-refused";
+
+function tabRefusedWithoutPasscode(): boolean {
+  if (readOwnerPasscode()) return false;
+  try {
+    return sessionStorage.getItem(APP_ACCOUNT_REFUSED_KEY) === "no-passcode";
+  } catch {
+    return false;
+  }
+}
+
+function rememberTabRefusal(owner: string) {
+  if (owner) return;
+  try {
+    sessionStorage.setItem(APP_ACCOUNT_REFUSED_KEY, "no-passcode");
+  } catch {
+    /* asked again on the next load */
+  }
+}
+
+function forgetTabRefusal() {
+  try {
+    sessionStorage.removeItem(APP_ACCOUNT_REFUSED_KEY);
+  } catch {
+    /* nothing kept */
+  }
+}
+
 function forgetAppAccount() {
   appAccountReady = null;
   try {
@@ -174,6 +205,10 @@ export async function refreshAppCalendarAccount(options: { force?: boolean } = {
       holdForPage(cached, readOwnerPasscode());
       return cached;
     }
+    if (tabRefusedWithoutPasscode()) {
+      holdForPage(false, "");
+      return false;
+    }
     // Several panels ask at once on open; they share one server call.
     if (appAccountCheck) return appAccountCheck;
   }
@@ -191,6 +226,8 @@ async function askAppCalendarAccount(): Promise<boolean> {
     // Refused by the owner gate, or the server could not tell: not a day-long "not connected".
     if (status.reason) holdForPage(status.available, owner);
     else rememberAppAccount(status.available, owner);
+    if (status.reason === "owner-required") rememberTabRefusal(owner);
+    else if (!status.reason) forgetTabRefusal();
     return status.available;
   } catch {
     // Unreachable is not "not configured": keep it for this page only, ask again next open.
