@@ -100,6 +100,7 @@ beforeEach(async () => {
     db.syncJournal.clear(),
     db.syncMeta.clear(),
     db.auditLog.clear(),
+    db.validations.clear(),
   ]);
   vi.resetModules();
 });
@@ -656,5 +657,134 @@ describe("background lifecycle writes before the first connect (R3-1)", () => {
         status: "ignored",
         evidence: "staging copy, intentionally noindex",
       });
+  });
+});
+
+// R3-2: the check that a completed fix worked has an id that names it (finding and task), so
+// the same check made on two devices is one record. Its create is fill-only too, and so is the
+// sweep settling it before this browser first syncs.
+describe("finding validations before the first connect (R3-2)", () => {
+  const finding = (status: string) =>
+    ({
+      id: "d-seo",
+      groupKey: "seo|site-a|indexing|homepage noindex",
+      title: "Homepage noindex",
+      context: "x",
+      source: "seo",
+      severity: "critical",
+      status,
+      websiteId: "site-a",
+      linkedTaskId: "task-fix",
+      occurrences: 1,
+      regressions: 0,
+      createdAt: "2026-11-01T09:00:00.000Z",
+      updatedAt: "2026-11-01T09:00:00.000Z",
+    }) as never;
+  const doneTask = (daysAgo: number) =>
+    new Map([
+      [
+        "task-fix",
+        {
+          id: "task-fix",
+          title: "Fix noindex",
+          status: "done",
+          completedAt: new Date(Date.now() - daysAgo * 86_400_000).toISOString(),
+        } as never,
+      ],
+    ]);
+  const failedOnPhone = (id: string, old: string) => ({
+    [`validations::${id}`]: {
+      deleted: false,
+      updatedAt: old,
+      data: {
+        id,
+        title: "Check the fix: Homepage noindex",
+        entityId: "site-a",
+        actionId: "task-fix",
+        section: "seo",
+        status: "failed",
+        result: "Did not work",
+        validatedAt: old,
+        startedAt: old,
+        reviewAt: "2026-11-20",
+        source: "findings",
+        createdAt: old,
+        updatedAt: old,
+      },
+    },
+  });
+
+  async function connectWith(id: string) {
+    const sync = await import("@/lib/cloudSync");
+    const old = new Date(Date.now() - 3_600_000).toISOString();
+    otherDevice("phone", failedOnPhone(id, old), old);
+    signIn();
+    await settle();
+    expect((await sync.flushCloudChanges()).ok).toBe(true);
+    await settle();
+  }
+
+  it("a new check keeps the result the owner gave it on another device", async () => {
+    const { db } = await import("@/lib/db");
+    const { settleFindingValidations } = await import("@/lib/validations");
+    const { stableBootstrapId } = await import("@/lib/bootstrapIdentity");
+    const checks = await settleFindingValidations({
+      decisions: [finding("acted")],
+      tasks: doneTask(2),
+    });
+    expect(checks.created).toBe(1);
+    const id = await stableBootstrapId(
+      "validation-v1",
+      "seo|site-a|indexing|homepage noindex|task-fix",
+    );
+    expect((await db.validations.get(id))?.status).toBe("validating");
+    await connectWith(id);
+    expect(await db.validations.get(id)).toMatchObject({
+      status: "failed",
+      result: "Did not work",
+    });
+    for (const copy of driveCopies(`validations::${id}`))
+      expect(copy).toMatchObject({ status: "failed", result: "Did not work" });
+  });
+
+  it("a check the sweep settles before the first connect keeps the owner's result too", async () => {
+    const { db } = await import("@/lib/db");
+    const { settleFindingValidations } = await import("@/lib/validations");
+    const { stableBootstrapId } = await import("@/lib/bootstrapIdentity");
+    // The fix was finished long enough ago to judge now, and the finding has cleared.
+    const checks = await settleFindingValidations({
+      decisions: [finding("cleared")],
+      tasks: doneTask(20),
+    });
+    expect(checks).toMatchObject({ created: 1, passed: 1 });
+    const id = await stableBootstrapId(
+      "validation-v1",
+      "seo|site-a|indexing|homepage noindex|task-fix",
+    );
+    await connectWith(id);
+    expect(await db.validations.get(id)).toMatchObject({
+      status: "failed",
+      result: "Did not work",
+    });
+    for (const copy of driveCopies(`validations::${id}`))
+      expect(copy).toMatchObject({ status: "failed", result: "Did not work" });
+  });
+
+  it("the owner's own verdict on the new check still syncs", async () => {
+    const { db } = await import("@/lib/db");
+    const { settleFindingValidations, setValidationResult } = await import("@/lib/validations");
+    const { stableBootstrapId } = await import("@/lib/bootstrapIdentity");
+    await settleFindingValidations({ decisions: [finding("acted")], tasks: doneTask(2) });
+    const id = await stableBootstrapId(
+      "validation-v1",
+      "seo|site-a|indexing|homepage noindex|task-fix",
+    );
+    await setValidationResult(id, "passed", "Verified from Daily Home");
+    await settle();
+    await connectWith(id);
+    expect(await db.validations.get(id)).toMatchObject({
+      status: "passed",
+      result: "Verified from Daily Home",
+    });
   });
 });
