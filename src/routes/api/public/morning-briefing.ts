@@ -82,7 +82,7 @@ export const Route = createFileRoute("/api/public/morning-briefing")({
             if (action === "health") return json(await m.senderHealth(env));
             if (!env.kv || !env.cronSecret)
               return json({ ok: false, code: "not-configured", error: "The email's data copy is only kept on the live site with DIGEST_CRON_SECRET set." });
-            return json(await m.storeLocalSnapshot(env, body.records, body.timeZone, { health: body.health }));
+            return json(await m.storeLocalSnapshot(env, body.records, body.timeZone, { health: body.health, lastPullAt: body.lastPullAt }));
           }
 
           if (action === "connect") {

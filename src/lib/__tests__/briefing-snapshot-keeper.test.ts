@@ -128,8 +128,10 @@ describe("which way a device can refresh the copy (LOOP-4)", () => {
     expect(snapshotRoute(cloud("offline"), false)).toBeNull();
     expect(snapshotRoute(cloud("signed-out", 0, null, true), false)).toBeNull();
   });
-  it("a device never connected to cloud sync sends its own records (they are the only copy)", () => {
-    expect(snapshotRoute(cloud("signed-out", 0, null, false), false)).toBe("device");
+  it("a browser that never finished a cloud pull never sends: its starter records would overwrite the owner's", () => {
+    expect(snapshotRoute(cloud("signed-out", 0, null, false), false)).toBeNull();
+    expect(snapshotRoute(cloud("signed-out", 229, null, false), false, true)).toBeNull();
+    expect(snapshotRoute(cloud("error", 0, null, false), false, true)).toBeNull();
   });
 });
 
@@ -137,7 +139,7 @@ describe("the keeper runs from the shell on any page (BG-3, LOOP-4, OPS-3)", () 
   type Listener = (status: never, error: string | null) => void;
   let statusListeners: Listener[];
   let dirtyListeners: (() => void)[];
-  let fakeCloud: { status: string; pending: number; lastSync: string | null };
+  let fakeCloud: { status: string; pending: number; lastSync: string | null; needsReconnect?: boolean };
   let posts: { body: Record<string, unknown>; headers: Record<string, string>; keepalive?: boolean }[];
   let answer: Record<string, unknown>;
   let stop = () => {};
@@ -146,7 +148,7 @@ describe("the keeper runs from the shell on any page (BG-3, LOOP-4, OPS-3)", () 
     getCloudStatus: () => fakeCloud.status,
     getPendingCloudCount: () => fakeCloud.pending,
     getLastCloudSync: () => fakeCloud.lastSync,
-    cloudNeedsReconnect: () => true,
+    cloudNeedsReconnect: () => fakeCloud.needsReconnect ?? true,
     onCloudStatus: (cb: Listener) => { statusListeners.push(cb); return () => {}; },
     onDirtyRecordsChange: (cb: () => void) => { dirtyListeners.push(cb); return () => {}; },
   };
@@ -193,6 +195,8 @@ describe("the keeper runs from the shell on any page (BG-3, LOOP-4, OPS-3)", () 
     expect(posts).toHaveLength(1);
     const { body, headers } = posts[0]!;
     expect(body.action).toBe("snapshot-local");
+    // The server merges a device's records only after a completed cloud pull.
+    expect(body.lastPullAt).toBe("2026-11-16T15:00:00.000Z");
     expect(headers["x-mc-owner-passcode"]).toBe("owner-passcode-1");
     expect(headers.Authorization).toBeUndefined();
     const records = body.records as Record<string, { data: Record<string, unknown>; updatedAt: string }>;
@@ -223,6 +227,19 @@ describe("the keeper runs from the shell on any page (BG-3, LOOP-4, OPS-3)", () 
     expect(last.body.action).toBe("snapshot");
     expect(last.headers.Authorization).toBe("Bearer tok");
     expect(await db.syncHealth.get("briefing-snapshot")).toMatchObject({ status: "ok" });
+  });
+
+  it("a fresh browser that never finished a cloud pull sends nothing, even with the passcode", async () => {
+    localStorage.setItem("mc-owner-passcode", "owner-passcode-1");
+    // Never connected to cloud sync on this browser: no remembered account, so no reconnect either.
+    fakeCloud = { status: "signed-out", pending: 229, lastSync: null, needsReconnect: false };
+    stop = installBriefingSnapshotKeeper(cloud);
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_READINESS_DELAY_MS);
+    await settle();
+    await editTaskHere();
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_FALLBACK_MS);
+    await settle();
+    expect(posts).toHaveLength(0);
   });
 
   it("flushes a pending change when the page is hidden", async () => {

@@ -123,7 +123,7 @@ describe("the server merges a device's records into the copy (LOOP-4)", () => {
         { id: "new-here", title: "Call the bank", status: "todo", dueDate: "2026-11-17" },
       ] },
     });
-    const result = await storeLocalSnapshot(env, records, "Europe/Athens", { health: [{ id: "mentions", label: "Mentions", status: "error", error: "x".repeat(500), secret: "nope" }] });
+    const result = await storeLocalSnapshot(env, records, "Europe/Athens", { lastPullAt, health: [{ id: "mentions", label: "Mentions", status: "error", error: "x".repeat(500), secret: "nope" }] });
     expect(result.ok).toBe(true);
     const snap = await openJson<BriefingSnapshot>(kv.map.get("records-snapshot:v2")!, SITE_SECRET);
     expect(snap.records["tasks::phone-done"]?.data?.status).toBe("done");
@@ -151,16 +151,16 @@ describe("the server merges a device's records into the copy (LOOP-4)", () => {
   it("does not rewrite unchanged collection settings", async () => {
     const { kv, env } = await withCopy();
     const records = buildDeviceUpload({ now: NOW, lastPullAt: iso(NOW - HOUR), journal: {}, rows: { websites: [{ id: "w", name: "Shop", url: "https://shop.example", status: "active" }] } });
-    await storeLocalSnapshot(env, records, "Europe/Athens");
+    await storeLocalSnapshot(env, records, "Europe/Athens", { lastPullAt: iso(NOW - HOUR) });
     const firstConfig = kv.map.get("collect-config:v1");
-    await storeLocalSnapshot(env, records, "Europe/Athens");
+    await storeLocalSnapshot(env, records, "Europe/Athens", { lastPullAt: iso(NOW - HOUR) });
     expect(kv.map.get("collect-config:v1")).toBe(firstConfig);
   });
 
   it("refuses a malformed upload without touching the copy", async () => {
     const { kv, env } = await withCopy();
     const before = kv.map.get("records-snapshot:v2");
-    await expect(storeLocalSnapshot(env, "not records", "Europe/Athens")).rejects.toMatchObject({ code: "bad_records" });
+    await expect(storeLocalSnapshot(env, "not records", "Europe/Athens", { lastPullAt: iso(NOW - HOUR) })).rejects.toMatchObject({ code: "bad_records" });
     expect(kv.map.get("records-snapshot:v2")).toBe(before);
   });
 });

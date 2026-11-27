@@ -594,6 +594,8 @@ export interface BriefingSnapshot {
   healthAt?: string;
   /** "drive": read from the Google Drive backup; "device": a device's own records merged in. */
   source?: "drive" | "device";
+  /** Restores from Trash a device sent that Drive does not have yet (key → when made). */
+  restores?: Record<string, string>;
   /** Fingerprint of the Worker collection settings last written, to skip identical writes. */
   configHash?: string;
 }
@@ -699,14 +701,16 @@ export async function storeSnapshot(env: BriefingEnv, accessToken: string, timeZ
   const previous = (await loadSnapshotState(env)).snap;
   const today = zonedParts(now, tz).date;
   const health = sanitizeHealthRows(opts.health);
+  const restores = { ...previous?.restores };
   const snap: BriefingSnapshot = {
     at: now.toISOString(), timeZone: tz,
-    records: mergeBriefingRecords(previous?.records, drive, now.getTime()),
+    records: mergeBriefingRecords(previous?.records, drive, now.getTime(), "drive", restores),
     // A calendar that cannot be read now keeps the days read before.
     calendar: days ?? upcomingDays(previous?.calendar, today),
     calendarAt: days ? now.toISOString() : previous?.calendarAt ?? previous?.at,
     ...(health.length ? { health, healthAt: now.toISOString() } : previous?.health ? { health: previous.health, healthAt: previous.healthAt } : {}),
     source: "drive",
+    ...(Object.keys(restores).length ? { restores } : {}),
   };
   await writeSnapshot(env, snap, previous?.configHash, now);
   return { ok: true, recordCount: Object.keys(snap.records).length, calendarDays: Object.keys(snap.calendar).length, calendarRead: !!days };
@@ -714,26 +718,34 @@ export async function storeSnapshot(env: BriefingEnv, accessToken: string, timeZ
 
 /**
  * A device's own records (no Google sign-in needed), merged into the existing copy record by
- * record with honest times, never replacing it: what other devices synced stays, and a stale
- * device cannot undo newer changes. The calendar is kept as last read with Google.
+ * record with honest times, never replacing it: what other devices synced stays, a stale
+ * device cannot undo newer changes, and its edits never bring back a record deleted elsewhere.
+ * Only a device that has finished a cloud pull may send: a new or cleared browser holds only
+ * starter records stamped "now", which would otherwise overwrite the owner's real ones.
+ * The calendar is kept as last read with Google.
  */
-export async function storeLocalSnapshot(env: BriefingEnv, uploaded: unknown, timeZone?: unknown, opts: { health?: unknown } = {}) {
+export async function storeLocalSnapshot(env: BriefingEnv, uploaded: unknown, timeZone?: unknown, opts: { health?: unknown; lastPullAt?: unknown } = {}) {
   needKv(env);
   if (env.cronSecret.length < 16) throw new BriefingError("The server's scheduler secret is missing.", "not_configured", 503);
-  let incoming: RemoteRecords;
+  const lastPull = typeof opts.lastPullAt === "string" && opts.lastPullAt.length <= 40 ? Date.parse(opts.lastPullAt) : NaN;
+  if (!Number.isFinite(lastPull))
+    throw new BriefingError("This device has not finished a cloud sync yet, so its records cannot update the email's data copy.", "not_synced", 409);
+  let incoming: ReturnType<typeof parseDeviceUpload>;
   try { incoming = parseDeviceUpload(uploaded); }
   catch (e) { throw new BriefingError(`The data copy was refused: ${e instanceof Error ? e.message : "invalid records"}.`, "bad_records", 400); }
   const previous = (await loadSnapshotState(env)).snap;
   const now = new Date();
   const tz = validTimeZone(timeZone) || previous?.timeZone || (await loadSchedule(env)).timeZone;
   const health = sanitizeHealthRows(opts.health);
+  const restores = { ...previous?.restores };
   const snap: BriefingSnapshot = {
     at: now.toISOString(), timeZone: tz,
-    records: mergeBriefingRecords(previous?.records, incoming, now.getTime()),
+    records: mergeBriefingRecords(previous?.records, incoming, now.getTime(), "device", restores),
     calendar: upcomingDays(previous?.calendar, zonedParts(now, tz).date),
     ...(previous?.calendarAt || previous?.at ? { calendarAt: previous.calendarAt ?? previous.at } : {}),
     ...(health.length ? { health, healthAt: now.toISOString() } : previous?.health ? { health: previous.health, healthAt: previous.healthAt } : {}),
     source: "device",
+    ...(Object.keys(restores).length ? { restores } : {}),
   };
   await writeSnapshot(env, snap, previous?.configHash, now);
   return { ok: true, recordCount: Object.keys(snap.records).length, received: Object.keys(incoming).length, calendarDays: Object.keys(snap.calendar).length };

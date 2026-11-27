@@ -34,7 +34,8 @@ export async function readPendingJournal(): Promise<Record<string, DeviceJournal
   const journal = await readDurableJournal();
   const out: Record<string, DeviceJournalEntry> = {};
   for (const [key, change] of Object.entries(journal)) {
-    if ((BRIEFING_TABLES as readonly string[]).includes(tableOfKey(key))) out[key] = { operation: change.operation, changedAt: change.changedAt };
+    if (!(BRIEFING_TABLES as readonly string[]).includes(tableOfKey(key))) continue;
+    out[key] = { operation: change.operation, changedAt: change.changedAt, ...(change.fields ? { fields: change.fields } : {}), ...(change.inferred ? { inferred: true } : {}) };
   }
   return out;
 }

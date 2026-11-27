@@ -128,9 +128,11 @@ export async function sendMorningBriefingNow(): Promise<{ sent: boolean; subject
 // a change or a completed cloud push (at most every ten minutes), when the page
 // is hidden or closed, and every 30 minutes while visible (calendar and other
 // devices). With a Google sign-in the server reads the synced Drive backup and
-// 14 days of calendar; without one, a device that has pulled from the cloud
+// 14 days of calendar; without one, a device that has finished a cloud pull
 // sends its own records (owner passcode or Cloudflare Access), merged on the
-// server record by record so a stale device never undoes newer changes.
+// server record by record so a stale device never undoes newer changes or
+// brings back a deleted record. A browser that never finished a pull (new,
+// private, cleared) sends nothing: it holds only starter records.
 
 export const SNAPSHOT_AFTER_CHANGE_MS = 2 * 60_000;
 export const SNAPSHOT_MIN_GAP_MS = 10 * 60_000;
@@ -224,11 +226,12 @@ export interface KeeperCloud {
 /**
  * Which way this device can refresh the copy. Google when signed in with nothing waiting to
  * sync (the server then reads Drive, which has everything). Otherwise this device's own
- * records, but only once it has pulled from the cloud (so it holds other devices' deletes),
- * or when it was never connected (its records are the only copy).
+ * records, but only once it has finished a cloud pull, so it holds the owner's records and
+ * other devices' deletes. A browser that never finished one (new phone, private window,
+ * after "Clear all") holds only starter records stamped "now" and sends nothing.
  */
 export function snapshotRoute(
-  cloud: Pick<KeeperCloud, "getCloudStatus" | "getPendingCloudCount" | "getLastCloudSync" | "cloudNeedsReconnect">,
+  cloud: Pick<KeeperCloud, "getCloudStatus" | "getPendingCloudCount" | "getLastCloudSync">,
   googleSignedIn: boolean,
   hasPasscode = false,
 ): SnapshotRoute | null {
@@ -238,8 +241,7 @@ export function snapshotRoute(
   // Signed in with changes still on their way to Drive: Google follows once they are pushed,
   // unless the owner passcode lets this device send them directly.
   if (googleSignedIn && !hasPasscode) return null;
-  if (cloud.getLastCloudSync()) return "device";
-  return status === "signed-out" && !cloud.cloudNeedsReconnect() ? "device" : null;
+  return cloud.getLastCloudSync() ? "device" : null;
 }
 
 async function reportSnapshot(ok: boolean, detail: string) {
@@ -284,10 +286,12 @@ export function installBriefingSnapshotKeeper(cloud: KeeperCloud): () => void {
       if (!token || !googleTokenHasScopes(token, [GDRIVE_APPDATA_SCOPE])) return false;
       result = await postSnapshot({ action: "snapshot", timeZone: browserTimeZone(), health }, { Authorization: `Bearer ${token.access_token}` }, keepalive);
     } else {
-      const upload = await readDeviceUpload({ lastPullAt: cloud.getLastCloudSync(), changedKeys: sentKeys, deltaOnly: keepalive });
+      const lastPullAt = cloud.getLastCloudSync();
+      if (!lastPullAt) return false;
+      const upload = await readDeviceUpload({ lastPullAt, changedKeys: sentKeys, deltaOnly: keepalive });
       const passcode = readOwnerPasscode();
       result = await postSnapshot(
-        { action: "snapshot-local", timeZone: browserTimeZone(), records: upload.records, health },
+        { action: "snapshot-local", timeZone: browserTimeZone(), records: upload.records, health, lastPullAt },
         passcode ? { [OWNER_PASSCODE_HEADER]: passcode } : {}, keepalive);
       if (!result.ok && (result.code === "access-required" || result.code === "access-not-configured"))
         result.error = "Refreshing the email's data copy needs a Google sign-in or the owner passcode on this device.";
