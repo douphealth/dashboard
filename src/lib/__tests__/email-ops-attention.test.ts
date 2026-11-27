@@ -35,13 +35,17 @@ describe("collector failures reach Today and the email (OPS-3)", () => {
       ],
     });
     const keys = observations.map((o) => o.groupKey);
+    // The sender is shared by every device: one finding, matched with copies once saved per device (BR-1).
     expect(keys).toEqual(
       expect.arrayContaining([
         "sync|device-1|mentions",
         "sync|device-1|briefing-snapshot",
-        "sync|device-1|email-sender",
+        "sync|email-sender",
       ]),
     );
+    expect(observations.find((o) => o.groupKey === "sync|email-sender")?.aliasKeys).toEqual([
+      "sync|device-1|email-sender",
+    ]);
     expect(observations.find((o) => o.groupKey === "sync|device-1|mentions")).toMatchObject({
       severity: "high",
       title: "mentions is failing to sync",
