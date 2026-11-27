@@ -157,11 +157,12 @@ async function askAppCalendarAccount(): Promise<boolean> {
     const { gcalGatewayStatus } = await import("@/lib/googleCalendarGateway.functions");
     const { available } = await gcalGatewayStatus();
     rememberAppAccount(available);
+    return available;
   } catch {
     // Unreachable is not "not configured": keep it for this page only, ask again next open.
     appAccountReady = false;
+    return false;
   }
-  return appAccountReady;
 }
 
 export function hasAppCalendarAccount(): boolean {
