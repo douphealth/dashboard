@@ -1,8 +1,8 @@
 // ─── Notification Engine ─────────────────────────────────────────────────────
 // Notification checks for tasks and standalone reminders while the app is open. A page in
 // the background (another tab or app) keeps checking only when OS notifications are already
-// allowed, and then alerts with the OS notification alone; without permission it waits for
-// the foreground so nothing is consumed unseen. No background push service.
+// allowed and can actually be shown, and then alerts with the OS notification alone; otherwise
+// it waits for the foreground so nothing is consumed unseen. No background push service.
 
 import { db } from "@/lib/db";
 import type { Task, Reminder } from "@/lib/db";
@@ -87,14 +87,31 @@ function pageHidden(): boolean {
   return typeof document !== "undefined" && document.hidden;
 }
 
-/** OS notifications are already allowed: the only way a hidden page may alert. */
+// Some browsers grant permission but refuse page notifications (Android Chrome throws
+// "Illegal constructor" and only allows them from a service worker). Once that happens the
+// page stops trying for the rest of its session, so a hidden page neither polls nor claims.
+let pageNotificationsRefused = false;
+
+/** OS notifications are allowed and showable: the only way a hidden page may alert. */
 export function canNotifyInBackground(): boolean {
   return (
+    !pageNotificationsRefused &&
     typeof window !== "undefined" &&
     "Notification" in window &&
     typeof Notification !== "undefined" &&
     Notification.permission === "granted"
   );
+}
+
+/** Show an OS notification when allowed; null when it is not allowed or the browser refuses. */
+function showOsNotification(title: string, options: NotificationOptions): Notification | null {
+  if (!canNotifyInBackground()) return null;
+  try {
+    return new Notification(title, options);
+  } catch {
+    pageNotificationsRefused = true;
+    return null;
+  }
 }
 
 /**
@@ -113,19 +130,12 @@ function fireNotification(task: Task, label: string, key: string, background: bo
     shown = true;
   }
 
-  if (canNotifyInBackground()) {
-    try {
-      new Notification("Mission Control Reminder", {
-        body,
-        icon: "/favicon.ico",
-        tag: `task-${task.id}-${key}`,
-      });
-      shown = true;
-    } catch {
-      // Some browsers (Android Chrome) only allow notifications from a service worker.
-    }
-  }
-  return shown;
+  const notice = showOsNotification("Mission Control Reminder", {
+    body,
+    icon: "/favicon.ico",
+    tag: `task-${task.id}-${key}`,
+  });
+  return shown || notice !== null;
 }
 
 function openReminders() {
@@ -145,38 +155,19 @@ function fireStandaloneReminder(reminder: Reminder, background = false): boolean
     shown = true;
   }
   // Reuse permission only. The checker must never trigger a permission dialog.
-  if (canNotifyInBackground()) {
-    try {
-      const notice = new Notification("Mission Control reminder", {
-        body: `${reminder.title} · ${due}`,
-        icon: "/favicon.ico",
-        tag: `reminder-${reminder.id}-${reminder.notifiedFor}`,
-      });
-      notice.onclick = () => {
-        window.focus();
-        openReminders();
-        notice.close();
-      };
-      shown = true;
-    } catch {
-      /* The persisted reminder and in-app alert remain available. */
-    }
+  const notice = showOsNotification("Mission Control reminder", {
+    body: `${reminder.title} · ${due}`,
+    icon: "/favicon.ico",
+    tag: `reminder-${reminder.id}-${reminder.notifiedFor}`,
+  });
+  if (notice) {
+    notice.onclick = () => {
+      window.focus();
+      openReminders();
+      notice.close();
+    };
   }
-  return shown;
-}
-
-/** Undo a background claim whose OS notification could not be shown. */
-async function releaseReminderClaim(claimed: Reminder, previous: string | undefined) {
-  try {
-    await db.transaction("rw", db.reminders, async () => {
-      const current = await db.reminders.get(claimed.id);
-      if (current?.notifiedFor === claimed.notifiedFor) {
-        await db.reminders.update(claimed.id, { notifiedFor: previous });
-      }
-    });
-  } catch (error) {
-    console.error("A reminder that could not be shown stays marked; check Reminders:", error);
-  }
+  return shown || notice !== null;
 }
 
 export async function notifyDueReminders(now = Date.now()): Promise<number> {
@@ -186,13 +177,15 @@ export async function notifyDueReminders(now = Date.now()): Promise<number> {
   let notified = 0;
   for (const candidate of reminders) {
     if (!shouldNotifyReminder(candidate, now)) continue;
-    const claimed = await claimDueReminder(candidate.id, now, { background });
-    if (!claimed) continue;
+    if (pageHidden() && !canNotifyInBackground()) break;
+    // The alert is shown inside the claim: a reminder that cannot be shown (for example a
+    // hidden page whose browser refuses page notifications) is never written or synced.
     // A page that went to the background meanwhile alerts with the OS notification only.
-    if (!fireStandaloneReminder(claimed, background || pageHidden())) {
-      await releaseReminderClaim(claimed, candidate.notifiedFor);
-      continue;
-    }
+    const claimed = await claimDueReminder(candidate.id, now, {
+      background,
+      present: (reminder) => fireStandaloneReminder(reminder, pageHidden()),
+    });
+    if (!claimed) continue;
     notified += 1;
     try {
       markCloudRecordDirty("reminders", claimed.id);
@@ -234,23 +227,22 @@ async function overdueDigestCheck(tasks: Task[]) {
     duration: 15_000,
   });
 
-  if ("Notification" in window && Notification.permission === "granted") {
-    try {
-      new Notification(`Mission Control — ${summary}`, {
-        body: preview,
-        icon: "/favicon.ico",
-        tag: `digest-${today}`,
-      });
-    } catch {
-      // ignore
-    }
-  }
+  showOsNotification(`Mission Control — ${summary}`, {
+    body: preview,
+    icon: "/favicon.ico",
+    tag: `digest-${today}`,
+  });
 }
 
 let checking = false;
 const check = async () => {
   const background = pageHidden();
-  if (checking || (background && !canNotifyInBackground())) return;
+  if (background && !canNotifyInBackground()) {
+    // Hidden and unable to alert: stop polling until the page is visible again.
+    stopTimer();
+    return;
+  }
+  if (checking) return;
   checking = true;
   try {
     const now = Date.now();
@@ -261,6 +253,8 @@ const check = async () => {
     if (!background) await overdueDigestCheck(tasks);
 
     for (const task of tasks) {
+      // A hidden page that just learned it cannot show OS notifications stops here.
+      if (background && !canNotifyInBackground()) break;
       if (task.status === "done" || task.archived || task.deletedAt) continue;
 
       // ── New multi-reminder system ──
