@@ -586,6 +586,19 @@ export function getCloudError() { return lastError; }
 export function getCloudUserId() { return userEmail; }
 export function getLastCloudSync() { if (lastSyncInMemory) return lastSyncInMemory; try { return localStorage.getItem(LAST_SYNC_KEY); } catch { return null; } }
 export function getPendingCloudCount() { return Object.keys(readDirty()).length; }
+/** Whether automatic background writes on this browser can rely on its copy (see cloudReadiness). */
+export interface CloudReadiness { remembered: boolean; pulledThisSession: boolean }
+/**
+ * A browser connected to an account before (`remembered`) may hold an old copy until this page
+ * session completes a pull: once its one-hour Google session runs out it reads as signed out,
+ * while the owner may have decided things on another device since. Never-connected browsers
+ * are local-only and need no pull.
+ */
+export function cloudReadiness(): CloudReadiness {
+  let remembered = false;
+  try { remembered = !!localStorage.getItem(USER_EMAIL_KEY) || !!localStorage.getItem(OWNER_KEY); } catch { /* no storage: nothing remembered */ }
+  return { remembered, pulledThisSession: lastSyncInMemory !== null };
+}
 export function onCloudStatus(callback: (next: CloudStatus, error: string | null) => void) {
   listeners.add(callback); callback(status, lastError); return () => { listeners.delete(callback); };
 }

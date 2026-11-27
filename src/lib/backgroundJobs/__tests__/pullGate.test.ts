@@ -32,6 +32,20 @@ describe("Worker results merge after the device's first cloud pull (BG-2)", () =
     expect(readyForWorkerMerge("signed-out", false)).toBe(true);
   });
 
+  it("waits for this page session's pull on a browser that was connected to an account before (MERGE-1)", async () => {
+    // Before the cloud start (or right after the Google hour ran out) such a browser reads as
+    // signed out with an old copy: merged Worker rows would replace newer decisions on reconnect.
+    expect(readyForWorkerMerge("signed-out", false, { remembered: true, pulledThisSession: false })).toBe(false);
+    expect(readyForWorkerMerge("signed-out", false, { remembered: true, pulledThisSession: true })).toBe(true);
+    expect(readyForWorkerMerge("signed-out", false, { remembered: false, pulledThisSession: false })).toBe(true);
+    cloud.status = "signed-out";
+    localStorage.setItem("mc-cloud-user-email", "owner@example.com");
+    pull.mockResolvedValue({ available: true, reason: null, at: "2026-11-20T12:00:00.000Z", bundle: { mentions: null }, jobs: {} });
+    await pullWorkerResults(3_000_000_000);
+    expect(pull).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   it("pulls and merges once ready, remembers when, and asks only for what is new next time", async () => {
     cloud.status = "syncing";
     await pullWorkerResults(1_000_000_000);

@@ -7,6 +7,7 @@
 // the signal sweep turns saved signals into findings (see signalSweep.ts).
 import { useEffect } from "react";
 import type { SweepScheduler } from "@/lib/signalSweep";
+import type { CloudReadiness } from "@/lib/cloudSync";
 import { db } from "@/lib/db";
 import { BACKGROUND_STALE_MS, staleAudienceIds, staleCollectors } from "@/lib/backgroundCollection";
 
@@ -22,11 +23,15 @@ let pulling: Promise<void> | null = null;
 
 /**
  * Worker rows merge only onto current data: after this device's first cloud pull in this
- * session (so tombstones and archive states from other devices are here), or on a device
- * that has never been connected to cloud sync.
+ * session (so tombstones, archive states and decisions from other devices are here), or on a
+ * device that has never been connected to cloud sync. A browser connected before reads as
+ * signed out until its cloud start (or after its Google hour runs out), so it waits for this
+ * session's pull too, as the signal sweep does.
  */
-export function readyForWorkerMerge(status: string, needsReconnect: boolean) {
-  return status === "synced" || (status === "signed-out" && !needsReconnect);
+export function readyForWorkerMerge(status: string, needsReconnect: boolean, readiness?: CloudReadiness) {
+  if (status === "synced") return true;
+  if (status !== "signed-out" || needsReconnect) return false;
+  return !readiness?.remembered || readiness.pulledThisSession;
 }
 
 /**
@@ -41,7 +46,7 @@ export function prepareWorkerMerge() {
 /** Pull and merge the Worker's results, at most every 30 minutes. Never throws. */
 export function pullWorkerResults(now = Date.now()): Promise<void> {
   if (pulling) return pulling;
-  if (now - lastPullAt < PULL_EVERY_MS || !cloud || !readyForWorkerMerge(cloud.getCloudStatus(), cloud.cloudNeedsReconnect())) return Promise.resolve();
+  if (now - lastPullAt < PULL_EVERY_MS || !cloud || !readyForWorkerMerge(cloud.getCloudStatus(), cloud.cloudNeedsReconnect(), cloud.cloudReadiness())) return Promise.resolve();
   lastPullAt = now;
   pulling = (async () => {
     let since: string | undefined;

@@ -9,7 +9,8 @@
 // - findings only clear for sources read in full; device-local sources clear
 //   only on positive evidence from this device, and only when that reading is
 //   newer than every sighting of the finding on any device
-// - an automatic pass waits until this device has pulled the cloud copy once
+// - an automatic pass waits until this device has pulled the cloud copy (in this
+//   page session when an account is remembered here: its copy may be old)
 
 import { db, type AudienceAccount, type AudienceReading, type Task, type Website } from "@/lib/db";
 import {
@@ -23,7 +24,7 @@ import {
 import { deviceId } from "@/lib/deviceStatus";
 import { settleFindingValidations } from "@/lib/validations";
 import { reconcileSeoActionTasks } from "@/lib/seoActionTasks";
-import type { CloudStatus } from "@/lib/cloudSync";
+import type { CloudReadiness, CloudStatus } from "@/lib/cloudSync";
 import type { CloudflareControlSnapshot } from "@/lib/cloudflareControlState";
 import type { CloudflareDeploymentRow } from "@/lib/cloudflareInventory.server";
 import { deployedMs, healthOf } from "@/lib/cloudflareWorkspace";
@@ -818,14 +819,24 @@ export function runSignalSweep(opts: { force?: boolean; now?: Date } = {}): Prom
   return inflight;
 }
 
+const LOCAL_ONLY: CloudReadiness = { remembered: false, pulledThisSession: false };
+
 /**
- * Automatic passes wait until this device has pulled the cloud copy at least
- * once (or uses no cloud sync), so it never creates a second copy of a finding
- * another device already saved, or clears one from incomplete data.
+ * Automatic passes wait until this device has pulled the cloud copy (or uses no
+ * cloud sync), so it never creates a second copy of a finding another device
+ * already saved, undoes a decision made there, or clears one from incomplete
+ * data. A browser connected to an account before waits for this page session's
+ * pull whatever its status: after its Google hour runs out it reads as signed
+ * out, yet its copy may be days old.
  */
-export function cloudAllowsAutoSweep(status: CloudStatus, lastSync: string | null): boolean {
-  if (status === "signed-out") return true;
+export function cloudAllowsAutoSweep(
+  status: CloudStatus,
+  lastSync: string | null,
+  readiness: CloudReadiness = LOCAL_ONLY,
+): boolean {
   if (status === "connecting" || status === "syncing") return false;
+  if (readiness.remembered) return readiness.pulledThisSession;
+  if (status === "signed-out") return true;
   return Boolean(lastSync);
 }
 
@@ -833,6 +844,8 @@ export interface SweepSchedulerDeps {
   run: (opts?: { force?: boolean }) => Promise<unknown>;
   cloudStatus: () => CloudStatus;
   lastCloudSync: () => string | null;
+  /** Whether an account is remembered here and this page session has pulled (cloudReadiness). */
+  cloudReadiness?: () => CloudReadiness;
   onCloudStatus: (callback: (status: CloudStatus) => void) => () => void;
   visible: () => boolean;
   onVisible: (callback: () => void) => () => void;
@@ -858,7 +871,7 @@ export function startSignalSweepScheduler(deps: SweepSchedulerDeps): SweepSchedu
     !stopped &&
     ready &&
     deps.visible() &&
-    cloudAllowsAutoSweep(deps.cloudStatus(), deps.lastCloudSync());
+    cloudAllowsAutoSweep(deps.cloudStatus(), deps.lastCloudSync(), deps.cloudReadiness?.());
   const trigger = (force = false) => {
     if (!allowed()) return;
     void deps.run(force ? { force: true } : undefined).catch(() => undefined);
@@ -891,6 +904,7 @@ export async function installSignalSweep(): Promise<SweepScheduler> {
     run: (opts) => runSignalSweep(opts),
     cloudStatus: cloud.getCloudStatus,
     lastCloudSync: cloud.getLastCloudSync,
+    cloudReadiness: cloud.cloudReadiness,
     onCloudStatus: (callback) => cloud.onCloudStatus((status) => callback(status)),
     visible: () => document.visibilityState === "visible",
     onVisible: (callback) => {
