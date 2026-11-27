@@ -109,6 +109,18 @@ export const useActiveStreamItems = () =>
   (EMPTY as StreamItem[]);
 export const useWatchTerms = () =>
   useLiveQuery(() => db.watchTerms.toArray(), []) ?? (EMPTY as WatchTerm[]);
+
+// ─── Load-aware variants: `undefined` until the first read resolves ───────────
+// Same queries as above (Dexie shares the cached read), for derived work that should
+// wait for real data instead of running once per table as each resolves.
+export const useLoadedWebsites = (): Website[] | undefined =>
+  useLiveQuery(() => db.websites.toArray(), []);
+export const useLoadedFeedSources = (): FeedSource[] | undefined =>
+  useLiveQuery(() => db.feedSources.toArray(), []);
+export const useLoadedWatchTerms = (): WatchTerm[] | undefined =>
+  useLiveQuery(() => db.watchTerms.toArray(), []);
+export const useLoadedActiveStreamItems = (): StreamItem[] | undefined =>
+  useLiveQuery(() => db.streamItems.where("status").equals("active").toArray(), []);
 export const useAudienceAccounts = () =>
   useLiveQuery(() => db.audienceAccounts.toArray(), []) ?? (EMPTY as AudienceAccount[]);
 export const useAudienceReadings = () =>

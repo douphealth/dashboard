@@ -1,5 +1,5 @@
 // Shared daily planning logic. Home and compatibility routes use the same data.
-import { useMemo, useRef } from "react";
+import { useDeferredValue, useMemo, useRef } from "react";
 import { toast } from "sonner";
 import { celebrate } from "@/lib/celebrate";
 import {
@@ -9,15 +9,15 @@ import {
   useDecisions,
   useSyncHealth,
   useUpdateItem,
-  useWebsites,
   useNotes,
   useSEOProfiles,
   useSEOIssues,
   useSEOSnapshots,
-  useActiveStreamItems,
   useValidations,
-  useFeedSources,
-  useWatchTerms,
+  useLoadedWebsites,
+  useLoadedActiveStreamItems,
+  useLoadedFeedSources,
+  useLoadedWatchTerms,
 } from "@/hooks/useTableData";
 import { buildWorkQueue, splitQueue, type WorkItem } from "@/lib/workQueue";
 import { buildAttention } from "@/lib/whyNow";
@@ -27,7 +27,8 @@ import { selectIntelligence } from "@/lib/intelligence";
 import { addDaysLocal, buildBriefing, fmtLocal } from "@/lib/overdue";
 import { actOnDecision, deferDecision } from "@/lib/decisions";
 import { buildTimeline, type Timeline } from "@/lib/timeline";
-import { db, type Task, type Reminder, type Payment } from "@/lib/db";
+import { db, type Task, type Reminder, type Payment, type Website } from "@/lib/db";
+import type { IntelItem } from "@/lib/intelligence";
 import { nextReminderOccurrence, parseReminderInput } from "@/lib/reminderSchedule";
 import { paymentStatusPatch, validatePayment } from "@/lib/financeLedger";
 import { computeCapacity, fixedEventsFor, isPlannedToday, suggestOutcomes } from "@/lib/planning";
@@ -38,6 +39,9 @@ import { isCurrentSEOIssue } from "@/lib/seoEvidence";
 import { useMinuteClock } from "@/hooks/useMinuteClock";
 import { selectedDailyOutcomes, outcomeProgress } from "@/lib/dailyOutcomes";
 
+const NO_WEBSITES: Website[] = [];
+const NO_INTELLIGENCE: IntelItem[] = [];
+
 export function useDailyOps() {
   const allTasks = useTasks();
   const reminders = useReminders();
@@ -45,14 +49,15 @@ export function useDailyOps() {
   const decisions = useDecisions();
   const health = useSyncHealth();
   const updateItem = useUpdateItem();
-  const websites = useWebsites();
+  const loadedWebsites = useLoadedWebsites();
+  const websites = loadedWebsites ?? NO_WEBSITES;
   const notes = useNotes();
   const seoProfiles = useSEOProfiles();
   const seoIssues = useSEOIssues();
   const seoSnapshots = useSEOSnapshots();
-  const stream = useActiveStreamItems();
-  const feedSources = useFeedSources();
-  const watchTerms = useWatchTerms();
+  const stream = useLoadedActiveStreamItems();
+  const feedSources = useLoadedFeedSources();
+  const watchTerms = useLoadedWatchTerms();
   const validations = useValidations();
   const { area, workdayStart, workdayEnd } = usePlanStore();
   const { today, nowHHMM } = useMinuteClock();
@@ -85,9 +90,21 @@ export function useDailyOps() {
     () => pendingValidations(validations, today),
     [validations, today],
   );
+  // The feed never reads tasks, so task edits must not rescore every story. It waits until
+  // all four inputs have loaded (one run, not one per resolving table) and is deferred so the
+  // hero task paints before the scoring work.
+  const intelligenceInput = useMemo(
+    () =>
+      stream && loadedWebsites && feedSources && watchTerms
+        ? { stream, websites: loadedWebsites, feedSources, watchTerms }
+        : null,
+    [stream, loadedWebsites, feedSources, watchTerms],
+  );
+  const deferredIntelligenceInput = useDeferredValue(intelligenceInput, null);
   const intelligence = useMemo(
-    () => selectIntelligence({ stream, websites, tasks, feedSources, watchTerms }),
-    [stream, websites, tasks, feedSources, watchTerms],
+    () =>
+      deferredIntelligenceInput ? selectIntelligence(deferredIntelligenceInput) : NO_INTELLIGENCE,
+    [deferredIntelligenceInput],
   );
   const briefing = useMemo(() => buildBriefing(tasks, today), [tasks, today]);
   const isEmpty =
