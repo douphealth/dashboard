@@ -63,6 +63,7 @@ describe("the Worker checks every active site daily (BG-5)", () => {
   const probes: string[] = [];
   const deps = (noindexHost = "gearuptofit.com"): Partial<JobDeps> => ({
     probeSite: async (url) => { probes.push(url); return probe({ url, noindex: url.includes(noindexHost) }); },
+    listBing: async () => ({ properties: new Map(), error: "Bing Webmaster is not connected." }),
   });
 
   it("probes at most five sites per run, skips paused sites, and confirms a failure within the hour", async () => {

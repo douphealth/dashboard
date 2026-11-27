@@ -6,13 +6,13 @@
 import { canonicalWebUrl } from "@/lib/intelligenceQuality";
 import type { BriefingSource } from "@/lib/morningBriefing/model";
 import { siteHealthAlerts } from "./siteHealth";
-import type { CollectedBundle } from "./results";
+import type { BingHostDigest, CollectedBundle } from "./results";
 
 type Rec = Record<string, unknown>;
 const HOUR_MS = 3_600_000;
 /** Collected feeds older than this no longer stand in for reading feeds at send time. */
 export const FRESH_FEEDS_MS = 12 * HOUR_MS;
-/** Site findings older than this are not reported as current. */
+/** Site and search findings older than this are not reported as current. */
 const FRESH_CHECK_MS = 48 * HOUR_MS;
 
 const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
@@ -71,7 +71,24 @@ export function collectedNews(bundle: CollectedBundle | null | undefined, now: D
   }));
 }
 
-/** Red site-health lines (confirmed failures only), listed first in the email. */
+/** Week-on-week drops worth a line in the email. Small sites are left out: noise, not news. */
+export function bingDropAlerts(hosts: readonly BingHostDigest[], names: ReadonlyMap<string, string> = new Map()) {
+  const out: { label: string; detail?: string; tone: "amber"; drop: number }[] = [];
+  for (const d of hosts) {
+    if (d.error) continue;
+    const name = names.get(d.host) || d.host;
+    if (d.previousClicks >= 20 && d.clicks <= d.previousClicks * 0.75) {
+      const drop = Math.round((1 - d.clicks / d.previousClicks) * 100);
+      out.push({ label: `Search: ${name} Bing clicks -${drop}% week on week`, detail: `${d.clicks} vs ${d.previousClicks} clicks (${d.range.start} to ${d.range.end})`, tone: "amber", drop });
+    } else if (d.previousImpressions >= 500 && d.impressions <= d.previousImpressions * 0.75) {
+      const drop = Math.round((1 - d.impressions / d.previousImpressions) * 100);
+      out.push({ label: `Search: ${name} Bing impressions -${drop}% week on week`, detail: `${d.impressions} vs ${d.previousImpressions} impressions (${d.range.start} to ${d.range.end})`, tone: "amber", drop });
+    }
+  }
+  return out.sort((a, b) => b.drop - a.drop).map(({ drop: _drop, ...line }) => line);
+}
+
+/** Red site-health lines first (confirmed failures only), then search drops. */
 export function collectedAlerts(bundle: CollectedBundle | null | undefined, source: Pick<BriefingSource, "websites">, now: Date) {
   const lines: { label: string; detail?: string; tone: "red" | "amber" | "blue" }[] = [];
   const health = bundle?.siteHealth;
@@ -84,6 +101,14 @@ export function collectedAlerts(bundle: CollectedBundle | null | undefined, sour
     lines.push(...(sites.length > 3
       ? [...sites.slice(0, 2), { label: `${sites.length - 2} more confirmed site problems`, detail: sites.slice(2).map((l) => l.label).join(" · ").slice(0, 200), tone: "red" as const }]
       : sites));
+  }
+  const bing = bundle?.bing;
+  if (bing && fresh(bing.at, now, FRESH_CHECK_MS)) {
+    const names = new Map<string, string>();
+    for (const w of source.websites) {
+      try { names.set(new URL(str(w.url)).hostname.replace(/^www\./, "").toLowerCase(), str(w.name)); } catch { /* not a URL */ }
+    }
+    lines.push(...bingDropAlerts(Object.values(bing.hosts).filter((d) => fresh(d.checkedAt, now, FRESH_CHECK_MS)), names).slice(0, 2));
   }
   return lines;
 }

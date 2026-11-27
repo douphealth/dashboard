@@ -9,8 +9,8 @@
 // that fails for a real reason rejects, so Cloudflare's cron history shows it.
 //
 // It also collects while the app is closed (src/lib/backgroundJobs): feeds,
-// mentions, audience and site health, a few at a time every quarter hour,
-// always after the email. The app and the email both use the results.
+// mentions, audience, site health and Bing search, a few at a time every quarter
+// hour, always after the email. The app and the email both use the results.
 import { runDueJobs } from "../../../src/lib/backgroundJobs/jobs.server";
 import { runSenderTick, type BriefingEnv, type KVLike } from "../../../src/lib/morningBriefing.server";
 
@@ -28,6 +28,8 @@ interface Env {
   X_BEARER_TOKEN?: string;
   META_ACCESS_TOKEN?: string;
   GITHUB_TOKEN?: string;
+  BING_WEBMASTER_API_KEY?: string;
+  BING_WEBMASTER_API_KEY_2?: string;
   /** Leave unset: paid mention lookups (DataForSEO) stay off on the Worker. */
   MC_ALLOW_PAID_INTELLIGENCE?: string;
 }

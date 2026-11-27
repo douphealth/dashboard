@@ -52,6 +52,8 @@ function deps(calls: Record<string, number> = {}): JobDeps {
     },
     collectAudience: async (accounts) => { count("audience"); return { readings: accounts.map(() => ({ ...trusted(NOW.toISOString(), 1100), action: "", errorCode: undefined })) }; },
     probeSite: async () => { count("probe"); throw new Error("not in this test"); },
+    listBing: async () => { count("bing"); return { properties: new Map(), error: "Bing Webmaster is not connected." }; },
+    readBing: async () => { throw new Error("not in this test"); },
   };
 }
 

@@ -1,6 +1,6 @@
 /**
- * Background collection by the email Worker, so Trends, Mentions, Audience and site health keep
- * moving while the app is closed. Worker-safe: no database, no browser APIs.
+ * Background collection by the email Worker, so Trends, Mentions, Audience, site health and Bing
+ * search keep moving while the app is closed. Worker-safe: no database, no browser APIs.
  *
  * Each scheduled run spends a small subrequest budget (safe on the Workers Free plan) on whichever
  * jobs are due, the most overdue first. A job works through its units (sources, rules, profiles,
@@ -22,7 +22,7 @@ import type { WpProbe } from "@/lib/wpProbe";
 import { needsConfirmation, nextSiteHealth } from "./siteHealth";
 import {
   COLLECT_CONFIG_KEY, JOBS_STATE_KEY, JOB_NAMES, PAID_LEDGER_KEY, collectedKey,
-  type CollectConfig, type CollectedAudience, type CollectedFeeds,
+  type BingHostDigest, type CollectConfig, type CollectedAudience, type CollectedBing, type CollectedFeeds,
   type CollectedMentions, type CollectedSiteHealth, type JobName, type JobState, type JobsState,
 } from "./results";
 
@@ -34,6 +34,7 @@ export const TICK_BUDGET = 40;
 type RawFeedItem = { title: string; url: string; summary?: string; publishedAt?: string; source?: string; sourceUrl?: string };
 type CoverageResult = Awaited<ReturnType<typeof import("@/lib/intelligenceCollectors.server").collectMentionCoverage>>["results"][number];
 type AudienceResult = Awaited<ReturnType<typeof import("@/lib/intelligenceCollectors.server").collectAudienceMetrics>>["readings"][number];
+type BingList = Awaited<ReturnType<typeof import("./bing.server").listBingProperties>>;
 
 /** Provider calls, injectable so tests (and a local Worker run) never reach the network. */
 export interface JobDeps {
@@ -41,19 +42,25 @@ export interface JobDeps {
   collectMentions(terms: MentionTerm[], options: { ownedHosts?: string[] }): Promise<{ results: CoverageResult[] }>;
   collectAudience(accounts: { id: string; platform: string; url: string }[]): Promise<{ readings: AudienceResult[] }>;
   probeSite(url: string): Promise<WpProbe>;
+  listBing(): Promise<BingList>;
+  readBing(source: BingList["properties"] extends Map<string, infer V> ? V : never, now: Date): Promise<BingHostDigest>;
 }
 
 async function defaultDeps(): Promise<JobDeps> {
-  const [feeds, collectors, wp] = await Promise.all([
+  const [feeds, collectors, wp, bing, runtime] = await Promise.all([
     import("@/lib/controlCenter.server"),
     import("@/lib/intelligenceCollectors.server"),
     import("@/lib/wpProbe.server"),
+    import("./bing.server"),
+    import("@/lib/cloudflareRuntimeEnv.server"),
   ]);
   return {
     readFeed: feeds.readSourceFeed,
     collectMentions: collectors.collectMentionCoverage,
     collectAudience: collectors.collectAudienceMetrics,
     probeSite: wp.probeSite,
+    listBing: async () => bing.listBingProperties(await runtime.readCloudflareRuntimeEnv()),
+    readBing: (property, now) => bing.readBingDigest(property.source, property.url, now),
   };
 }
 
@@ -72,7 +79,7 @@ interface Job<U> {
   intervalMs: number;
   /** Estimated subrequests per unit. */
   cost: number;
-  /** Subrequests spent once per run of this job, whatever the units (e.g. listing an account's sites). */
+  /** Subrequests spent once per run of this job, whatever the units (e.g. listing Bing sites). */
   setupCost?: number;
   id(unit: U): string;
   /** Units of a regular pass that still need work (stale ones only, where the app also collects). */
@@ -214,7 +221,25 @@ const siteHealthJob: Job<CollectConfig["sites"][number]> = {
   },
 };
 
-export const JOBS: readonly Job<any>[] = [feedsJob, mentionsJob, audienceJob, siteHealthJob];
+const bingJob: Job<string> = {
+  name: "bing", intervalMs: DAY_MS, cost: 3, setupCost: 3,
+  id: (host) => host,
+  async units(ctx) { return ctx.cfg.ownedHosts; },
+  async run(hosts, ctx) {
+    const prior = (await ctx.collected<CollectedBing>("bing")) ?? { at: "", error: null, hosts: {} };
+    const { properties, error } = await ctx.deps.listBing();
+    prior.error = error;
+    await mapLimited(hosts.filter((host) => properties.has(host)), 2, async (host) => {
+      prior.hosts[host] = await ctx.deps.readBing(properties.get(host)!, ctx.now);
+    });
+    const owned = new Set(ctx.cfg.ownedHosts);
+    for (const host of Object.keys(prior.hosts)) if (!owned.has(host)) delete prior.hosts[host];
+    prior.at = ctx.now.toISOString();
+    ctx.save("bing", prior);
+  },
+};
+
+export const JOBS: readonly Job<any>[] = [feedsJob, mentionsJob, audienceJob, siteHealthJob, bingJob];
 
 async function readPlain<T>(kv: KVLike, key: string, fallback: T): Promise<T> {
   try { return (JSON.parse((await kv.get(key)) || "null") as T) ?? fallback; } catch { return fallback; }

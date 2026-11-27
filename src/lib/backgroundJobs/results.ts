@@ -11,7 +11,7 @@ export const COLLECT_CONFIG_KEY = "collect-config:v1";
 export const JOBS_STATE_KEY = "jobs-state:v1";
 export const PAID_LEDGER_KEY = "paid-ledger:v1";
 
-export const JOB_NAMES = ["feeds", "mentions", "audience", "siteHealth"] as const;
+export const JOB_NAMES = ["feeds", "mentions", "audience", "siteHealth", "bing"] as const;
 export type JobName = (typeof JOB_NAMES)[number];
 export const collectedKey = (job: JobName) => `collected:${job}:v1`;
 
@@ -119,9 +119,31 @@ export interface CollectedSiteHealth {
   sites: Record<string, SiteHealth>;
 }
 
+export interface BingHostDigest {
+  host: string;
+  property: string;
+  checkedAt: string;
+  range: { start: string; end: string };
+  clicks: number;
+  impressions: number;
+  previousClicks: number;
+  previousImpressions: number;
+  /** Latest crawl figures, when Bing returned them. */
+  inIndex: number | null;
+  errors5xx: number | null;
+  error: string | null;
+}
+export interface CollectedBing {
+  at: string;
+  /** Why nothing could be read (no key, Bing refused); null when the account list loaded. */
+  error: string | null;
+  hosts: Record<string, BingHostDigest>;
+}
+
 export interface CollectedBundle {
   feeds?: CollectedFeeds | null;
   mentions?: CollectedMentions | null;
   audience?: CollectedAudience | null;
   siteHealth?: CollectedSiteHealth | null;
+  bing?: CollectedBing | null;
 }
