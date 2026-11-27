@@ -1,10 +1,10 @@
 /**
- * Background collection by the email Worker, so Trends, Mentions and Audience keep moving while
- * the app is closed. Worker-safe: no database, no browser APIs.
+ * Background collection by the email Worker, so Trends, Mentions, Audience and site health keep
+ * moving while the app is closed. Worker-safe: no database, no browser APIs.
  *
  * Each scheduled run spends a small subrequest budget (safe on the Workers Free plan) on whichever
- * jobs are due, the most overdue first. A job works through its units (sources, rules, profiles)
- * a few at a time and remembers where it is in `jobs-state:v1`, so a pass can span runs.
+ * jobs are due, the most overdue first. A job works through its units (sources, rules, profiles,
+ * sites) a few at a time and remembers where it is in `jobs-state:v1`, so a pass can span runs.
  * Results are sealed with the scheduler secret under `collected:<job>:v1`; the email reads them,
  * and the app merges them with the same stable ids it uses for its own collection.
  *
@@ -18,10 +18,12 @@ import { mapLimited } from "@/lib/intelligenceRunQuality";
 import type { MentionTerm } from "@/lib/intelligenceCollectors.server";
 import { openJson, sealJson, type BriefingEnv, type KVLike } from "@/lib/morningBriefing.server";
 import { beyondIndustryRetention } from "@/lib/trendRetention";
+import type { WpProbe } from "@/lib/wpProbe";
+import { needsConfirmation, nextSiteHealth } from "./siteHealth";
 import {
   COLLECT_CONFIG_KEY, JOBS_STATE_KEY, JOB_NAMES, PAID_LEDGER_KEY, collectedKey,
   type CollectConfig, type CollectedAudience, type CollectedFeeds,
-  type CollectedMentions, type JobName, type JobState, type JobsState,
+  type CollectedMentions, type CollectedSiteHealth, type JobName, type JobState, type JobsState,
 } from "./results";
 
 const HOUR_MS = 3_600_000;
@@ -38,17 +40,20 @@ export interface JobDeps {
   readFeed(url: string, feedUrl?: string): Promise<{ feedUrl: string; items: RawFeedItem[] }>;
   collectMentions(terms: MentionTerm[], options: { ownedHosts?: string[] }): Promise<{ results: CoverageResult[] }>;
   collectAudience(accounts: { id: string; platform: string; url: string }[]): Promise<{ readings: AudienceResult[] }>;
+  probeSite(url: string): Promise<WpProbe>;
 }
 
 async function defaultDeps(): Promise<JobDeps> {
-  const [feeds, collectors] = await Promise.all([
+  const [feeds, collectors, wp] = await Promise.all([
     import("@/lib/controlCenter.server"),
     import("@/lib/intelligenceCollectors.server"),
+    import("@/lib/wpProbe.server"),
   ]);
   return {
     readFeed: feeds.readSourceFeed,
     collectMentions: collectors.collectMentionCoverage,
     collectAudience: collectors.collectAudienceMetrics,
+    probeSite: wp.probeSite,
   };
 }
 
@@ -72,7 +77,7 @@ interface Job<U> {
   id(unit: U): string;
   /** Units of a regular pass that still need work (stale ones only, where the app also collects). */
   units(ctx: Ctx): Promise<U[]>;
-  /** Units due between passes (none yet; a job may re-check something sooner than its interval). */
+  /** Units due between passes (a site that failed once is probed again within the hour). */
   between?(ctx: Ctx): Promise<U[]>;
   run(units: U[], ctx: Ctx): Promise<void>;
 }
@@ -185,7 +190,31 @@ const audienceJob: Job<CollectConfig["audience"][number]> = {
   },
 };
 
-export const JOBS: readonly Job<any>[] = [feedsJob, mentionsJob, audienceJob];
+const siteHealthJob: Job<CollectConfig["sites"][number]> = {
+  name: "siteHealth", intervalMs: DAY_MS, cost: 8,
+  id: (s) => s.id,
+  async units(ctx) { return ctx.cfg.sites; },
+  async between(ctx) {
+    const prior = await ctx.collected<CollectedSiteHealth>("siteHealth");
+    return ctx.cfg.sites.filter((s) => needsConfirmation(prior?.sites[s.id], ctx.now.getTime()));
+  },
+  async run(units, ctx) {
+    const prior = (await ctx.collected<CollectedSiteHealth>("siteHealth")) ?? { at: "", sites: {} };
+    await mapLimited(units, 2, async (site) => {
+      let probe: WpProbe;
+      try { probe = await ctx.deps.probeSite(site.url); }
+      catch (e) { probe = { url: site.url, ok: false, status: null, error: message(e) } as WpProbe; }
+      prior.sites[site.id] = nextSiteHealth(site, probe, prior.sites[site.id], ctx.now);
+    });
+    // Sites removed or paused since are no longer reported.
+    const current = new Set(ctx.cfg.sites.map((s) => s.id));
+    for (const id of Object.keys(prior.sites)) if (!current.has(id)) delete prior.sites[id];
+    prior.at = ctx.now.toISOString();
+    ctx.save("siteHealth", prior);
+  },
+};
+
+export const JOBS: readonly Job<any>[] = [feedsJob, mentionsJob, audienceJob, siteHealthJob];
 
 async function readPlain<T>(kv: KVLike, key: string, fallback: T): Promise<T> {
   try { return (JSON.parse((await kv.get(key)) || "null") as T) ?? fallback; } catch { return fallback; }

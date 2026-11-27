@@ -11,7 +11,7 @@ export const COLLECT_CONFIG_KEY = "collect-config:v1";
 export const JOBS_STATE_KEY = "jobs-state:v1";
 export const PAID_LEDGER_KEY = "paid-ledger:v1";
 
-export const JOB_NAMES = ["feeds", "mentions", "audience"] as const;
+export const JOB_NAMES = ["feeds", "mentions", "audience", "siteHealth"] as const;
 export type JobName = (typeof JOB_NAMES)[number];
 export const collectedKey = (job: JobName) => `collected:${job}:v1`;
 
@@ -97,8 +97,31 @@ export interface CollectedAudience {
   readings: CollectedReading[];
 }
 
+/** One site check. "unknown" means the probe could not tell (timeout, challenge page), never "down". */
+export type SiteCheckName = "homepage" | "noindex" | "robots";
+export interface SiteCheck {
+  state: "pass" | "fail" | "unknown";
+  detail: string;
+  /** Consecutive failing probes; an alert needs two, so one blip never raises it. */
+  failures: number;
+  firstFailedAt?: string;
+}
+export interface SiteHealth {
+  websiteId: string;
+  name: string;
+  url: string;
+  host: string;
+  checkedAt: string;
+  checks: Record<SiteCheckName, SiteCheck>;
+}
+export interface CollectedSiteHealth {
+  at: string;
+  sites: Record<string, SiteHealth>;
+}
+
 export interface CollectedBundle {
   feeds?: CollectedFeeds | null;
   mentions?: CollectedMentions | null;
   audience?: CollectedAudience | null;
+  siteHealth?: CollectedSiteHealth | null;
 }

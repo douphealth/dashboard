@@ -20,7 +20,7 @@ import { trendTopUpCandidates } from "@/lib/briefingTrendsTopUp.server";
 import { MorningBriefingEmail } from "@/lib/email-templates/morning-briefing";
 import { cloudflareSmtpConnect, normalizeAppPassword, smtpSend, SmtpError, type SmtpConnect } from "@/lib/morningBriefing/smtp";
 import { buildCollectConfig } from "@/lib/backgroundJobs/config";
-import { collectedNews, mergeCollectedIntoSource } from "@/lib/backgroundJobs/briefingMerge";
+import { collectedAlerts, collectedNews, mergeCollectedIntoSource } from "@/lib/backgroundJobs/briefingMerge";
 import { COLLECT_CONFIG_KEY, JOB_NAMES, collectedKey, type CollectedBundle } from "@/lib/backgroundJobs/results";
 
 export const BRIEFING_SCOPES = [
@@ -640,7 +640,7 @@ export async function composeFromSnapshot(snap: BriefingSnapshot | null, timeZon
   // Stories the Worker read in the last 12 hours stand in for reading feeds now.
   const extraNews = collectedNews(collected, now) ?? await trendTopUpCandidates(source.feedSources ?? [], { now }).catch(() => []);
   const briefing = buildMorningBriefing(source, {
-    now, timeZone, extraNews,
+    now, timeZone, extraNews, alerts: collectedAlerts(collected, source, now),
     calendar: cal[today] ?? null,
     calendarTomorrow: cal[addDaysISO(today, 1)] ?? null,
     dataAsOf: snap?.at,

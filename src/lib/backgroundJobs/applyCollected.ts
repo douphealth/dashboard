@@ -8,8 +8,9 @@
  *   Worker already did and repeats work it did not.
  * Browser only (Dexie).
  */
-import { db, type AudienceReading } from "@/lib/db";
+import { db, type AudienceReading, type SEOIssue } from "@/lib/db";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
+import { stableBootstrapId } from "@/lib/bootstrapIdentity";
 import { audienceReadingId, localScore, persistCollectedItems, pruneIntelligenceHistory } from "@/lib/controlCenter";
 import { groupFeedSources } from "@/lib/intelligencePresentation";
 import { isTrustedAudienceReading } from "@/lib/intelligenceQuality";
@@ -18,6 +19,7 @@ import { buildNicheProfiles, compileTopics, mentionIdentityRelevance } from "@/l
 import { feedSourceEvidence } from "@/lib/trendSources";
 import { beyondIndustryRetention } from "@/lib/trendRetention";
 import { groupWatchTerms } from "@/lib/watchTermIdentity";
+import { SITE_CHECKS, confirmedFailure, siteCheckTitle } from "./siteHealth";
 import type { CollectedBundle } from "./results";
 
 import { sameProfileUrl } from "./briefingMerge";
@@ -130,12 +132,52 @@ async function applyAudience(bundle: CollectedBundle) {
   return stored;
 }
 
+/** One technical SEO issue per site and check, opened on a confirmed failure, resolved when it passes. */
+async function applySiteHealth(bundle: CollectedBundle) {
+  const health = bundle.siteHealth;
+  if (!health) return 0;
+  let changed = 0;
+  const now = new Date().toISOString();
+  for (const site of Object.values(health.sites)) {
+    const website = await db.websites.get(site.websiteId);
+    if (!website || website.status !== "active") continue;
+    for (const name of SITE_CHECKS) {
+      const check = site.checks[name];
+      if (!check) continue;
+      const id = await stableBootstrapId("site-health-v1", `${site.websiteId}|${name}`);
+      const existing = await db.seoIssues.get(id);
+      if (existing && at(existing.lastValidatedAt) >= at(site.checkedAt)) continue;
+      let next: SEOIssue | null = null;
+      if (confirmedFailure(check)) {
+        if (existing?.status === "ignored") continue;
+        const evidence = `${check.detail} Confirmed by ${check.failures} unattended checks in a row since ${check.firstFailedAt ?? site.checkedAt}.`;
+        next = existing
+          ? { ...existing, status: existing.status === "resolved" ? "open" : existing.status, evidence, lastValidatedAt: site.checkedAt, updatedAt: now }
+          : {
+            id, websiteId: site.websiteId, title: siteCheckTitle(name), category: name === "homepage" ? "other" : "indexing", severity: "critical",
+            status: "open", url: site.url, observedAt: check.firstFailedAt ?? site.checkedAt, source: "crawl", evidence,
+            validation: "Resolved automatically when a later unattended check of the site passes.",
+            lastValidatedAt: site.checkedAt, createdAt: now, updatedAt: now,
+          };
+      } else if (check.state === "pass" && existing && (existing.status === "open" || existing.status === "in-progress")) {
+        next = { ...existing, status: "resolved", evidence: `Passed on ${site.checkedAt}: ${check.detail}`, lastValidatedAt: site.checkedAt, updatedAt: now };
+      }
+      if (!next) continue;
+      await db.seoIssues.put(next);
+      markCloudRecordDirty("seoIssues", id);
+      changed++;
+    }
+  }
+  return changed;
+}
+
 export async function applyCollectedResults(bundle: CollectedBundle) {
   const stories = await applyFeeds(bundle);
   const mentions = await applyMentions(bundle);
   const readings = await applyAudience(bundle);
+  const issues = await applySiteHealth(bundle);
   if (stories || mentions) await pruneIntelligenceHistory().catch(() => undefined);
   queueCloudPush();
-  return { stories, mentions, readings };
+  return { stories, mentions, readings, issues };
 }
 

@@ -279,6 +279,8 @@ export function buildMorningBriefing(
     now: Date; timeZone: string; calendar?: BriefingCalendarEvent[] | null; calendarTomorrow?: BriefingCalendarEvent[] | null; dataAsOf?: string;
     /** Transient stories read from saved feeds at send time; never written back. */
     extraNews?: Rec[];
+    /** Unattended checks (confirmed site failures, search drops) from the email Worker; listed first. */
+    alerts?: MorningBriefing["watch"];
   },
 ): MorningBriefing {
   const local = zonedParts(opts.now, opts.timeZone);
@@ -444,7 +446,7 @@ export function buildMorningBriefing(
     .slice(0, 4)
     .map((d) => ({ title: str(d.title).slice(0, 140), severity: str(d.severity) || "medium", recommendation: str(d.recommendation).slice(0, 220) || undefined }));
 
-  const watch: MorningBriefing["watch"] = [];
+  const watch: MorningBriefing["watch"] = [...(opts.alerts ?? [])];
   for (const w of source.websites) {
     if (w.status === "down") watch.push({ label: `${str(w.name)} is down`, detail: safeUrl(w.url) || undefined, tone: "red" });
     else if (w.status === "maintenance") watch.push({ label: `${str(w.name)} in maintenance`, tone: "amber" });

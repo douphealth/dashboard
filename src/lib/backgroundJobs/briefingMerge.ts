@@ -5,12 +5,15 @@
  */
 import { canonicalWebUrl } from "@/lib/intelligenceQuality";
 import type { BriefingSource } from "@/lib/morningBriefing/model";
+import { siteHealthAlerts } from "./siteHealth";
 import type { CollectedBundle } from "./results";
 
 type Rec = Record<string, unknown>;
 const HOUR_MS = 3_600_000;
 /** Collected feeds older than this no longer stand in for reading feeds at send time. */
 export const FRESH_FEEDS_MS = 12 * HOUR_MS;
+/** Site findings older than this are not reported as current. */
+const FRESH_CHECK_MS = 48 * HOUR_MS;
 
 const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 /** Same profile URL, ignoring case and a trailing slash. */
@@ -66,4 +69,21 @@ export function collectedNews(bundle: CollectedBundle | null | undefined, now: D
     kind: "industry", status: "active", title: item.title, url: item.url, source: item.source || "", sourceUrl: item.sourceUrl,
     summary: item.summary, publishedAt: item.publishedAt, dateBasis: "published", discoveredAt: item.firstSeenAt,
   }));
+}
+
+/** Red site-health lines (confirmed failures only), listed first in the email. */
+export function collectedAlerts(bundle: CollectedBundle | null | undefined, source: Pick<BriefingSource, "websites">, now: Date) {
+  const lines: { label: string; detail?: string; tone: "red" | "amber" | "blue" }[] = [];
+  const health = bundle?.siteHealth;
+  if (health) {
+    const active = new Set(source.websites.filter((w) => w.status === "active").map((w) => str(w.id)));
+    const sites = siteHealthAlerts(Object.values(health.sites)
+      // A site paused or archived since, or a stale check, is not a current alert.
+      .filter((site) => (!active.size || active.has(site.websiteId)) && fresh(site.checkedAt, now, FRESH_CHECK_MS)));
+    // Every confirmed failure counts, but the email keeps room for the rest of the day.
+    lines.push(...(sites.length > 3
+      ? [...sites.slice(0, 2), { label: `${sites.length - 2} more confirmed site problems`, detail: sites.slice(2).map((l) => l.label).join(" · ").slice(0, 200), tone: "red" as const }]
+      : sites));
+  }
+  return lines;
 }

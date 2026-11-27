@@ -51,6 +51,7 @@ function deps(calls: Record<string, number> = {}): JobDeps {
       })) };
     },
     collectAudience: async (accounts) => { count("audience"); return { readings: accounts.map(() => ({ ...trusted(NOW.toISOString(), 1100), action: "", errorCode: undefined })) }; },
+    probeSite: async () => { count("probe"); throw new Error("not in this test"); },
   };
 }
 
