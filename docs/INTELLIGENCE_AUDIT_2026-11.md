@@ -82,7 +82,7 @@ This records what the 26 November 2026 audit found, what was fixed, what only th
 3. **Cloudflare Access coverage.** Every hostname that serves the app, including `*.pages.dev` preview aliases, must be behind Access, or `MC_OWNER_PASSCODE` must be set. Intelligence refreshes refuse to run without one of them. This includes local development and Lovable previews.
 4. **Brand anchors.** Add one or two identifying words to the watch rules of brands written as separate words, for example "Plantastic Haven" with the anchor "houseplant". Their mentions then count as verified instead of unverified search hits.
 5. **Paid lookups.** DataForSEO mention lookups run only where `MC_ALLOW_PAID_INTELLIGENCE` is set. Keep it off unless you want paid coverage.
-6. **Deploy the morning-email Worker.** GitHub has never deployed it: its only run, on 14 November, skipped because the repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are not set. The email changes above (Audience line, honest "Worth reading", muted and own-site mentions hidden) reach your inbox only after the Worker is redeployed. Either add those two secrets, and the next push to `main` deploys it, or run `npx wrangler@4 deploy --config workers/morning-briefing-cron/wrangler.toml` once. The deploy job now installs from `bun.lock`, because `package-lock.json` is out of sync and `npm ci` would fail.
+6. **Deploy the morning-email Worker.** GitHub has never deployed it: its only run, on 14 November, skipped because the repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are not set. The email changes above (Audience line, honest "Worth reading", muted and own-site mentions hidden) reach your inbox only after the Worker is redeployed. Either add those two secrets, and the next push to `main` deploys it, or run `npx --yes wrangler@4.168.0 deploy --config workers/morning-briefing-cron/wrangler.toml` once from the repository root (the exact version the workflow uses; every pull request now bundles the Worker the same way). The deploy job now installs from `bun.lock`, because `package-lock.json` is out of sync and `npm ci` would fail.
 
 ## What to build next (ranked by leverage)
 
@@ -105,6 +105,7 @@ This records what the 26 November 2026 audit found, what was fixed, what only th
 - After you change a profile URL, the cut-off between the old and new account uses this device's clock. A clock running fast can hide the new account's first reading until the next refresh.
 - A failed Social performance refresh clears the figures shown before it, rather than keeping them labelled as stale.
 - The stricter niche rule can miss a few real matches written in reverse order (for example "shoes for running" for the niche "running shoes").
+- Without a Google sign-in, a device that has finished a cloud sync can still refresh the email's tasks and collected data (owner passcode or Cloudflare Access), but not its calendar; a browser that never finished one sends nothing: the email keeps the 14 days last read with Google, then says "Calendar not refreshed since …". Reading calendars through their private iCal address, which would need no sign-in, was not built.
 - Fresher web-search coverage for Mentions (DataForSEO Content Analysis and a time-window parameter) waits until those request shapes are confirmed in DataForSEO's documentation.
 
 ## Rollback

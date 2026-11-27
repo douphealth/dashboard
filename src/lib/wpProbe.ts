@@ -21,7 +21,8 @@ export type WpProbe = {
   ogTitle: string | null;
   ogImage: string | null;
   noindex: boolean;
-  robots: { found: boolean; blocksAll: boolean | null; sitemapLinks: number } | null;
+  /** `status`: robots.txt's HTTP status, or null when it could not be fetched (absent on older probes). */
+  robots: { found: boolean; blocksAll: boolean | null; sitemapLinks: number; status?: number | null } | null;
   sitemapUrl: string | null;
   error: string | null;
   checkedAt: string;

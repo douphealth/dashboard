@@ -33,6 +33,9 @@ describe("production hardening gates", () => {
         expect(text, file).not.toMatch(/MAILFLARE_|RESEND_API_KEY|api\.resend\.com/);
       }
     }
+    for (const workflow of readdirSync(join(root, ".github/workflows")))
+      expect(read(`.github/workflows/${workflow}`), workflow).not.toMatch(/api\/public\/digest|MISSION_CONTROL_DIGEST_CRON_SECRET/);
+    expect(read("src/lib/email-templates/registry.ts")).toContain('"morning-briefing"');
   });
 
   it("account sync is restricted to Google's private app storage", () => {

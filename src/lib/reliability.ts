@@ -4,7 +4,10 @@
 
 import { db, type SyncHealth, type SyncSourceId } from "@/lib/db";
 
-export const SYNC_SOURCES: { id: SyncSourceId; label: string; hint: string }[] = [
+/** Health rows written by background work outside the stored SyncSourceId list. */
+export type BackgroundHealthId = "mentions" | "briefing-snapshot" | "email-sender";
+
+export const SYNC_SOURCES: { id: SyncSourceId | BackgroundHealthId; label: string; hint: string }[] = [
   { id: "google-calendar", label: "Google Calendar", hint: "Tasks pushed as calendar events" },
   { id: "wordpress", label: "WordPress sites", hint: "Core, plugin and update status" },
   { id: "gsc", label: "Search Console", hint: "Clicks, impressions, indexing" },
@@ -12,6 +15,9 @@ export const SYNC_SOURCES: { id: SyncSourceId; label: string; hint: string }[] =
   { id: "bing", label: "Bing / Microsoft", hint: "Bing Webmaster data" },
   { id: "feeds", label: "Industry feeds", hint: "News and mention collection" },
   { id: "audience", label: "Audience metrics", hint: "Public follower readings" },
+  { id: "mentions", label: "Mentions", hint: "Watch-rule mention checks" },
+  { id: "briefing-snapshot", label: "Email snapshot", hint: "The copy of your data the morning email is built from" },
+  { id: "email-sender", label: "Morning email", hint: "The scheduled sender (Cloudflare Worker)" },
 ];
 
 const STALE_HOURS = 26;

@@ -12,35 +12,76 @@ on:
       - "package-lock.json"
       - "tsconfig.json"
       - ".github/workflows/morning-briefing-worker.yml"
+  # Every pull request that could change the Worker proves it still bundles. Same paths as above.
+  pull_request:
+    paths:
+      - "workers/morning-briefing-cron/**"
+      - "src/**"
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig.json"
+      - ".github/workflows/morning-briefing-worker.yml"
   workflow_dispatch:
 permissions:
   contents: read
-# Pushes in quick succession deploy one after another; the newest commit always deploys last.
-concurrency:
-  group: morning-briefing-worker
-  cancel-in-progress: false
 jobs:
-  deploy:
+  # Bundles the Worker exactly as a deploy would, from the repository root. Needs no secrets.
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Install from bun.lock like every other workflow; package-lock.json is not kept in sync.
+      - uses: oven-sh/setup-bun@v2
+      - name: Install
+        run: bun install --frozen-lockfile
+      - name: Bundle the Worker (dry run)
+        run: npx --yes wrangler@4.168.0 deploy --dry-run --outdir /tmp/mc-worker --config workers/morning-briefing-cron/wrangler.toml
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Pushes in quick succession deploy one after another; the newest commit always deploys last.
+    concurrency:
+      group: morning-briefing-worker
+      cancel-in-progress: false
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      # Optional: the same value as the Pages project's DIGEST_CRON_SECRET, synced after each deploy.
+      DIGEST_CRON_SECRET: ${{ secrets.DIGEST_CRON_SECRET }}
     steps:
       - uses: actions/checkout@v4
-      - name: Skip when Cloudflare deploy secrets are not set
+      # The app also shows "the email sender has never checked in" until the Worker runs.
+      - name: Report that the Worker was not deployed (deploy secrets missing)
         if: env.CLOUDFLARE_API_TOKEN == '' || env.CLOUDFLARE_ACCOUNT_ID == ''
-        run: echo "::notice::Add CLOUDFLARE_API_TOKEN (Workers Scripts Edit + Workers KV Storage Edit) and CLOUDFLARE_ACCOUNT_ID repo secrets to deploy automatically."
+        run: |
+          echo "::warning title=Morning email sender not deployed::Add the CLOUDFLARE_API_TOKEN (Workers Scripts Edit + Workers KV Storage Edit) and CLOUDFLARE_ACCOUNT_ID repository secrets. Until then email changes on main never reach the Worker."
+          {
+            echo "### Morning email sender was not deployed"
+            echo ""
+            echo "The repository secrets \`CLOUDFLARE_API_TOKEN\` (Workers Scripts Edit + Workers KV Storage Edit) and \`CLOUDFLARE_ACCOUNT_ID\` are not set, so this commit did not reach the email Worker."
+            echo "Add them and re-run this workflow, or deploy once by hand from the repository root:"
+            echo ""
+            echo "\`npx --yes wrangler@4.168.0 deploy --config workers/morning-briefing-cron/wrangler.toml\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-node@v4
         if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
         with:
           node-version: 22
-      # Install from bun.lock like every other workflow; package-lock.json is not kept in sync.
       - uses: oven-sh/setup-bun@v2
         if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
       - name: Install
         if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
         run: bun install --frozen-lockfile
+      # BUILD_SHA lets the app show which commit the sender runs (in its heartbeat).
       - name: Deploy
         if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
-        run: npx --yes wrangler@4 deploy --config workers/morning-briefing-cron/wrangler.toml
+        run: npx --yes wrangler@4.168.0 deploy --config workers/morning-briefing-cron/wrangler.toml --var "BUILD_SHA:${GITHUB_SHA}"
+      - name: Sync the scheduler secret
+        if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != '' && env.DIGEST_CRON_SECRET != ''
+        run: printf '%s' "$DIGEST_CRON_SECRET" | npx --yes wrangler@4.168.0 secret put DIGEST_CRON_SECRET --config workers/morning-briefing-cron/wrangler.toml

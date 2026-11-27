@@ -24,7 +24,7 @@ const BLUE = "#1d5fd1";
 const BLUE_SOFT = "#eaf1fe";
 
 const PRIORITY_DOT: Record<string, string> = { critical: "#e0342a", high: "#f07c1a", medium: "#2e90fa", low: "#12b886" };
-const link = (section: string) => `${BRIEFING_APP_URL}/?section=${section}`;
+const link = (section: string) => `${BRIEFING_APP_URL}/?section=${encodeURIComponent(section)}`;
 
 const SectionTitle = ({ icon, title, action, href }: { icon: string; title: string; action?: string; href?: string }) => (
   <Row style={{ marginBottom: "10px" }}>
@@ -87,7 +87,12 @@ const Stat = ({ value, label, tone }: { value: string | number; label: string; t
 
 const SHAPE_COLOR = { busy: "#3b82f6", free: "#1f2b45", focus: "#10b981", past: "#141c2e" } as const;
 
-const DayShape = ({ b }: { b: MorningBriefing }) => (
+const DayShape = ({ b }: { b: MorningBriefing }) => !b.calendarConnected ? (
+  <Section style={{ marginTop: "18px" }}>
+    <Text style={{ ...eyebrow, color: "#9fb0c8", letterSpacing: "1.2px" }}>YOUR DAY AT A GLANCE</Text>
+    <Text style={{ margin: "6px 0 0", fontSize: "12px", lineHeight: "18px", color: "#9fb0c8" }}>Calendar not available, so free time is unknown.</Text>
+  </Section>
+) : (
   <Section style={{ marginTop: "18px" }}>
     <Text style={{ ...eyebrow, color: "#9fb0c8", letterSpacing: "1.2px" }}>YOUR DAY AT A GLANCE · 08:00–20:00</Text>
     <table width="100%" cellPadding={0} cellSpacing={0} role="presentation" style={{ marginTop: "8px", tableLayout: "fixed" }}>
@@ -133,6 +138,15 @@ export const MorningBriefingEmail = ({ briefing: b }: { briefing: MorningBriefin
       <Preview>{b.headline}</Preview>
       <Body style={main}>
         <Container style={container}>
+          {/* ─── Data warning: first, so a missing or old copy never reads as a clear day ─── */}
+          {b.dataNotice ? (
+            <Section style={{ ...card, backgroundColor: b.dataNotice.tone === "red" ? RED_SOFT : AMBER_SOFT, borderColor: b.dataNotice.tone === "red" ? RED : AMBER }}>
+              <Text style={{ ...sectionTitle, color: b.dataNotice.tone === "red" ? RED : AMBER }}><span style={{ marginRight: "8px" }}>⚠️</span>{b.dataNotice.title}</Text>
+              <Text style={{ ...emptyText, marginTop: "6px" }}>{b.dataNotice.text}</Text>
+              <Text style={{ ...emptyText, marginTop: "8px" }}><Link href={link("now")} style={sectionLink}>Open Mission Control →</Link></Text>
+            </Section>
+          ) : null}
+
           {/* ─── Hero ─── */}
           <Section style={hero}>
             <Text style={eyebrow}>MISSION CONTROL · MORNING BRIEFING</Text>
@@ -215,8 +229,9 @@ export const MorningBriefingEmail = ({ briefing: b }: { briefing: MorningBriefin
               </table>
             ))}
             {agendaEmpty ? (
-              <Text style={emptyText}>{b.calendarConnected ? "No meetings or time blocks today — the whole day is yours." : "Calendar wasn't readable this morning; tasks and reminders are still listed below."}</Text>
+              <Text style={emptyText}>{b.calendarConnected ? "No meetings or time blocks today — the whole day is yours." : b.calendarNote || "Calendar wasn't readable this morning; tasks and reminders are still listed below."}</Text>
             ) : null}
+            {!agendaEmpty && b.calendarNote ? <Text style={{ ...taskMeta, marginTop: "8px" }}>{b.calendarNote}</Text> : null}
             {b.focusWindow ? (
               <Section style={focusBox}>
                 <Text style={{ ...taskTitle, color: INK }}>⚡ Best focus window: {b.focusWindow.start}–{b.focusWindow.end}</Text>
@@ -332,7 +347,7 @@ export const MorningBriefingEmail = ({ briefing: b }: { briefing: MorningBriefin
           {/* ─── Decide & watch ─── */}
           {b.inboxCount || b.decisions.length || b.watch.length ? (
             <Card>
-              <SectionTitle icon="🧭" title="Needs your attention" action="Review" href={link("review")} />
+              <SectionTitle icon="🧭" title="Needs your attention" action="Findings" href={link("decisions")} />
               {b.inboxCount ? (
                 <Section style={{ ...noticeBox, backgroundColor: BLUE_SOFT }}>
                   <Text style={{ ...taskTitle, color: BLUE }}>📥 {b.inboxCount} capture{b.inboxCount === 1 ? "" : "s"} waiting in your Inbox</Text>
@@ -341,16 +356,21 @@ export const MorningBriefingEmail = ({ briefing: b }: { briefing: MorningBriefin
               ) : null}
               {b.decisions.map((d, i) => (
                 <Section key={`d-${i}`} style={{ ...noticeBox, backgroundColor: d.severity === "critical" || d.severity === "high" ? RED_SOFT : SOFT }}>
-                  <Text style={taskTitle}>Decide: {d.title}</Text>
+                  <Text style={taskTitle}><Link href={link("decisions")} style={{ color: INK, textDecoration: "none" }}>Decide: {d.title} →</Link></Text>
                   {d.recommendation ? <Text style={taskMeta}>Suggested: {d.recommendation}</Text> : null}
                 </Section>
               ))}
-              {b.watch.map((w, i) => (
-                <Section key={`w-${i}`} style={{ ...noticeBox, backgroundColor: w.tone === "red" ? RED_SOFT : w.tone === "amber" ? AMBER_SOFT : BLUE_SOFT }}>
-                  <Text style={{ ...taskTitle, color: w.tone === "red" ? RED : w.tone === "amber" ? AMBER : BLUE }}>{w.label}</Text>
-                  {w.detail ? <Text style={taskMeta}>{w.detail}</Text> : null}
-                </Section>
-              ))}
+              {b.watch.map((w, i) => {
+                const color = w.tone === "red" ? RED : w.tone === "amber" ? AMBER : BLUE;
+                return (
+                  <Section key={`w-${i}`} style={{ ...noticeBox, backgroundColor: w.tone === "red" ? RED_SOFT : w.tone === "amber" ? AMBER_SOFT : BLUE_SOFT }}>
+                    <Text style={{ ...taskTitle, color }}>
+                      {w.section ? <Link href={link(w.section)} style={{ color, textDecoration: "none" }}>{w.label} →</Link> : w.label}
+                    </Text>
+                    {w.detail ? <Text style={taskMeta}>{w.detail}</Text> : null}
+                  </Section>
+                );
+              })}
             </Card>
           ) : null}
 

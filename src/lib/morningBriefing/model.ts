@@ -115,7 +115,8 @@ export interface MorningBriefing {
   reminders: { time: string; title: string; late: boolean }[];
   habits: { name: string; icon: string; streak: number; atRisk: boolean }[];
   decisions: { title: string; severity: string; recommendation?: string }[];
-  watch: { label: string; detail?: string; tone: "red" | "amber" | "blue" }[];
+  /** `section` is the app page the line opens (?section=…). */
+  watch: { label: string; detail?: string; tone: "red" | "amber" | "blue"; section?: string }[];
   news: { title: string; source: string; url: string }[];
   momentum: { doneYesterday: number; doneWeek: number; donePrevWeek: number; yesterdayTitles: string[] };
   calendarConnected: boolean;
@@ -131,7 +132,30 @@ export interface MorningBriefing {
   tomorrowEvents: string[];
   /** When the data in this email was last saved, e.g. "Fri 13 Nov, 18:40". */
   dataAsOfLabel?: string;
+  /** Set when the data copy could not be read: the email then has no tasks and no calendar. */
+  dataProblem?: BriefingDataProblem;
+  /** Shown first (banner and first plain-text line) when the data is missing, unreadable or old. */
+  dataNotice?: { tone: "red" | "amber"; title: string; text: string };
+  /** Day the data copy is from, when it is more than 30 hours old ("Wed 18 Nov"). */
+  staleDataFrom?: string;
+  /** Why the calendar is missing or may be out of date (replaces the generic line). */
+  calendarNote?: string;
 }
+
+export type BriefingDataProblem = "missing" | "unreadable" | "not_configured";
+/** One collector health row the refreshing device sent with the data copy (sanitized, no secrets). */
+export interface BriefingHealthRow {
+  id: string;
+  label: string;
+  status: string;
+  lastSuccessAt?: string;
+  error?: string;
+}
+/** A data copy older than this is called out at the top of the email and in its subject. */
+export const STALE_DATA_HOURS = 30;
+/** Collectors that run by themselves; only these are reported when they stop updating. */
+export const BACKGROUND_HEALTH_SOURCES = ["feeds", "mentions", "audience"] as const;
+const HEALTH_STALE_MS = 26 * 3_600_000;
 
 // ─── Time-zone helpers ───────────────────────────────────────────────────────
 
@@ -215,10 +239,13 @@ export function briefingDue(
 
 // ─── Backup → source ─────────────────────────────────────────────────────────
 
-const TABLES: (keyof BriefingSource)[] = [
+/** The only tables the email reads. The server's data copy keeps nothing else (no notes, credentials or settings). */
+export const BRIEFING_TABLES = [
   "tasks", "payments", "reminders", "habits", "decisions", "validations", "websites", "seoIssues", "streamItems", "feedSources", "watchTerms",
   "audienceAccounts", "audienceReadings",
-];
+] as const satisfies readonly (keyof BriefingSource)[];
+export type BriefingTable = (typeof BRIEFING_TABLES)[number];
+const TABLES: readonly (keyof BriefingSource)[] = BRIEFING_TABLES;
 
 /** Turn merged Drive backup records (`table::id` → record) into briefing rows. */
 export function sourceFromBackupRecords(
@@ -297,6 +324,15 @@ export function buildMorningBriefing(
     now: Date; timeZone: string; calendar?: BriefingCalendarEvent[] | null; calendarTomorrow?: BriefingCalendarEvent[] | null; dataAsOf?: string;
     /** Transient stories read from saved feeds at send time; never written back. */
     extraNews?: Rec[];
+    /** Unattended checks (confirmed site failures, search drops) from the email Worker; listed first. */
+    alerts?: MorningBriefing["watch"];
+    /** The data copy could not be read: say so instead of announcing a clear day. */
+    dataProblem?: BriefingDataProblem | null;
+    /** Collector health the refreshing device sent with the data copy, and when it sent it. */
+    health?: BriefingHealthRow[];
+    healthAt?: string;
+    /** Why the calendar is missing or old; replaces the generic "wasn't readable" line. */
+    calendarNote?: string;
   },
 ): MorningBriefing {
   const local = zonedParts(opts.now, opts.timeZone);
@@ -406,6 +442,8 @@ export function buildMorningBriefing(
   // Longest free stretch between 08:00 and 20:00 (after "now" if later).
   let focusWindow: MorningBriefing["focusWindow"];
   const nowMin = local.hour * 60 + local.minute;
+  // Free time is only known with a calendar; without one, no focus window or capacity is claimed.
+  const calendarKnown = Array.isArray(opts.calendar);
   const busy = agenda.filter((a) => a.kind !== "reminder").map((a) => {
     const s = toMin(a.start); const e = a.end ? toMin(a.end) : s + 30;
     return [s, Math.max(e, s + 15)] as const;
@@ -419,7 +457,7 @@ export function buildMorningBriefing(
       if (cursor >= dayEnd) break;
     }
     if (cursor < dayEnd && (!best || dayEnd - cursor > best[1] - best[0])) best = [cursor, dayEnd];
-    if (best && best[1] - best[0] >= 45) {
+    if (calendarKnown && best && best[1] - best[0] >= 45) {
       const start = Math.ceil(best[0] / 15) * 15;
       if (best[1] - start >= 45) focusWindow = { start: fromMin(start), end: fromMin(best[1]), minutes: best[1] - start };
     }
@@ -466,26 +504,36 @@ export function buildMorningBriefing(
     const held = newestByIdentity.get(identity);
     if (!held || str(d.updatedAt) > str(held.updatedAt)) newestByIdentity.set(identity, d);
   }
+  // Copies without a group key also collapse by title.
+  const seenFindings = new Set<string>();
   const decisions = [...newestByIdentity.values()]
     .sort((a, b) => (SEVERITY_RANK[str(a.severity)] ?? 9) - (SEVERITY_RANK[str(b.severity)] ?? 9))
+    .filter((d) => {
+      const key = str(d.groupKey) || str(d.title).toLowerCase();
+      if (seenFindings.has(key)) return false;
+      seenFindings.add(key);
+      return true;
+    })
     .slice(0, 4)
     .map((d) => ({ title: str(d.title).slice(0, 140), severity: str(d.severity) || "medium", recommendation: str(d.recommendation).slice(0, 220) || undefined }));
 
-  const watch: MorningBriefing["watch"] = [];
+  const watch: MorningBriefing["watch"] = [...(opts.alerts ?? [])];
+  const ops = opsHealthLine(opts.health ?? [], opts.healthAt, tz);
+  if (ops) watch.push(ops);
   for (const w of source.websites) {
-    if (w.status === "down") watch.push({ label: `${str(w.name)} is down`, detail: safeUrl(w.url) || undefined, tone: "red" });
-    else if (w.status === "maintenance") watch.push({ label: `${str(w.name)} in maintenance`, tone: "amber" });
+    if (w.status === "down") watch.push({ label: `${str(w.name)} is down`, detail: safeUrl(w.url) || undefined, tone: "red", section: "websites" });
+    else if (w.status === "maintenance") watch.push({ label: `${str(w.name)} in maintenance`, tone: "amber", section: "websites" });
   }
   const seriousSeo = source.seoIssues.filter((i) =>
     ["critical", "high"].includes(str(i.severity)) && !["resolved", "fixed", "ignored", "closed", "done", "wont-fix"].includes(str(i.status)));
   if (seriousSeo.length) watch.push({ label: `${seriousSeo.length} serious SEO issue${seriousSeo.length === 1 ? "" : "s"} open`,
-    detail: seriousSeo.slice(0, 2).map((i) => str(i.title)).join(" · ").slice(0, 200), tone: "amber" });
+    detail: seriousSeo.slice(0, 2).map((i) => str(i.title)).join(" · ").slice(0, 200), tone: "amber", section: "seo" });
   const validationsDue = source.validations.filter((v) => failedCheckListed(v, source.validations, today) ||
     (isoDay(v.reviewAt) && isoDay(v.reviewAt) <= today && !["passed", "failed"].includes(str(v.status))));
   if (validationsDue.length) watch.push({ label: `${validationsDue.length} change${validationsDue.length === 1 ? "" : "s"} to verify`,
     detail: validationsDue.slice(0, 2).map((v) => str(v.title)).join(" · ").slice(0, 200), tone: "blue" });
   if (blocked.length) watch.push({ label: `${blocked.length} task${blocked.length === 1 ? "" : "s"} blocked`,
-    detail: blocked.slice(0, 2).map((t) => str(t.title)).join(" · ").slice(0, 200), tone: "amber" });
+    detail: blocked.slice(0, 2).map((t) => str(t.title)).join(" · ").slice(0, 200), tone: "amber", section: "tasks" });
 
   // Worth reading: only stories the owner has not archived or dismissed, fresh
   // by publication (or discovery when undated), and relevant to tracked topics,
@@ -545,6 +593,7 @@ export function buildMorningBriefing(
     label: `${mentionKeys.size} new verified mention${mentionKeys.size === 1 ? "" : "s"}`,
     detail: [...new Set(newMentions.map((n) => str(n.matchedTerm)).filter(Boolean))].slice(0, 3).join(" · ").slice(0, 200) || undefined,
     tone: "blue",
+    section: "mentions",
   });
 
   const audience = audienceWeek(source.audienceAccounts || [], source.audienceReadings || [], nowMs);
@@ -578,6 +627,7 @@ export function buildMorningBriefing(
   let freeMinutes = 0, bookedMinutes = 0;
   for (let m = DAY_START; m < DAY_END; m += 30) {
     if (m + 30 <= nowMin) { dayShape.push("past"); continue; }
+    if (!calendarKnown) { dayShape.push("free"); continue; }
     if (isBusy(m)) { dayShape.push("busy"); bookedMinutes += 30; continue; }
     freeMinutes += 30;
     dayShape.push(focusRange && m >= focusRange[0] && m + 30 <= focusRange[1] ? "focus" : "free");
@@ -587,7 +637,7 @@ export function buildMorningBriefing(
     .filter((t) => !blockedMin.has(str(t.id) || str(t.title)))
     .reduce((s, t) => s + (num(t.estimateMin) || 0), 0);
   const usable = Math.round(freeMinutes * 0.75); // leave room for breaks, email and the unexpected
-  const verdict: MorningBriefing["capacity"]["verdict"] = !plannedMinutes ? "unknown" : plannedMinutes <= usable * 0.8 ? "fits" : plannedMinutes <= usable ? "tight" : "over";
+  const verdict: MorningBriefing["capacity"]["verdict"] = !plannedMinutes || !calendarKnown ? "unknown" : plannedMinutes <= usable * 0.8 ? "fits" : plannedMinutes <= usable ? "tight" : "over";
   const overBy = Math.max(0, plannedMinutes - usable);
   const deferSuggestions = verdict === "over"
     ? [...plannedRaw, ...dueTodayRaw].filter((t) => !["critical", "high"].includes(str(t.priority)) && t.important !== true)
@@ -607,11 +657,24 @@ export function buildMorningBriefing(
     .slice(0, 4).map((e) => `${e.allDay || !e.start ? "All day" : e.start} · ${e.title}`);
 
   let dataAsOfLabel: string | undefined;
+  let staleDataFrom: string | undefined;
+  let dataNotice: MorningBriefing["dataNotice"];
   const asOf = opts.dataAsOf ? Date.parse(opts.dataAsOf) : NaN;
   if (Number.isFinite(asOf)) {
     const p = zonedParts(new Date(asOf), tz);
     dataAsOfLabel = `${shortDate(p.date)}, ${fromMin(p.hour * 60 + p.minute)}`;
+    const ageHours = (nowMs - asOf) / 3_600_000;
+    if (!opts.dataProblem && ageHours > STALE_DATA_HOURS) {
+      const days = Math.max(1, Math.round(ageHours / 24));
+      staleDataFrom = shortDate(p.date);
+      dataNotice = {
+        tone: "amber",
+        title: `Built from data ${days} day${days === 1 ? "" : "s"} old`,
+        text: `Built from data ${days} day${days === 1 ? "" : "s"} old (${dataAsOfLabel}): anything done or added since is missing. Open Mission Control to refresh it.`,
+      };
+    }
   }
+  if (opts.dataProblem) dataNotice = { tone: "red", title: "Your data is missing from this email", text: DATA_PROBLEM_TEXT[opts.dataProblem] };
   const billsDue = bills.filter((b) => b.direction === "pay" && (b.late || b.dueDate === today || b.dueDate === tomorrow)).length;
 
   const greeting = local.hour < 12 ? "Good morning" : local.hour < 18 ? "Good afternoon" : "Good evening";
@@ -622,7 +685,8 @@ export function buildMorningBriefing(
   if (billsDue) parts.push(`${billsDue} bill${billsDue === 1 ? "" : "s"} due`);
   const first = startHere[0]?.title;
   let headline: string;
-  if (!parts.length && !first) headline = "A clear runway today — nothing is due and nothing is late. Protect the time for deep work.";
+  if (opts.dataProblem) headline = DATA_PROBLEM_HEADLINE[opts.dataProblem];
+  else if (!parts.length && !first) headline = "A clear runway today — nothing is due and nothing is late. Protect the time for deep work.";
   else if (!parts.length) headline = `Nothing is due or late today. Best use of the morning: “${first}”.`;
   else {
     const list = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0]!;
@@ -666,6 +730,59 @@ export function buildMorningBriefing(
     deferSuggestions,
     tomorrowEvents,
     dataAsOfLabel,
+    dataProblem: opts.dataProblem || undefined,
+    dataNotice,
+    staleDataFrom,
+    calendarNote: opts.calendarNote,
+  };
+}
+
+const DATA_PROBLEM_HEADLINE: Record<BriefingDataProblem, string> = {
+  missing: "Your tasks and calendar are missing: no copy of your data has reached the email yet.",
+  unreadable: "Your tasks and calendar are missing: the copy of your data could not be read.",
+  not_configured: "Your tasks and calendar are missing: the email sender cannot open your data.",
+};
+const DATA_PROBLEM_TEXT: Record<BriefingDataProblem, string> = {
+  missing:
+    "No copy of your Mission Control data has reached the email yet, so tasks and calendar are missing. Open Mission Control once to send one.",
+  unreadable:
+    "Mission Control could not read your data copy (the server key changed), so tasks and calendar are missing. Open the app once to refresh it.",
+  not_configured:
+    "The email sender has no key to open your data copy, so tasks and calendar are missing. Give it the same DIGEST_CRON_SECRET as the site.",
+};
+
+/**
+ * One line for collectors that are failing, or background collectors that had stopped updating
+ * when the data was copied. Page-driven sources only count when they fail, never for age.
+ */
+export function opsHealthLine(rows: readonly BriefingHealthRow[], healthAt: string | undefined, timeZone: string): MorningBriefing["watch"][number] | null {
+  const at = Date.parse(healthAt || "");
+  const day = (iso?: string) => {
+    const t = Date.parse(iso || "");
+    return Number.isFinite(t) ? shortDate(zonedParts(new Date(t), timeZone).date) : "";
+  };
+  const failing: string[] = [];
+  const stopped: string[] = [];
+  const errors: string[] = [];
+  for (const row of rows) {
+    const label = str(row.label).slice(0, 60) || str(row.id).slice(0, 60);
+    if (!label) continue;
+    const last = day(row.lastSuccessAt);
+    if (row.status === "error") {
+      failing.push(`${label} failing${last ? ` (last worked ${last})` : ""}`);
+      if (str(row.error)) errors.push(str(row.error).slice(0, 120));
+    } else if ((BACKGROUND_HEALTH_SOURCES as readonly string[]).includes(row.id) && row.status === "ok" && Number.isFinite(at)) {
+      const t = Date.parse(row.lastSuccessAt || "");
+      if (Number.isFinite(t) && at - t > HEALTH_STALE_MS) stopped.push(`${label} not updated since ${last}`);
+    }
+  }
+  const items = [...failing, ...stopped];
+  if (!items.length) return null;
+  return {
+    label: `Needs attention: ${items.slice(0, 3).join(" · ")}${items.length > 3 ? ` · ${items.length - 3} more` : ""}`.slice(0, 220),
+    detail: errors.slice(0, 2).join(" · ").slice(0, 200) || undefined,
+    tone: failing.length ? "red" : "amber",
+    section: "settings",
   };
 }
 
@@ -724,6 +841,8 @@ export function audienceWeek(accounts: Rec[], readings: Rec[], nowMs: number) {
 }
 
 export function briefingSubject(b: MorningBriefing): string {
+  // Never "clear day" when the data could not be read: the owner would trust an empty list.
+  if (b.dataProblem) return `⚠️ ${b.shortDateLabel} — data unavailable`;
   const bits: string[] = [];
   if (b.stats.overdue) bits.push(`${b.stats.overdue} overdue`);
   if (b.stats.dueToday) bits.push(`${b.stats.dueToday} due`);
@@ -731,14 +850,15 @@ export function briefingSubject(b: MorningBriefing): string {
   if (b.stats.bills) bits.push(`${b.stats.bills} bill${b.stats.bills === 1 ? "" : "s"}`);
   const first = b.startHere[0]?.title;
   const lead = first && first.length <= 48 ? ` · start with ${first}` : "";
-  return `☀️ ${b.shortDateLabel} — ${bits.length ? bits.join(" · ") : "clear day"}${lead}`;
+  return `☀️ ${b.shortDateLabel} — ${bits.length ? bits.join(" · ") : "clear day"}${lead}${b.staleDataFrom ? ` (data from ${b.staleDataFrom})` : ""}`;
 }
 
 export function briefingPlainText(b: MorningBriefing): string {
-  const L: string[] = [`${b.greeting} — ${b.dateLabel}`, b.headline, ""];
+  const L: string[] = [...(b.dataNotice ? [`⚠️ ${b.dataNotice.text}`, ""] : []), `${b.greeting} — ${b.dateLabel}`, b.headline, ""];
   const list = (title: string, rows: string[]) => { if (rows.length) L.push(title.toUpperCase(), ...rows.map((r) => `• ${r}`), ""); };
   list("Start here", b.startHere.map((t, i) => `${i + 1}. ${t.title}${t.reason ? ` (${t.reason})` : ""}`));
   list("Schedule", [...b.allDayEvents.map((e) => `All day · ${e}`), ...b.agenda.map((a) => `${a.start}${a.end ? `–${a.end}` : ""} · ${a.title}`)]);
+  if (b.calendarNote && !b.dataProblem) L.push(b.calendarNote, "");
   if (b.focusWindow) L.push(`Best focus window: ${b.focusWindow.start}–${b.focusWindow.end} (${formatMinutes(b.focusWindow.minutes)})`, "");
   if (b.capacity.verdict !== "unknown") L.push(capacityLine(b), "");
   list("Move to another day", b.deferSuggestions);
@@ -751,7 +871,7 @@ export function briefingPlainText(b: MorningBriefing): string {
   list("Habits", b.habits.map((h) => `${h.name} · ${h.streak}-day streak${h.atRisk ? " (restart today)" : ""}`));
   list("Tomorrow", [...b.tomorrowEvents, ...b.tomorrow.map((t) => t.title)]);
   list("This week", b.week.map((t) => `${t.title} — ${t.dueLabel}`));
-  list("Decisions waiting", b.decisions.map((d) => d.title));
+  list("Findings waiting", b.decisions.map((d) => d.title));
   list("Watch", b.watch.map((w) => w.label));
   list("Worth reading", b.news.map((n) => `${n.title} — ${n.url}`));
   L.push(`Done yesterday: ${b.momentum.doneYesterday} · last 7 days: ${b.momentum.doneWeek}`, "", `Open Mission Control: ${BRIEFING_APP_URL}/`);
@@ -762,6 +882,7 @@ export function briefingPlainText(b: MorningBriefing): string {
 /** One honest sentence about whether today's committed work fits the free time. */
 export function capacityLine(b: MorningBriefing): string {
   const { verdict, plannedMinutes, freeMinutes, overBy } = b.capacity;
+  if (!b.calendarConnected) return "Free time unknown: the calendar is not available in this email.";
   const planned = formatMinutes(plannedMinutes), free = formatMinutes(freeMinutes) || "no time";
   if (verdict === "over") return `Today is overbooked: ${planned} of work for ${free} free — about ${formatMinutes(overBy)} too much. Move something before you start.`;
   if (verdict === "tight") return `Tight but doable: ${planned} of work in ${free} free. Protect the focus window.`;

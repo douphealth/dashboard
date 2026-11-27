@@ -43,7 +43,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { hhmmNow } from "@/lib/timeline";
 import { usePlanStore } from "@/stores/planStore";
 import { useNavigationStore } from "@/stores/navigationStore";
-import { refreshBriefingSnapshot, sendMorningBriefingNow } from "@/lib/morningBriefingClient";
+import { morningEmailProblem, sendMorningBriefingNow } from "@/lib/morningBriefingClient";
 import { toast } from "sonner";
 
 const InsightsPanel = lazy(() => import("@/components/dashboard/InsightsPanel"));
@@ -115,10 +115,15 @@ export default function DashboardHome() {
   };
 
   useEffect(() => {
-    void refreshBriefingSnapshot();
-    const t = window.setInterval(() => void refreshBriefingSnapshot(), 21 * 60_000);
-    return () => window.clearInterval(t);
-  }, []);
+    // The email's data copy is kept fresh from every page by the shell (BackgroundIntelligence).
+    // The 07:00 email can silently stop (sender never deployed, secret differs): say so here.
+    void morningEmailProblem().then((problem) => {
+      if (problem) toast.warning("The morning email needs attention", {
+        description: problem,
+        action: { label: "Open settings", onClick: () => setActiveSection("settings") },
+      });
+    });
+  }, [setActiveSection]);
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.key !== "?" || e.metaKey || e.ctrlKey || e.altKey) return;

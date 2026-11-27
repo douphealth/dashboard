@@ -4,6 +4,9 @@ import { createFileRoute } from "@tanstack/react-router";
  * Morning briefing endpoint. Public path, so every action verifies its caller:
  *  - cron: the shared scheduler secret header (the hourly Worker normally sends
  *    by itself; this stays as a manual/backup trigger)
+ *  - health, snapshot-local: same-origin + Cloudflare Access or the owner passcode
+ *    (the gate of the intelligence functions), so Today can check the sender and a
+ *    device can refresh the email's data copy without a Google sign-in
  *  - everything else: same-origin + a Google access token whose verified email
  *    is the briefing owner (MC_ADMIN_EMAILS or the fixed recipient).
  */
@@ -23,6 +26,20 @@ function safeEqual(a: string, b: string) {
   return diff === 0;
 }
 
+/** A device's data copy can be large; anything bigger than this is refused unread. */
+const MAX_BODY_BYTES = 2_100_000;
+
+async function readBody(request: Request): Promise<Record<string, unknown> | null> {
+  const declared = Number(request.headers.get("content-length") || 0);
+  if (declared > MAX_BODY_BYTES) return null;
+  const text = await request.text().catch(() => "");
+  if (text.length > MAX_BODY_BYTES) return null;
+  try {
+    const value = JSON.parse(text || "{}") as unknown;
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  } catch { return {}; }
+}
+
 const optBool = (v: unknown) => (typeof v === "boolean" ? v : undefined);
 const optNum = (v: unknown) => (typeof v === "number" ? v : undefined);
 const optStr = (v: unknown) => (typeof v === "string" ? v : undefined);
@@ -39,7 +56,8 @@ export const Route = createFileRoute("/api/public/morning-briefing")({
         const m = await import("@/lib/morningBriefing.server");
         try {
           const env = await m.readBriefingEnv();
-          const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+          const body = await readBody(request);
+          if (!body) return json({ ok: false, code: "too-large", error: "The request is too large." }, 413);
           const action = String(body.action || "");
 
           if (action === "cron") {
@@ -50,6 +68,22 @@ export const Route = createFileRoute("/api/public/morning-briefing")({
           }
 
           if (!sameOrigin(request)) return json({ ok: false, error: "Cross-site request refused." }, 403);
+
+          if (action === "health" || action === "snapshot-local") {
+            const { CloudflareAccessError, requireCloudflareViewer } = await import("@/lib/cloudflareAccess.server");
+            const { readCloudflareRuntimeEnv } = await import("@/lib/cloudflareRuntimeEnv.server");
+            try {
+              await requireCloudflareViewer(request, await readCloudflareRuntimeEnv());
+            } catch (e) {
+              // Refused without detail; answered 200 so a locked device or a preview logs no error.
+              const notConfigured = e instanceof CloudflareAccessError && e.code === "not_configured";
+              return json({ ok: false, code: notConfigured ? "access-not-configured" : "access-required", error: e instanceof Error ? e.message : "Access check failed." });
+            }
+            if (action === "health") return json(await m.senderHealth(env));
+            if (!env.kv || !env.cronSecret)
+              return json({ ok: false, code: "not-configured", error: "The email's data copy is only kept on the live site with DIGEST_CRON_SECRET set." });
+            return json(await m.storeLocalSnapshot(env, body.records, body.timeZone, { health: body.health, lastPullAt: body.lastPullAt }));
+          }
 
           if (action === "connect") {
             const code = optStr(body.code) || "";
@@ -66,7 +100,7 @@ export const Route = createFileRoute("/api/public/morning-briefing")({
             case "status":
               return json(await m.briefingStatus(env));
             case "snapshot":
-              return json(await m.storeSnapshot(env, bearer, body.timeZone));
+              return json(await m.storeSnapshot(env, bearer, body.timeZone, { health: body.health }));
             case "app-password": {
               const password = optStr(body.password);
               if (!password || password.length > 64) return json({ ok: false, error: "Paste the 16-letter app password." }, 400);

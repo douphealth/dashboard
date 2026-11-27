@@ -158,10 +158,14 @@ const tombstoneRowFor = (kind: StreamKind) => (kind === "industry" ? TREND_TOMBS
  * "Capture"): it lifts a retention tombstone on the item and stores it again
  * with a fresh discovery time. Collectors never pass it, so a feed or search
  * provider that still lists a pruned row cannot bring it back.
+ *
+ * An item may carry the time it was first found elsewhere (the email Worker's
+ * first sighting); it is kept as the discovery time instead of "now", so an
+ * item merged later is not presented as new twice.
  */
 export async function persistCollectedItems(
   kind: StreamKind,
-  incoming: Omit<StreamItem, "id" | "kind" | "status" | "discoveredAt">[],
+  incoming: (Omit<StreamItem, "id" | "kind" | "status" | "discoveredAt"> & { discoveredAt?: string })[],
   options: { revive?: boolean } = {},
 ) {
   if (!incoming.length) return 0;
@@ -199,7 +203,9 @@ export async function persistCollectedItems(
       }
       if (keys.some(key => seen.has(key))) continue;
       keys.forEach(key => seen.add(key));
-      added.push({ ...item, id, kind, status: "active", discoveredAt: new Date(now).toISOString() });
+      const foundAt = Date.parse(item.discoveredAt || "");
+      const discoveredAt = Number.isFinite(foundAt) && foundAt <= now && !options.revive ? new Date(foundAt).toISOString() : new Date(now).toISOString();
+      added.push({ ...item, id, kind, status: "active", discoveredAt });
     }
     if (added.length) await db.streamItems.bulkAdd(added);
     // A trend tombstone is kept while a feed still lists its story; record that
@@ -689,6 +695,11 @@ async function removeLegacyAudienceDuplicates() {
   try { localStorage.setItem(AUDIENCE_DEDUPE_MARKER, new Date().toISOString()); } catch { /* Runs again next time; harmless. */ }
 }
 
+/** Per-day id of a trusted reading, the same on every device (and for the email Worker's readings). */
+export function audienceReadingId(reading: Pick<AudienceReading, "accountId" | "capturedAt" | "provider" | "providerAccountId" | "verifiedHandle" | "metricSemantics">) {
+  return stableBootstrapId("audience-reading-v1", JSON.stringify([...audienceReadingIdentity(reading), reading.capturedAt.slice(0, 10)]));
+}
+
 async function collectAudienceOnce(ids?: string[]) {
   await removeLegacyAudienceDuplicates();
   const wanted = ids ? new Set(ids) : null;
@@ -722,7 +733,7 @@ async function collectAudienceOnce(ids?: string[]) {
       // the day wins that day's row; this is intended. Earlier days are never overwritten.
       const day = reading.capturedAt.slice(0, 10);
       const identity = JSON.stringify(audienceReadingIdentity(reading));
-      const id = await stableBootstrapId("audience-reading-v1", JSON.stringify([...audienceReadingIdentity(reading), day]));
+      const id = await audienceReadingId(reading);
       const prior = await db.audienceReadings.where("accountId").equals(reading.accountId).toArray();
       const legacySameDay = prior.filter(p => p.id !== id && isTrustedAudienceReading(p) && p.capturedAt.slice(0, 10) === day && JSON.stringify(audienceReadingIdentity(p)) === identity).map(p => p.id);
       const record = { ...reading, id };
