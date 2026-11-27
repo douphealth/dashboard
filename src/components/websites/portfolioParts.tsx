@@ -2,7 +2,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Copy, Eye, EyeOff, KeyRound } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { decryptOrNull, vaultSessionActive } from "@/lib/encryption";
+import { decryptOrNull, vaultProtectionConfigured, vaultSessionActive } from "@/lib/encryption";
 import { isCiphertext } from "@/lib/recordSecrets";
 import type { Tone } from "@/components/websites/portfolioConfig";
 
@@ -188,7 +188,13 @@ export function EncryptedSecretRow({
     setProblem("");
     const plain = await openWebsiteSecret(value);
     if (plain === null) {
-      setProblem(vaultSessionActive() ? "Can't open on this device" : "Unlock your private vault (Credentials) to open");
+      setProblem(
+        vaultSessionActive()
+          ? "Can't open on this device"
+          : vaultProtectionConfigured()
+            ? "Unlock your private vault (Credentials) to open"
+            : "Set up your private vault in Credentials to open",
+      );
     }
     return plain;
   };
