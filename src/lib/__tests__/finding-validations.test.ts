@@ -1,0 +1,114 @@
+// @vitest-environment jsdom
+import "fake-indexeddb/auto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { db, type SEOIssue } from "../db";
+import { actOnDecision, upsertDecision } from "../decisions";
+import { runSignalSweep } from "../signalSweep";
+
+// LOOP-7: a completed fix is checked automatically; nothing sits unverified.
+
+const issue: SEOIssue = {
+  id: "i1",
+  websiteId: "site-a",
+  category: "indexing",
+  severity: "critical",
+  title: "Homepage noindex",
+  status: "open",
+  observedAt: "2026-11-01T09:00:00Z",
+  source: "manual",
+  createdAt: "2026-11-01T09:00:00Z",
+  updatedAt: "2026-11-01T09:00:00Z",
+} as SEOIssue;
+
+async function actAndFinish(day: string) {
+  const [finding] = await db.decisions.toArray();
+  const taskId = await actOnDecision(finding);
+  await db.tasks.update(taskId, { status: "done", completedAt: `${day}T10:00:00Z` });
+  return { finding, taskId };
+}
+
+beforeEach(async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-11-03T14:00:00Z"));
+  await Promise.all([
+    db.decisions.clear(),
+    db.tasks.clear(),
+    db.seoIssues.clear(),
+    db.validations.clear(),
+    db.syncMeta.clear(),
+  ]);
+});
+afterEach(() => vi.useRealTimers());
+
+describe("fixes are verified automatically", () => {
+  it("opens one validation per completed fix, with the same id on every device", async () => {
+    await db.seoIssues.put(issue);
+    await runSignalSweep();
+    const { taskId } = await actAndFinish("2026-11-03");
+    await runSignalSweep({ force: true });
+    await runSignalSweep({ force: true });
+    const [v, ...rest] = await db.validations.toArray();
+    expect(rest).toHaveLength(0);
+    expect(v.id).toMatch(/^validation-v1-[0-9a-f]{64}$/);
+    expect(v).toMatchObject({
+      status: "validating",
+      actionId: taskId,
+      entityId: "site-a",
+      reviewAt: "2026-11-17",
+      successCriteria: "SEO no longer reports: Homepage noindex",
+    });
+    const firstId = v.id;
+    await db.validations.clear();
+    await runSignalSweep({ force: true });
+    expect((await db.validations.toArray())[0].id).toBe(firstId);
+  });
+
+  it("passes when the source stopped reporting the problem by the review date", async () => {
+    await db.seoIssues.put(issue);
+    await runSignalSweep();
+    await actAndFinish("2026-11-03");
+    await runSignalSweep({ force: true });
+    await db.seoIssues.update("i1", { status: "resolved" });
+    vi.setSystemTime(new Date("2026-11-17T14:00:00Z"));
+    await runSignalSweep({ force: true });
+    const [v] = await db.validations.toArray();
+    expect(v.status).toBe("passed");
+    expect(v.result).toMatch(/SEO no longer reports this/);
+  });
+
+  it("fails and reopens the finding when the problem is still reported", async () => {
+    await db.seoIssues.put(issue);
+    await runSignalSweep();
+    const { finding } = await actAndFinish("2026-11-03");
+    await runSignalSweep({ force: true });
+    vi.setSystemTime(new Date("2026-11-17T14:00:00Z"));
+    await runSignalSweep({ force: true });
+    const [v] = await db.validations.toArray();
+    expect(v.status).toBe("failed");
+    const reopened = await db.decisions.get(finding.id);
+    expect(reopened?.status).toBe("open");
+    expect(reopened?.resolutionNote).toMatch(/^Fix did not work/);
+  });
+
+  it("asks the owner when no source can check the fix automatically", async () => {
+    await upsertDecision({
+      title: "Ask the host about uptime",
+      context: "Manual note",
+      source: "manual",
+      severity: "medium",
+    });
+    await actAndFinish("2026-11-03");
+    await runSignalSweep();
+    const [v] = await db.validations.toArray();
+    expect(v.status).toBe("monitoring");
+    expect(v.reviewAt).toBe("2026-11-10");
+  });
+
+  it("ignores fixes completed more than 30 days ago", async () => {
+    await db.seoIssues.put(issue);
+    await runSignalSweep();
+    await actAndFinish("2026-09-20");
+    await runSignalSweep({ force: true });
+    expect(await db.validations.count()).toBe(0);
+  });
+});

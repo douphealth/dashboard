@@ -20,6 +20,7 @@ import {
   type FindingObservation,
 } from "@/lib/decisions";
 import { deviceId } from "@/lib/deviceStatus";
+import { settleFindingValidations } from "@/lib/validations";
 import type { CloudStatus } from "@/lib/cloudSync";
 
 export const SWEEP_ROW_ID = "signal-sweep";
@@ -40,6 +41,9 @@ export interface SweepResult {
   cleared: number;
   /** New findings left for the next pass because of the per-pass cap. */
   deferred: number;
+  validationsOpened: number;
+  validationsPassed: number;
+  validationsFailed: number;
 }
 
 const EMPTY: Omit<SweepResult, "ran"> = {
@@ -50,6 +54,9 @@ const EMPTY: Omit<SweepResult, "ran"> = {
   regressed: 0,
   cleared: 0,
   deferred: 0,
+  validationsOpened: 0,
+  validationsPassed: 0,
+  validationsFailed: 0,
 };
 
 /** Last completed sweep on this device (ISO), or null. */
@@ -99,6 +106,11 @@ async function sweepOnce(opts: { force?: boolean; now?: Date }): Promise<SweepRe
     positiveClears: base.positiveClears,
     now,
   });
+  const checks = await settleFindingValidations({
+    decisions: await db.decisions.toArray(),
+    tasks: new Map(allTasks.map((task) => [task.id, task])),
+    now,
+  });
   await db.syncMeta.put({ id: SWEEP_ROW_ID, completedAt: now.toISOString() });
   return {
     ran: true,
@@ -109,6 +121,9 @@ async function sweepOnce(opts: { force?: boolean; now?: Date }): Promise<SweepRe
     regressed: applied.reopened,
     cleared,
     deferred: applied.deferred,
+    validationsOpened: checks.created,
+    validationsPassed: checks.passed,
+    validationsFailed: checks.failed,
   };
 }
 

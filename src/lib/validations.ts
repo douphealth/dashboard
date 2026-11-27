@@ -2,8 +2,11 @@
 // A change is not "done" until it is proven. This module owns the lifecycle:
 // pending → validating → monitoring → passed / failed.
 
-import { db, type Validation, type ValidationStatus } from "@/lib/db";
-import { todayISO, addDaysLocal } from "@/lib/overdue";
+import { db, type Decision, type Task, type Validation, type ValidationStatus } from "@/lib/db";
+import { todayISO, addDaysLocal, fmtLocal } from "@/lib/overdue";
+import { stableBootstrapId } from "@/lib/bootstrapIdentity";
+import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
+import { reviewDaysFor, scopeLabel, scopeOf } from "@/lib/decisions";
 
 export const OPEN_STATUSES: ValidationStatus[] = ["pending", "validating", "monitoring"];
 
@@ -44,32 +47,138 @@ export function statusLabel(v: Validation, today = todayISO()): string {
 
 export async function recordValidation(input: {
   title: string;
+  /** Stable id, so the same check made on two devices is one record. Defaults to a new id. */
+  id?: string;
   entityId?: string;
   entityLabel?: string;
   actionId?: string;
   section?: string;
   successCriteria?: string;
   observationDays?: number;
+  /** Explicit review date (YYYY-MM-DD); wins over observationDays. */
+  reviewAt?: string;
+  status?: ValidationStatus;
   source?: string;
 }): Promise<Validation> {
+  if (input.id) {
+    const existing = await db.validations.get(input.id);
+    if (existing) return existing;
+  }
   const now = new Date().toISOString();
   const v: Validation = {
-    id: `val_${now}_${Math.random().toString(36).slice(2, 8)}`,
+    id: input.id ?? `val_${now}_${Math.random().toString(36).slice(2, 8)}`,
     title: input.title,
     entityId: input.entityId,
     entityLabel: input.entityLabel,
     actionId: input.actionId,
     section: input.section,
-    status: "validating",
+    status: input.status ?? "validating",
     startedAt: now,
-    reviewAt: addDaysLocal(todayISO(), input.observationDays ?? 7),
+    reviewAt: input.reviewAt ?? addDaysLocal(todayISO(), input.observationDays ?? 7),
     successCriteria: input.successCriteria,
     source: input.source,
     createdAt: now,
     updatedAt: now,
   };
   await db.validations.put(v);
+  try {
+    markCloudRecordDirty("validations", v.id);
+    queueCloudPush();
+  } catch {
+    /* offline-safe */
+  }
   return v;
+}
+
+/** Scopes the signal sweep observes in full, so it can judge a fix by itself. */
+const OBSERVED_SCOPES = new Set([
+  "seo",
+  "mention",
+  "payment-overdue",
+  "task-rot",
+  "sync",
+  "cf-deploy",
+  "cf-stuck",
+  "wp",
+  "search",
+  "audience-drop",
+]);
+
+const SECTION_OF_SCOPE: Record<string, string> = {
+  seo: "seo",
+  search: "seo",
+  wp: "wordpress",
+  mention: "mentions",
+  "cf-deploy": "cloudflare",
+  "cf-stuck": "cloudflare",
+  "audience-drop": "audience",
+  "payment-overdue": "payments",
+};
+
+const MAX_FIX_AGE_DAYS = 30;
+
+/**
+ * The "did it work" step for findings: every completed follow-up (last 30
+ * days) gets one validation, and on its review date the sweep decides it from
+ * the finding: cleared means passed, reopened as "Fix did not work" means
+ * failed. Checks no source can observe are left "monitoring" for the owner.
+ */
+export async function settleFindingValidations(input: {
+  decisions: Decision[];
+  tasks: ReadonlyMap<string, Task>;
+  now?: Date;
+}): Promise<{ created: number; passed: number; failed: number }> {
+  const now = input.now ?? new Date();
+  const today = fmtLocal(now);
+  const counts = { created: 0, passed: 0, failed: 0 };
+  const byTask = new Map<string, Decision>();
+  for (const d of input.decisions) {
+    if (d.mergedInto || !d.linkedTaskId) continue;
+    byTask.set(d.linkedTaskId, d);
+    const task = input.tasks.get(d.linkedTaskId);
+    if (!task || task.deletedAt || task.status !== "done") continue;
+    const doneAt = new Date(task.completedAt || "");
+    if (!Number.isFinite(doneAt.getTime())) continue;
+    if (now.getTime() - doneAt.getTime() > MAX_FIX_AGE_DAYS * 86_400_000) continue;
+    const id = await stableBootstrapId("validation-v1", `${d.groupKey}|${task.id}`);
+    if (await db.validations.get(id)) continue;
+    const scope = scopeOf(d.groupKey);
+    const automatic = OBSERVED_SCOPES.has(scope);
+    await recordValidation({
+      id,
+      title: `Check the fix: ${d.title}`.slice(0, 200),
+      entityId: d.websiteId,
+      actionId: task.id,
+      section: SECTION_OF_SCOPE[scope] ?? "decisions",
+      successCriteria: automatic
+        ? `${scopeLabel(d.groupKey)} no longer reports: ${d.title}`
+        : `Confirm the problem is gone: ${d.title}`,
+      reviewAt: addDaysLocal(fmtLocal(doneAt), reviewDaysFor(d.groupKey)),
+      status: automatic ? "validating" : "monitoring",
+      source: "findings",
+    });
+    counts.created++;
+  }
+
+  const due = await db.validations.where("status").equals("validating").toArray();
+  for (const v of due) {
+    if (v.source !== "findings" || !v.actionId || !v.reviewAt || v.reviewAt > today) continue;
+    const finding = byTask.get(v.actionId);
+    if (!finding) continue;
+    let status: ValidationStatus | null = null;
+    let result = "";
+    if (finding.status === "cleared") {
+      status = "passed";
+      result = `Passed: ${scopeLabel(finding.groupKey)} no longer reports this (checked ${today}).`;
+    } else if (finding.status === "open" && (finding.regressions ?? 0) > 0) {
+      status = "failed";
+      result = `Failed: ${scopeLabel(finding.groupKey)} still reports this (checked ${today}). The finding was reopened.`;
+    }
+    if (!status) continue;
+    await setValidationResult(v.id, status, result);
+    counts[status === "passed" ? "passed" : "failed"]++;
+  }
+  return counts;
 }
 
 export async function setValidationResult(
@@ -84,4 +193,10 @@ export async function setValidationResult(
     validatedAt: status === "passed" || status === "failed" ? now : undefined,
     updatedAt: now,
   });
+  try {
+    markCloudRecordDirty("validations", id);
+    queueCloudPush();
+  } catch {
+    /* offline-safe */
+  }
 }
