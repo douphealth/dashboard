@@ -21,7 +21,7 @@ vi.mock("@/lib/db", () => ({
     transaction: (...args: unknown[]) => { const operation = state.queue.then(args.at(-1) as () => Promise<unknown>); state.queue = operation.catch(() => undefined); return operation; },
   },
 }));
-vi.mock("@/lib/cloudSync", () => ({ markCloudRecordDirty: state.dirty, queueCloudPush: state.push }));
+vi.mock("@/lib/cloudSync", () => ({ expectCloudRecordsCreated: () => () => {}, markCloudRecordDirty: state.dirty, queueCloudPush: state.push }));
 vi.mock("@/lib/controlCenter.functions", () => ({ collectAudience: vi.fn(), collectIndustry: vi.fn(), collectMentions: vi.fn(), rankStories: vi.fn() }));
 
 import { archiveStreamItems, captureStreamItem, localScore, persistCollectedItems, restoreStreamItems } from "../controlCenter";

@@ -7,7 +7,7 @@ const state = vi.hoisted(() => ({
   peak: 0,
   respond: null as null | ((term: any) => any),
 }));
-vi.mock("@/lib/cloudSync", () => ({ markCloudRecordDirty: vi.fn(), queueCloudPush: vi.fn() }));
+vi.mock("@/lib/cloudSync", () => ({ expectCloudRecordsCreated: () => () => {}, markCloudRecordDirty: vi.fn(), queueCloudPush: vi.fn() }));
 vi.mock("@/lib/controlCenter.functions", () => ({
   collectAudience: vi.fn(),
   collectIndustry: vi.fn(),

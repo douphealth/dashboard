@@ -199,13 +199,16 @@ function nextChange(recordKey: string, operation: DirtyOperation, fields?: reado
 function sameChange(a?: DirtyRecord, b?: DirtyRecord) {
   return !!a && !!b && (a.revision || a.changedAt) === (b.revision || b.changedAt);
 }
+/** Record keys whose next journaled put is a background create (see expectCloudRecordsCreated). */
+const expectedCreates = new Set<string>();
 const mutationBuffer = createCommittedMutationBuffer((changes, fields, background) => {
   // Journal only what this transaction changed. Every earlier pending change is
   // already queued by its own persistChanges call; re-sending them made a burst
   // of n single-record writes cost about n²/2 journal writes.
   const next: DirtyRecordMap = {};
   for (const [recordKey, operation] of changes) {
-    const change = nextChange(recordKey, operation, fields.get(recordKey), false, false, background);
+    const created = operation === 'put' && expectedCreates.delete(recordKey);
+    const change = nextChange(recordKey, operation, fields.get(recordKey), false, created, background);
     next[recordKey] = change;
     unsavedMutations[recordKey] = change;
     receiptCache.delete(recordKey);
@@ -611,6 +614,17 @@ export function markCloudRecordCreated(collection: string, id: string) {
   const change = nextChange(recordKey, 'put', undefined, false, true);
   unsavedMutations[recordKey] = change; receiptCache.delete(recordKey);
   persistChanges({ [recordKey]: change });
+}
+/**
+ * markCloudRecordCreated for rows about to be added in the current transaction, without a journal
+ * write of its own: the database hook's entry for each add is written fill-only. Call the returned
+ * release once the transaction has settled, so an aborted add never makes a later write fill-only.
+ */
+export function expectCloudRecordsCreated(collection: string, ids: readonly string[]): () => void {
+  if (!COLLECTIONS[collection]) return () => {};
+  const keys = ids.filter(Boolean).map((id) => key(collection, id));
+  keys.forEach((recordKey) => expectedCreates.add(recordKey));
+  return () => keys.forEach((recordKey) => expectedCreates.delete(recordKey));
 }
 export function markCloudRecordsDirty(collection: string, ids: string[], operation: DirtyOperation = 'put') {
   const changes: DirtyRecordMap = {};

@@ -789,3 +789,40 @@ describe("finding validations before the first connect (R3-2)", () => {
     });
   });
 });
+
+describe("collected stories and mentions before the first connect", () => {
+  it("a mention collected here keeps the archive decision made on another device", async () => {
+    const sync = await import("@/lib/cloudSync");
+    const { db } = await import("@/lib/db");
+    const { persistCollectedItems } = await import("@/lib/controlCenter");
+    const now = new Date().toISOString();
+    await db.watchTerms.put({ id: "w", term: "example.com", type: "domain", enabled: true, createdAt: now } as never);
+    const item = (url: string, title: string) => ({
+      title, url, source: "Blog", sourceId: "w", matchedTerm: "example.com",
+      publishedAt: now, dateBasis: "published", score: 50, verification: "exact-domain", confidence: "high",
+    });
+    expect(await persistCollectedItems("mention", [
+      item("https://blog.test/review", "Example.com reviewed"),
+      item("https://news.test/new", "Example.com in the news"),
+    ] as never)).toBe(2);
+    const rows = await db.streamItems.toArray();
+    const archivedThere = rows.find((row) => row.url === "https://blog.test/review")!;
+    const fresh = rows.find((row) => row.url === "https://news.test/new")!;
+    const old = "2026-11-10T09:00:00.000Z";
+    otherDevice(
+      "phone",
+      { [`streamItems::${archivedThere.id}`]: { deleted: false, updatedAt: old, data: { ...archivedThere, status: "archived", read: true } } },
+      old,
+    );
+    signIn();
+    await settle();
+    expect((await sync.flushCloudChanges()).ok).toBe(true);
+    await settle();
+    expect(await db.streamItems.get(archivedThere.id)).toMatchObject({ status: "archived", read: true });
+    for (const copy of driveCopies(`streamItems::${archivedThere.id}`)) expect(copy).toMatchObject({ status: "archived" });
+    // A mention the cloud did not have yet still goes up whole.
+    expect(driveCopies(`streamItems::${fresh.id}`)).toEqual([
+      expect.objectContaining({ status: "active", url: "https://news.test/new" }),
+    ]);
+  });
+});

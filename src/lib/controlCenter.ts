@@ -17,7 +17,7 @@ import {
   collectMentions,
   rankStories,
 } from "@/lib/controlCenter.functions";
-import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
+import { expectCloudRecordsCreated, markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 import { buildIntelligenceCapture, captureIdentityOf } from "./intelligenceCapture";
 import { linkMentionFindingsToTask } from "./decisions";
 import { groupWatchTerms, watchIdentityKey, watchSubjectKey } from "./watchTerms";
@@ -183,6 +183,11 @@ export async function persistCollectedItems(
     return { item, keys: keysOf(item), id: blockers[0], blockers };
   }));
   const now = Date.now();
+  // Collected rows have stable ids (stream-v2), so another device may already hold the
+  // same story or mention, archived or read: their creates are journaled fill-only and
+  // never replace that copy on this browser's first connect. A Research save that
+  // revives a removed story is the owner's own action and goes up whole.
+  let releaseCreates = () => {};
   const { added: fresh, wrote } = await db.transaction("rw", db.streamItems, db.settings, async () => {
     // Rows removed by retention stay removed: a feed or search provider that
     // still lists them must not bring them back as new.
@@ -207,7 +212,10 @@ export async function persistCollectedItems(
       const discoveredAt = Number.isFinite(foundAt) && foundAt <= now && !options.revive ? new Date(foundAt).toISOString() : new Date(now).toISOString();
       added.push({ ...item, id, kind, status: "active", discoveredAt });
     }
-    if (added.length) await db.streamItems.bulkAdd(added);
+    if (added.length) {
+      if (!options.revive) releaseCreates = expectCloudRecordsCreated("streamItems", added.map(row => row.id));
+      await db.streamItems.bulkAdd(added);
+    }
     // A trend tombstone is kept while a feed still lists its story; record that
     // at most once a week so a refresh does not rewrite the synced row each time.
     const refreshBefore = new Date(now - STREAM_RETENTION.trendTombstoneSeenRefreshDays * DAY_MS).toISOString();
@@ -219,7 +227,7 @@ export async function persistCollectedItems(
     for (const id of revived) delete merged[id];
     await db.settings.put({ ...(tombstoneRow ?? {}), id: tombstoneRowFor(kind), streamTombstones: merged } as UserSettings);
     return { added, wrote: true };
-  });
+  }).finally(() => releaseCreates());
   // The cloud-sync database hook already journals each added row and the tombstone row.
   if (fresh.length || wrote) queueCloudPush();
   return fresh.length;

@@ -74,7 +74,7 @@ vi.mock("@/lib/db", () => {
     },
   };
 });
-vi.mock("@/lib/cloudSync", () => ({ markCloudRecordDirty: vi.fn(), queueCloudPush: vi.fn() }));
+vi.mock("@/lib/cloudSync", () => ({ expectCloudRecordsCreated: () => () => {}, markCloudRecordDirty: vi.fn(), queueCloudPush: vi.fn() }));
 vi.mock("@/lib/controlCenter.functions", () => ({
   collectAudience: vi.fn(),
   collectIndustry: state.collectIndustry,
