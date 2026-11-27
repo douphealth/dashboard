@@ -2,7 +2,7 @@ import { Radar, ExternalLink, Scale, EyeOff, Globe } from "lucide-react";
 import { toast } from "sonner";
 import type { IntelItem } from "@/lib/intelligence";
 import { db } from "@/lib/db";
-import { upsertDecision } from "@/lib/decisions";
+import { intelFindingInput, upsertDecision } from "@/lib/decisions";
 import { focusSeoWebsite } from "@/lib/sectionFocus";
 import { useNavigationStore } from "@/stores/navigationStore";
 
@@ -68,12 +68,17 @@ export default function IntelligencePulse({ items }: { items: IntelItem[] }) {
                 )}
                 <button
                   onClick={async () => {
+                    // Same identity as the automatic review: one story, one finding.
+                    const row = await db.streamItems.get(i.id);
+                    if (!row) {
+                      toast.error("This story is no longer saved. Refresh Home and try again.");
+                      return;
+                    }
+                    const watch = row.sourceId ? await db.watchTerms.get(row.sourceId) : undefined;
+                    const input = intelFindingInput(row, i.website, watch?.websiteId);
                     await upsertDecision({
-                      title: i.title,
-                      context: `${i.relevance}. Source: ${i.source} — ${i.url}`,
-                      source: "manual",
-                      fingerprintParts: ["intel", i.id],
-                      severity: "medium",
+                      ...input,
+                      context: `${i.relevance}. ${input.context}`,
                     });
                     toast.success("Finding created");
                   }}

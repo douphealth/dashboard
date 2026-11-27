@@ -18,7 +18,6 @@ import {
 import { logAudit } from "@/lib/audit";
 import { todayISO, addDaysLocal, fmtLocal } from "@/lib/overdue";
 import { isRotten } from "@/lib/triage";
-import { isRecentIso } from "@/lib/intelligenceQuality";
 import { dueState } from "@/lib/financeLedger";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 import { fingerprint, isSuppressed, isRegression, cooldownFrom } from "@/lib/fingerprint";
@@ -26,6 +25,8 @@ import { externalMentionFilter } from "@/lib/mentionVisibility";
 import { deduplicateStreamItems } from "@/lib/intelligencePresentation";
 import { groupWatchTerms, watchIdentityKey } from "@/lib/watchTerms";
 import { stableBootstrapId } from "@/lib/bootstrapIdentity";
+import { buildIntelligenceCapture, captureTaskIdFor } from "@/lib/intelligenceCapture";
+import { attributedArticle, canonicalWebUrl, isRecentIso } from "@/lib/intelligenceQuality";
 
 function nowISO() {
   return new Date().toISOString();
@@ -573,43 +574,99 @@ export async function mergeDuplicateDecisions(now: Date = new Date()): Promise<n
   return merged;
 }
 
-/** Act: turns the decision into a real, dated, linked task. */
+/**
+ * An existing task that already is this finding's follow-up, so acting never
+ * creates a second task for the same thing:
+ * - an overdue-task finding: the task itself
+ * - a mention: the Mentions "Capture" task for that article (created if missing)
+ */
+async function existingFollowUp(
+  finding: Decision,
+  due: string,
+): Promise<{ id: string; create?: Task } | null> {
+  if (finding.source === "task" && finding.sourceRef) return { id: finding.sourceRef };
+  if (finding.source === "mention" && finding.sourceRef) {
+    const item = await db.streamItems.get(finding.sourceRef);
+    if (!item || item.kind !== "mention") return null;
+    const watches = await db.watchTerms.toArray();
+    const identities = new Map(watches.map((watch) => [watch.id, watchIdentityKey(watch)]));
+    const id = await captureTaskIdFor(item, identities);
+    const websiteId =
+      finding.websiteId || watches.find((watch) => watch.id === item.sourceId)?.websiteId || "";
+    for (const candidate of [id, `intel-capture-${item.id}`]) {
+      const existing = await db.tasks.get(candidate);
+      if (existing && !existing.deletedAt) return { id: candidate };
+    }
+    const capture = buildIntelligenceCapture(attributedArticle(item), nowISO(), websiteId);
+    return {
+      id,
+      create: {
+        ...capture,
+        id,
+        priority: finding.severity,
+        scheduledAt: due,
+        reviewAt: due,
+        inbox: false,
+        touchedAt: todayISO(),
+      },
+    };
+  }
+  return null;
+}
+
+/** Act: turns the decision into a real, dated, linked task (or links the one that exists). */
 export async function actOnDecision(
   decision: Decision,
   opts?: { dueInDays?: number },
 ): Promise<string> {
   const due = addDaysLocal(todayISO(), opts?.dueInDays ?? 1);
+  const reuse =
+    decision.source === "task" || decision.source === "mention"
+      ? await existingFollowUp(decision, due)
+      : null;
   const result = await db.transaction("rw", db.decisions, db.tasks, async () => {
     const current = await db.decisions.get(decision.id);
     if (!current) throw new Error("This finding no longer exists. Refresh the findings list.");
     const linked = current.linkedTaskId ? await db.tasks.get(current.linkedTaskId) : undefined;
     if (linked && !linked.deletedAt && current.status === "acted")
-      return { id: linked.id, changed: false };
+      return { id: linked.id, changed: false, created: false };
     if (current.status !== "open")
       throw new Error("This finding has already changed. Review its current status before acting.");
-    const taskId =
-      linked && !linked.deletedAt && !linked.archived && linked.status !== "done"
-        ? linked.id
-        : linked
-          ? `finding-task-${current.id}-${fingerprint("followup", [linked.id, linked.completedAt || linked.createdAt])}`
-          : `finding-task-${current.id}-${current.regressions || 0}`;
-    if (!linked || taskId !== linked.id) {
-      const task: Task = {
-        id: taskId,
-        title: current.recommendation?.slice(0, 140) || current.title,
-        priority: current.severity,
-        status: "todo",
-        dueDate: "",
-        scheduledAt: due,
-        reviewAt: due,
-        category: current.source,
-        description: `${current.context}\n\nFrom Findings (${current.source}). Planned for ${due}; confirm any real deadline separately.`,
-        linkedProject: current.websiteId ?? "",
-        subtasks: [],
-        createdAt: nowISO(),
-        touchedAt: todayISO(),
-      };
-      await db.tasks.put(task);
+    const reusable = reuse && !linked ? await db.tasks.get(reuse.id) : undefined;
+    let created = false;
+    let taskId: string;
+    if (reuse && !linked && (reusable ? !reusable.deletedAt : reuse.create)) {
+      taskId = reuse.id;
+      if (!reusable && reuse.create) {
+        await db.tasks.put(reuse.create);
+        created = true;
+      }
+    } else {
+      taskId =
+        linked && !linked.deletedAt && !linked.archived && linked.status !== "done"
+          ? linked.id
+          : linked
+            ? `finding-task-${current.id}-${fingerprint("followup", [linked.id, linked.completedAt || linked.createdAt])}`
+            : `finding-task-${current.id}-${current.regressions || 0}`;
+      if (!linked || taskId !== linked.id) {
+        const task: Task = {
+          id: taskId,
+          title: current.recommendation?.slice(0, 140) || current.title,
+          priority: current.severity,
+          status: "todo",
+          dueDate: "",
+          scheduledAt: due,
+          reviewAt: due,
+          category: current.source,
+          description: `${current.context}\n\nFrom Findings (${current.source}). Planned for ${due}; confirm any real deadline separately.`,
+          linkedProject: current.websiteId ?? "",
+          subtasks: [],
+          createdAt: nowISO(),
+          touchedAt: todayISO(),
+        };
+        await db.tasks.put(task);
+        created = true;
+      }
     }
     await db.decisions.put({
       ...current,
@@ -619,10 +676,10 @@ export async function actOnDecision(
       cooldownUntil: cooldownFrom(current.cooldownDays ?? 7),
       updatedAt: nowISO(),
     });
-    return { id: taskId, changed: true };
+    return { id: taskId, changed: true, created };
   });
   if (result.changed) {
-    markCloudRecordDirty("tasks", result.id);
+    if (result.created) markCloudRecordDirty("tasks", result.id);
     markCloudRecordDirty("decisions", decision.id);
     queueCloudPush();
     await logAudit({
@@ -630,10 +687,71 @@ export async function actOnDecision(
       collection: "decisions",
       recordId: decision.id,
       label: `Acted: ${decision.title}`,
-      detail: `Task linked and planned for ${due}`,
+      detail: result.created ? `Task linked and planned for ${due}` : "Linked to the existing task",
     });
   }
   return result.id;
+}
+
+/**
+ * The Mentions "Capture" action made the follow-up task for an article: mark
+ * that article's open finding (saved under any stored copy's URL) as acted.
+ */
+export async function linkMentionFindingsToTask(urls: string[], taskId: string): Promise<number> {
+  let linked = 0;
+  const stamp = nowISO();
+  for (const key of [...new Set(urls.map((url) => `mention|${url}`))]) {
+    for (const d of await db.decisions.where("groupKey").equals(key).toArray()) {
+      if (d.mergedInto || (d.status !== "open" && d.status !== "later")) continue;
+      await persist({
+        ...d,
+        status: "acted",
+        linkedTaskId: taskId,
+        resolvedAt: stamp,
+        deferUntil: undefined,
+        cooldownUntil: cooldownFrom(d.cooldownDays ?? 7),
+        updatedAt: stamp,
+      });
+      linked++;
+    }
+  }
+  return linked;
+}
+
+/**
+ * Home's "Create finding" on an intelligence card: the same identity the
+ * automatic review uses, so one mention or story is one finding.
+ */
+export function intelFindingInput(
+  item: StreamItem,
+  website?: { id: string; name: string },
+  watchWebsiteId?: string,
+): FindingObservation {
+  if (item.kind === "mention") {
+    const title = item.title.slice(0, 80);
+    return {
+      groupKey: `mention|${item.url ?? item.id}`,
+      title: `Respond to mention: ${title}`,
+      context: `${item.source ?? "Web"} — ${item.url ?? ""}`,
+      source: "mention",
+      severity: "medium",
+      websiteId: watchWebsiteId || website?.id,
+      sourceRef: item.id,
+      recommendation: `Reply, amplify or request a link: ${title}`,
+    };
+  }
+  return {
+    groupKey: `story|${canonicalWebUrl(item.url)}`,
+    title: item.title.slice(0, 140),
+    context: `${website ? `Matches ${website.name}. ` : ""}Source: ${item.source ?? "Web"} — ${item.url}`,
+    source: "site",
+    severity: "medium",
+    websiteId: website?.id,
+    sourceRef: item.id,
+    recommendation: website
+      ? `Decide whether ${website.name} should cover or respond to this story`
+      : "Decide whether this story needs a response",
+  };
 }
 
 export async function ignoreDecision(decision: Decision, reason: string): Promise<void> {

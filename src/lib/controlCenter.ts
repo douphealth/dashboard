@@ -18,7 +18,8 @@ import {
   rankStories,
 } from "@/lib/controlCenter.functions";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
-import { buildIntelligenceCapture } from "./intelligenceCapture";
+import { buildIntelligenceCapture, captureIdentityOf } from "./intelligenceCapture";
+import { linkMentionFindingsToTask } from "./decisions";
 import { groupWatchTerms, watchIdentityKey, watchSubjectKey } from "./watchTerms";
 import { stableBootstrapId } from "./bootstrapIdentity";
 import { groupFeedSources } from "./intelligencePresentation";
@@ -30,7 +31,6 @@ import {
   canonicalWebUrl,
   isTrustedAudienceReading,
   matchIdentity,
-  normalizeIntelText,
 } from "@/lib/intelligenceQuality";
 
 const LAST_RUN_KEY = "mc-cc-last-run";
@@ -804,14 +804,6 @@ export const restoreStreamItems = (ids: string[]) => setStreamItemsStatus(ids, "
 export const archiveStreamItem = (id: string) => archiveStreamItems([id]);
 export const restoreStreamItem = (id: string) => restoreStreamItems([id]);
 
-function captureIdentityOf(watchIdentities: ReadonlyMap<string, string>, item: StreamItem) {
-  return JSON.stringify([
-    item.kind, canonicalUrl(item.url), item.kind === "mention"
-      ? watchIdentities.get(item.sourceId || "") || item.sourceId || normalizeIntelText(item.matchedTerm || "")
-      : "",
-  ]);
-}
-
 export async function captureStreamItem(id: string, memberIds: string[] = [id]): Promise<"created" | "exists" | "trash"> {
   const saved = await db.streamItems.get(id);
   if (!saved) throw new Error("This story is no longer saved. Refresh the stream before capturing it.");
@@ -820,27 +812,33 @@ export async function captureStreamItem(id: string, memberIds: string[] = [id]):
   const identityOf = (item: StreamItem) => captureIdentityOf(watchIdentities, item);
   const captureIdentity = identityOf(saved);
   const stableId = await stableBootstrapId("intel-capture-v2", captureIdentity);
+  const websiteId = watches.find(watch => watch.id === saved.sourceId)?.websiteId || "";
   const result = await db.transaction("rw", db.streamItems, db.tasks, async () => {
     const item = await db.streamItems.get(id);
     if (!item) throw new Error("This story is no longer saved. Refresh the stream before capturing it.");
-    const task = { ...buildIntelligenceCapture(attributedArticle(item)), id: stableId };
+    const task = { ...buildIntelligenceCapture(attributedArticle(item), undefined, websiteId), id: stableId };
     // Legacy duplicates can have different archive states, so the visible group's
     // aliases alone cannot prove whether this article was already captured.
     // Match the full mention-rule identity to retain distinct branded follow-ups.
     // The identity includes the kind, so only rows of the same kind can match.
-    const historicalAliases = (await db.streamItems.where("kind").equals(item.kind).toArray())
-      .filter(row => identityOf(row) === captureIdentity).map(row => row.id);
-    const aliases = [...new Set([id, ...memberIds, ...historicalAliases])];
+    const sameKind = await db.streamItems.where("kind").equals(item.kind).toArray();
+    const historical = sameKind.filter(row => identityOf(row) === captureIdentity);
+    const aliases = [...new Set([id, ...memberIds, ...historical.map(row => row.id)])];
+    const members = sameKind.filter(row => memberIds.includes(row.id));
+    const urls = [...new Set([item, ...historical, ...members].map(row => row.url).filter(Boolean))];
     for (const captureId of [stableId, ...aliases.map(value => `intel-capture-${value}`)]) {
       const existing = await db.tasks.get(captureId);
-      if (existing) return { taskId: captureId, outcome: existing.deletedAt ? "trash" as const : "exists" as const };
+      if (existing) return { taskId: captureId, outcome: existing.deletedAt ? "trash" as const : "exists" as const, urls };
     }
     await db.tasks.add(task);
-    return { taskId: task.id, outcome: "created" as const };
+    return { taskId: task.id, outcome: "created" as const, urls };
   });
   if (result.outcome === "created") {
     markCloudRecordDirty("tasks", result.taskId);
     queueCloudPush();
   }
+  // The same article's finding now has its follow-up: one mention, one task.
+  if (saved.kind === "mention" && result.outcome !== "trash")
+    await linkMentionFindingsToTask(result.urls, result.taskId).catch(() => 0);
   return result.outcome;
 }
