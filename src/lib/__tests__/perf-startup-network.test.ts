@@ -51,6 +51,12 @@ describe("calendar connector status (PERF-8)", () => {
     expect(state.gatewayStatus).toHaveBeenCalledTimes(2);
   });
 
+  it("shares one server call between panels that ask at the same time", async () => {
+    const calendar = await import("@/lib/googleCalendar");
+    await Promise.all([calendar.refreshAppCalendarAccount(), calendar.refreshAppCalendarAccount()]);
+    expect(state.gatewayStatus).toHaveBeenCalledTimes(1);
+  });
+
   it("re-checks when the owner presses Connect", async () => {
     const calendar = await import("@/lib/googleCalendar");
     await calendar.refreshAppCalendarAccount();

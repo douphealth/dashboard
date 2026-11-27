@@ -124,12 +124,23 @@ function forgetAppAccount() {
   }
 }
 
+let appAccountCheck: Promise<boolean> | null = null;
+
 export async function refreshAppCalendarAccount(options: { force?: boolean } = {}): Promise<boolean> {
   if (!options.force) {
     if (appAccountReady !== null) return appAccountReady;
     const cached = readCachedAppAccount();
     if (cached !== null) return (appAccountReady = cached);
+    // Several panels ask at once on open; they share one server call.
+    if (appAccountCheck) return appAccountCheck;
   }
+  appAccountCheck = askAppCalendarAccount().finally(() => {
+    appAccountCheck = null;
+  });
+  return appAccountCheck;
+}
+
+async function askAppCalendarAccount(): Promise<boolean> {
   try {
     const { gcalGatewayStatus } = await import("@/lib/googleCalendarGateway.functions");
     const { available } = await gcalGatewayStatus();
