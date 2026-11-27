@@ -157,6 +157,30 @@ describe("the server merges a device's records into the copy (LOOP-4)", () => {
     expect(kv.map.get("collect-config:v1")).toBe(firstConfig);
   });
 
+  it("a copy that only ever came from devices says the calendar was never included, not when it was 'refreshed'", async () => {
+    const kv = memoryKv();
+    const env = briefingEnv(kv);
+    const records = buildDeviceUpload({ now: NOW, lastPullAt: iso(NOW - HOUR), journal: {}, rows: { tasks: [{ id: "t", title: "Call the bank", status: "todo", dueDate: "2026-11-17" }] } });
+    await storeLocalSnapshot(env, records, "Europe/Athens", { lastPullAt: iso(NOW - HOUR) });
+    vi.setSystemTime(NOW + HOUR);
+    await storeLocalSnapshot(env, records, "Europe/Athens", { lastPullAt: iso(NOW - HOUR) });
+    const snap = await openJson<BriefingSnapshot>(kv.map.get("records-snapshot:v2")!, SITE_SECRET);
+    expect(snap.calendarAt).toBeUndefined();
+    const { text } = await composeFromSnapshot(snap, "Europe/Athens", new Date("2026-11-17T05:05:00Z"));
+    expect(text).toContain("Calendar not included");
+    expect(text).not.toContain("Calendar not refreshed since");
+  });
+
+  it("an older copy made before calendarAt existed still counts its own time as the calendar's", async () => {
+    const kv = memoryKv();
+    const env = briefingEnv(kv);
+    const old = { at: iso(NOW - 26 * HOUR), timeZone: "Europe/Athens", records: {}, calendar: { "2026-11-17": [] } };
+    await kv.put("records-snapshot:v2", await sealJson(old, SITE_SECRET));
+    await storeLocalSnapshot(env, {}, "Europe/Athens", { lastPullAt: iso(NOW - HOUR) });
+    const snap = await openJson<BriefingSnapshot>(kv.map.get("records-snapshot:v2")!, SITE_SECRET);
+    expect(snap.calendarAt).toBe(iso(NOW - 26 * HOUR));
+  });
+
   it("refuses a malformed upload without touching the copy", async () => {
     const { kv, env } = await withCopy();
     const before = kv.map.get("records-snapshot:v2");

@@ -666,6 +666,15 @@ export async function saveAppPassword(env: BriefingEnv, email: string, password:
 }
 export async function removeAppPassword(env: BriefingEnv) { await needKv(env).delete(MAIL_KEY); }
 
+/**
+ * When the copy's calendar was last read with Google, or undefined if it never was. Copies made
+ * before `calendarAt` existed always came from Google, so their own time counts.
+ */
+function lastCalendarRead(snap: BriefingSnapshot | null | undefined): string | undefined {
+  if (!snap) return undefined;
+  return snap.calendarAt ?? (snap.source ? undefined : snap.at);
+}
+
 /** Calendar days from today on, from an earlier copy (past days are dropped). */
 function upcomingDays(calendar: Record<string, BriefingCalendarEvent[]> | undefined, today: string) {
   return Object.fromEntries(Object.entries(calendar || {}).filter(([day]) => day >= today));
@@ -707,7 +716,7 @@ export async function storeSnapshot(env: BriefingEnv, accessToken: string, timeZ
     records: mergeBriefingRecords(previous?.records, drive, now.getTime(), "drive", restores),
     // A calendar that cannot be read now keeps the days read before.
     calendar: days ?? upcomingDays(previous?.calendar, today),
-    calendarAt: days ? now.toISOString() : previous?.calendarAt ?? previous?.at,
+    calendarAt: days ? now.toISOString() : lastCalendarRead(previous),
     ...(health.length ? { health, healthAt: now.toISOString() } : previous?.health ? { health: previous.health, healthAt: previous.healthAt } : {}),
     source: "drive",
     ...(Object.keys(restores).length ? { restores } : {}),
@@ -742,7 +751,7 @@ export async function storeLocalSnapshot(env: BriefingEnv, uploaded: unknown, ti
     at: now.toISOString(), timeZone: tz,
     records: mergeBriefingRecords(previous?.records, incoming, now.getTime(), "device", restores),
     calendar: upcomingDays(previous?.calendar, zonedParts(now, tz).date),
-    ...(previous?.calendarAt || previous?.at ? { calendarAt: previous.calendarAt ?? previous.at } : {}),
+    ...(lastCalendarRead(previous) ? { calendarAt: lastCalendarRead(previous) } : {}),
     ...(health.length ? { health, healthAt: now.toISOString() } : previous?.health ? { health: previous.health, healthAt: previous.healthAt } : {}),
     source: "device",
     ...(Object.keys(restores).length ? { restores } : {}),
@@ -796,11 +805,10 @@ export async function composeFromSnapshot(
   const source = mergeCollectedIntoSource(sourceFromBackupRecords(snap?.records || {}), collected);
   // Stories the Worker read in the last 12 hours stand in for reading feeds now.
   const extraNews = collectedNews(collected, now) ?? await trendTopUpCandidates(source.feedSources ?? [], { now }).catch(() => []);
-  const calendarAt = snap?.calendarAt ?? snap?.at;
-  const days = Object.keys(cal).sort();
+  const calendarAt = lastCalendarRead(snap);
   let calendarNote: string | undefined;
   if (snap && !cal[today]) {
-    calendarNote = days.length || snap.calendarAt
+    calendarNote = calendarAt
       ? `Calendar not refreshed since ${localLabel(calendarAt, timeZone)}: open Mission Control signed in to Google to update it.`
       : "Calendar not included: open Mission Control signed in to Google once to add it.";
   } else if (snap && Date.parse(calendarAt || "") < now.getTime() - STALE_DATA_HOURS * 3_600_000) {
