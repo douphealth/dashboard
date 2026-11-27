@@ -18,22 +18,18 @@ import {
   useSEOIssues,
   useStreamByKind,
   useTasks,
-  useSyncHealth,
   useAuditLog,
   usePayments,
   useUpdateItem,
-  useWatchTerms,
-  useWebsites,
 } from "@/hooks/useTableData";
 import {
-  generateDecisions,
   actOnDecision,
   ignoreDecision,
   deferDecision,
-  reopenDueDecisions,
   upsertDecision,
   SEVERITY_STYLE,
 } from "@/lib/decisions";
+import { lastSignalSweepAt, runSignalSweep } from "@/lib/signalSweep";
 import { describeAudit, restoreFromAudit } from "@/lib/audit";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 import { relTime } from "@/components/controlcenter/ui";
@@ -72,11 +68,7 @@ export default function DecisionsPage() {
   // Findings only use mentions; the kind index keeps Trends writes from re-rendering this page.
   const streamItems = useStreamByKind("mention");
   const tasks = useTasks();
-  const health = useSyncHealth();
   const payments = usePayments();
-  // Mention findings skip own-site pages and muted publishers, as Mentions does.
-  const websites = useWebsites();
-  const watchTerms = useWatchTerms();
   const audit = useAuditLog(40);
   const updateItem = useUpdateItem();
   const navigate = useNavigationStore((state) => state.setActiveSection);
@@ -94,6 +86,11 @@ export default function DecisionsPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [lastScan, setLastScan] = useState<string | null>(null);
+  useEffect(() => {
+    void lastSignalSweepAt()
+      .then(setLastScan)
+      .catch(() => undefined);
+  }, []);
   const [dismiss, setDismiss] = useState<Decision | null>(null);
   const [reason, setReason] = useState("");
   const [adding, setAdding] = useState(false);
@@ -145,20 +142,17 @@ export default function DecisionsPage() {
   }
   function scan() {
     void operation(async () => {
-      const reopened = await reopenDueDecisions();
-      const created = await generateDecisions({
-        seoIssues,
-        mentions: streamItems,
-        tasks,
-        health,
-        payments,
-        websites,
-        watchTerms,
-      });
-      setLastScan(new Date().toISOString());
-      toast.success(`${created} new findings · ${reopened} due for review`, {
-        description:
-          "Checked saved source records. Refresh the source workspaces for new external observations.",
+      const result = await runSignalSweep({ force: true });
+      setLastScan(await lastSignalSweepAt());
+      const parts = [
+        `${result.created} new`,
+        `${result.cleared} cleared`,
+        `${result.reopened + result.regressed} reopened`,
+      ];
+      toast.success(`Findings reviewed: ${parts.join(" · ")}`, {
+        description: result.deferred
+          ? `${result.deferred} more will be added on the next review (at most 10 new findings at a time).`
+          : "Checked saved source records. Refresh the source workspaces for new external observations.",
       });
     });
   }
@@ -227,14 +221,14 @@ export default function DecisionsPage() {
           </span>
         </summary>
         <p>
-          Reviews use saved source records. Refresh Trends, Mentions, Audience or your connected
-          tools for new observations. Findings preserve the original context; linking a task records
-          the next action without certifying the issue is fixed.
+          Saved source records are reviewed automatically about every 30 minutes while the app is
+          open. Problems a source no longer reports move to Cleared. Findings preserve the original
+          context; linking a task records the next action without certifying the issue is fixed.
         </p>
         <p>
           {lastScan
-            ? `Last review in this session: ${relTime(lastScan)}`
-            : "Run Review saved evidence to scan the available records."}
+            ? `Last review on this device: ${relTime(lastScan)}`
+            : "The first automatic review runs shortly after the app opens."}
         </p>
       </details>
       <section className="space-y-3 rounded-2xl border border-border bg-card p-4">

@@ -1,7 +1,9 @@
 // Shell-level background collection: Trends, Mentions and Audience refresh
 // when their saved data is stale, whichever page is open, so Home and the
-// morning email do not depend on visiting each page.
+// morning email do not depend on visiting each page. The signal sweep then
+// turns saved signals into findings (see signalSweep.ts).
 import { useEffect } from "react";
+import type { SweepScheduler } from "@/lib/signalSweep";
 import { db } from "@/lib/db";
 import { BACKGROUND_STALE_MS, staleAudienceIds, staleCollectors } from "@/lib/backgroundCollection";
 
@@ -9,6 +11,7 @@ import { BACKGROUND_STALE_MS, staleAudienceIds, staleCollectors } from "@/lib/ba
 const START_DELAY_MS = 15_000;
 let lastCheckAt = 0;
 let checking = false;
+let sweep: SweepScheduler | null = null;
 
 async function collectIfStale() {
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
@@ -32,6 +35,8 @@ async function collectIfStale() {
   if (stale.mentions) await runMentionCollector(false, { staleOnly: true }).catch(() => undefined);
   const audienceIds = stale.audience ? staleAudienceIds({ now, audienceAccounts }) : [];
   if (audienceIds.length) await runAudienceCollector(audienceIds).catch(() => undefined);
+  // New mentions and readings become findings now rather than at the next pass.
+  sweep?.afterCollection();
 }
 
 function whenIdle(task: () => void) {
@@ -64,7 +69,19 @@ export function useBackgroundIntelligence() {
       if (document.visibilityState === "visible") run();
     };
     document.addEventListener("visibilitychange", onVisibility);
+    // Loaded on demand so the findings engine stays out of the shell's first bundle.
+    let cancelled = false;
+    void import("@/lib/signalSweep")
+      .then(async ({ installSignalSweep }) => {
+        const installed = await installSignalSweep();
+        if (cancelled) installed.stop();
+        else sweep = installed;
+      })
+      .catch(() => undefined);
     return () => {
+      cancelled = true;
+      sweep?.stop();
+      sweep = null;
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };

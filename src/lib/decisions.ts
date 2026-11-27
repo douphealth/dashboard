@@ -702,6 +702,15 @@ export async function generateDecisions(input: {
   return (await applyObservations(observations)).created;
 }
 
+/** Findings waiting for the owner's call: open ones and deferred ones now due. */
+export function findingsToDecide(decisions: readonly Decision[], today: string): number {
+  return decisions.filter(
+    (d) =>
+      !d.mergedInto &&
+      (d.status === "open" || (d.status === "later" && (d.deferUntil ?? today) <= today)),
+  ).length;
+}
+
 export const SEVERITY_STYLE: Record<Decision["severity"], string> = {
   critical: "text-red-600 bg-red-500/10 border-red-500/20",
   high: "text-orange-600 bg-orange-500/10 border-orange-500/20",
