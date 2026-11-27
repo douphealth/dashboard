@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { loadEnv, defineConfig, searchForWorkspaceRoot } from "vite";
@@ -27,6 +28,31 @@ async function nitroPlugin() {
   } as Parameters<typeof nitro>[0]);
 }
 
+// Sources whose constants decide what the starter-catalog bootstrap seeds. Their hash lets
+// src/lib/bootstrapGuard.ts skip the bootstrap on app opens when nothing it depends on
+// changed. Development builds get no fingerprint, so the bootstrap runs on every open there.
+const CATALOG_SOURCES = [
+  "src/lib/portfolioBootstrap.ts",
+  "src/lib/workspaceBootstrap.ts",
+  "src/lib/appPortfolio.ts",
+  "src/lib/repoCatalog.ts",
+  "src/lib/watchTerms.ts",
+  "src/lib/starterFeedSources.ts",
+  "src/lib/bootstrapIdentity.ts",
+  "src/lib/bootstrapPreferences.ts",
+  "src/lib/bootstrapGuard.ts",
+  "src/lib/intelligenceQuality.ts",
+  "src/lib/intelligenceRunQuality.ts",
+];
+function catalogFingerprint(): string {
+  const hash = crypto.createHash("sha256");
+  for (const file of CATALOG_SOURCES) {
+    hash.update(file);
+    hash.update(fs.readFileSync(path.resolve(process.cwd(), file)));
+  }
+  return hash.digest("hex").slice(0, 24);
+}
+
 // node_modules may be a symlink to a directory outside the project (sandbox
 // installs live in /persist). Vite 8 refuses to load files outside the allowed
 // roots, which breaks Nitro's dev entry, so allow the real install path too.
@@ -38,7 +64,10 @@ function realNodeModules(): string[] {
   }
 }
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
+  define: {
+    __MC_CATALOG_FINGERPRINT__: JSON.stringify(command === "build" ? catalogFingerprint() : ""),
+  },
   server: {
     // The managed development preview forwards this explicit host.
     allowedHosts: ["terminal.local"],
@@ -61,4 +90,4 @@ export default defineConfig({
       entities: path.resolve(process.cwd(), "node_modules/entities"),
     },
   },
-});
+}));

@@ -57,37 +57,91 @@ export function isSameBuild(
   return norm(row.name) === norm(seed.name);
 }
 
-async function putIfMissing<T extends { id: string }>(
-  table: any,
-  collection: string,
-  exists: () => Promise<boolean>,
-  record: Omit<T, "id">,
-  preferenceId?: string,
-) {
-  const values = record as Record<string, unknown>;
-  const identity =
-    collection === "buildProjects"
-      ? buildIdentity(values as Parameters<typeof buildIdentity>[0])
-      : collection === "ideas"
-        ? values.title
-        : values.url;
-  // A seed with no identity can never be recognised again, so it is not created.
-  // It must also never abort the stages after it (feeds, watch rules, SEO profiles).
-  if (typeof identity !== "string" || !identity.trim()) {
-    console.warn(`Skipped a starter record without an identity (${collection})`);
-    return false;
-  }
-  const id = await stableBootstrapId(`seed-${collection}`, identity.trim().toLowerCase());
-  const created = await db.transaction("rw", table, db.settings, async () => {
-    if (preferenceId && (await db.settings.get(preferenceId))?.bootstrapSeedPreference?.dismissed) return false;
-    if (await exists() || await table.get(id)) return false;
-    await table.add({ ...record, id });
-    return true;
-  });
-  if (created) markCloudRecordDirty(collection, id);
-  return created;
+interface SeedPlan<T extends { id: string }> {
+  record: Omit<T, "id">;
+  id: string;
+  preferenceId?: string;
 }
 
+function seedIdentity(collection: string, record: Record<string, unknown>): unknown {
+  return collection === "buildProjects"
+    ? buildIdentity(record as Parameters<typeof buildIdentity>[0])
+    : collection === "ideas"
+      ? record.title
+      : record.url;
+}
+
+/**
+ * Stable ids (and dismissal preference ids) are derived before any transaction opens:
+ * awaiting crypto inside a Dexie transaction would let it commit early.
+ */
+async function planSeeds<T extends { id: string }>(
+  collection: string,
+  records: ReadonlyArray<Omit<T, "id">>,
+  preferenceIdOf?: (record: Omit<T, "id">) => Promise<string>,
+): Promise<Array<SeedPlan<T>>> {
+  const plans: Array<SeedPlan<T>> = [];
+  for (const record of records) {
+    const identity = seedIdentity(collection, record as Record<string, unknown>);
+    // A seed with no identity can never be recognised again, so it is not created.
+    // It must also never abort the stages after it (feeds, watch rules, SEO profiles).
+    if (typeof identity !== "string" || !identity.trim()) {
+      console.warn(`Skipped a starter record without an identity (${collection})`);
+      continue;
+    }
+    plans.push({
+      record,
+      id: await stableBootstrapId(`seed-${collection}`, identity.trim().toLowerCase()),
+      preferenceId: preferenceIdOf ? await preferenceIdOf(record) : undefined,
+    });
+  }
+  return plans;
+}
+
+/**
+ * Adds every missing seed of one table in a single read-write transaction: the table and
+ * the dismissal preferences are read once, so cross-tab safety is kept (check and add stay
+ * in one transaction) without a whole-table scan per catalog item.
+ */
+async function addMissingSeeds<T extends { id: string }>(
+  table: any,
+  collection: string,
+  plans: Array<SeedPlan<T>>,
+  matcher: (rows: T[]) => (record: Omit<T, "id">) => boolean,
+): Promise<boolean> {
+  if (!plans.length) return false;
+  const preferenceIds = [...new Set(plans.map((plan) => plan.preferenceId).filter(Boolean))] as string[];
+  const created: string[] = await db.transaction("rw", table, db.settings, async () => {
+    const rows: T[] = await table.toArray();
+    const ids = new Set(rows.map((row) => row.id));
+    const preferences = preferenceIds.length ? await db.settings.bulkGet(preferenceIds) : [];
+    const dismissed = new Set(
+      preferences
+        .filter((row) => row?.bootstrapSeedPreference?.dismissed)
+        .map((row) => row!.id),
+    );
+    let exists = matcher(rows);
+    const added: string[] = [];
+    for (const plan of plans) {
+      if (plan.preferenceId && dismissed.has(plan.preferenceId)) continue;
+      if (ids.has(plan.id) || exists(plan.record)) continue;
+      const row = { ...plan.record, id: plan.id } as T;
+      await table.add(row);
+      rows.push(row);
+      ids.add(plan.id);
+      exists = matcher(rows);
+      added.push(plan.id);
+    }
+    return added;
+  });
+  created.forEach((id) => markCloudRecordDirty(collection, id));
+  return created.length > 0;
+}
+
+function byLowerUrl<T extends { url: string }>(rows: T[]) {
+  const urls = new Set(rows.map((row) => (row.url || "").toLowerCase()));
+  return (record: Omit<T, "id">) => urls.has((record.url || "").toLowerCase());
+}
 
 async function ensureGitHubCatalog() {
   const seeds = await Promise.all(GITHUB_REPO_CATALOG.map(async catalog => ({
@@ -388,22 +442,35 @@ const WATCH_DOMAINS = [
 ];
 
 async function ensureSeoControlData(websites: Website[]) {
-  for (const website of websites) {
-    const id = await stableBootstrapId("seed-seo-profile", website.id);
-    const created = await db.transaction("rw", db.seoProfiles, async () => {
-      if (await db.seoProfiles.where("websiteId").equals(website.id).first() || await db.seoProfiles.get(id)) return false;
-      const record: SEOProfile = {
-        id, websiteId: website.id, priority: website.priority || "medium",
-        gscProperty: "", bingSiteUrl: website.url, ga4Property: "", primaryCountry: "",
-        targetLanguages: ["en"], trackedQueries: [], syncStatus: "not-configured",
-        notes: "Portfolio profile seeded from verified website inventory. Metrics remain empty until real GSC/Bing/GA4/crawl evidence is imported or connected.",
-        createdAt: now(), updatedAt: now(),
-      };
-      await db.seoProfiles.add(record);
-      return true;
-    });
-    if (created) markCloudRecordDirty("seoProfiles", id);
-  }
+  // Ids first (crypto must not run inside the transaction), then one read and one
+  // transaction for every website instead of one of each per website.
+  const seeds = await Promise.all(
+    websites.map(async (website) => ({ website, id: await stableBootstrapId("seed-seo-profile", website.id) })),
+  );
+  const createdProfiles = seeds.length
+    ? await db.transaction("rw", db.seoProfiles, async () => {
+        const profiles = await db.seoProfiles.toArray();
+        const profiledSites = new Set(profiles.map((profile) => profile.websiteId));
+        const profileIds = new Set(profiles.map((profile) => profile.id));
+        const added: string[] = [];
+        for (const { website, id } of seeds) {
+          if (profiledSites.has(website.id) || profileIds.has(id)) continue;
+          const record: SEOProfile = {
+            id, websiteId: website.id, priority: website.priority || "medium",
+            gscProperty: "", bingSiteUrl: website.url, ga4Property: "", primaryCountry: "",
+            targetLanguages: ["en"], trackedQueries: [], syncStatus: "not-configured",
+            notes: "Portfolio profile seeded from verified website inventory. Metrics remain empty until real GSC/Bing/GA4/crawl evidence is imported or connected.",
+            createdAt: now(), updatedAt: now(),
+          };
+          await db.seoProfiles.add(record);
+          profiledSites.add(website.id);
+          profileIds.add(id);
+          added.push(id);
+        }
+        return added;
+      })
+    : [];
+  createdProfiles.forEach((id) => markCloudRecordDirty("seoProfiles", id));
 
   // Historical portfolio audits are useful context, but they are not live facts.
   // Older builds seeded these records as active issues/actions, which polluted
@@ -464,120 +531,76 @@ async function upgradeStarterFeedTopics() {
 export async function ensureWorkspaceBootstrap() {
   let changed = await ensureGitHubCatalog();
 
-  for (const app of APP_FUNNEL_CATALOG) {
-    changed =
-      (await putIfMissing<BuildProject>(
-        db.buildProjects,
-        "buildProjects",
-        async () => Boolean(await db.buildProjects.filter((row) => isSameBuild(row, app)).first()),
-        app,
-      )) || changed;
-  }
-
-  for (const build of INTERNAL_BUILDS) {
-    changed =
-      (await putIfMissing<BuildProject>(
-        db.buildProjects,
-        "buildProjects",
-        async () => Boolean(await db.buildProjects.filter((row) => isSameBuild(row, build)).first()),
-        build,
-      )) || changed;
-  }
-
-  for (const link of LINKS) {
-    changed =
-      (await putIfMissing<LinkItem>(
-        db.links,
-        "links",
-        async () =>
-          Boolean(
-            await db.links
-              .filter((row) => row.url.toLowerCase() === link.url.toLowerCase())
-              .first(),
-          ),
-        link,
-      )) || changed;
-  }
+  const buildPlans = await planSeeds<BuildProject>("buildProjects", [
+    ...APP_FUNNEL_CATALOG,
+    ...INTERNAL_BUILDS,
+  ]);
+  changed =
+    (await addMissingSeeds<BuildProject>(
+      db.buildProjects,
+      "buildProjects",
+      buildPlans,
+      (rows) => (seed) => rows.some((row) => isSameBuild(row, seed)),
+    )) || changed;
 
   const portfolioWebsites = await db.websites.toArray();
-  for (const website of portfolioWebsites) {
-    const verifiedLinks: Array<Omit<LinkItem, "id">> = [
-      {
-        title: website.name,
-        url: website.url,
-        category: "Websites",
-        status: "active",
-        description: website.primaryGoal || website.niche || website.notes || "Portfolio website",
-        dateAdded: today(),
-        pinned: website.priority === "critical",
-        favicon: website.favicon,
-        tags: ["portfolio", "production", ...(website.tags || [])],
-      },
-      ...(website.appUrls || []).map((url) => ({
-        title: website.name + " · " + domainOf(url),
-        url,
-        category: "Apps",
-        status: "active" as const,
-        description: "Production app/funnel connected to " + website.name,
-        dateAdded: today(),
-        pinned: website.priority === "critical",
-        tags: ["portfolio", "app", "production"],
-      })),
-    ];
-
-    for (const link of verifiedLinks) {
-      changed =
-        (await putIfMissing<LinkItem>(
-          db.links,
-          "links",
-          async () =>
-            Boolean(
-              await db.links
-                .filter((row) => row.url.toLowerCase() === link.url.toLowerCase())
-                .first(),
-            ),
-          link,
-        )) || changed;
-    }
-  }
+  const websiteLinks: Array<Omit<LinkItem, "id">> = portfolioWebsites.flatMap((website) => [
+    {
+      title: website.name,
+      url: website.url,
+      category: "Websites",
+      status: "active" as const,
+      description: website.primaryGoal || website.niche || website.notes || "Portfolio website",
+      dateAdded: today(),
+      pinned: website.priority === "critical",
+      favicon: website.favicon,
+      tags: ["portfolio", "production", ...(website.tags || [])],
+    },
+    ...(website.appUrls || []).map((url) => ({
+      title: website.name + " · " + domainOf(url),
+      url,
+      category: "Apps",
+      status: "active" as const,
+      description: "Production app/funnel connected to " + website.name,
+      dateAdded: today(),
+      pinned: website.priority === "critical",
+      tags: ["portfolio", "app", "production"],
+    })),
+  ]);
+  const linkPlans = await planSeeds<LinkItem>("links", [...LINKS, ...websiteLinks]);
+  changed = (await addMissingSeeds<LinkItem>(db.links, "links", linkPlans, byLowerUrl)) || changed;
 
   changed = (await upgradeStarterFeedTopics()) || changed;
-  for (const feed of FEED_SOURCES) {
-    changed =
-      (await putIfMissing<FeedSource>(
-        db.feedSources,
-        "feedSources",
-        async () => Boolean(await db.feedSources.filter((row) => row.url.toLowerCase() === feed.url.toLowerCase()).first()),
-        feed,
-        await seedPreferenceId("feedSources", canonicalWebUrl(feed.url)),
-      )) || changed;
-  }
+  const feedPlans = await planSeeds<FeedSource>("feedSources", FEED_SOURCES, (feed) =>
+    seedPreferenceId("feedSources", canonicalWebUrl(feed.url)),
+  );
+  changed =
+    (await addMissingSeeds<FeedSource>(db.feedSources, "feedSources", feedPlans, byLowerUrl)) ||
+    changed;
 
-  for (const health of SYNC_HEALTH_SEEDS) {
-    const created = await db.transaction("rw", db.syncHealth, async () => {
-      if (await db.syncHealth.get(health.id)) return false;
+  const createdHealth = await db.transaction("rw", db.syncHealth, async () => {
+    const existing = await db.syncHealth.bulkGet(SYNC_HEALTH_SEEDS.map((health) => health.id));
+    const added: string[] = [];
+    for (const [index, health] of SYNC_HEALTH_SEEDS.entries()) {
+      if (existing[index]) continue;
       await db.syncHealth.add(health);
-      return true;
-    });
-    if (created) {
-      markCloudRecordDirty("syncHealth", health.id);
-      changed = true;
+      added.push(health.id);
     }
-  }
+    return added;
+  });
+  createdHealth.forEach((id) => markCloudRecordDirty("syncHealth", id));
+  changed = createdHealth.length > 0 || changed;
 
   // Every portfolio website gets a domain rule (with its spoken name as an alias);
   // the original list remains a fallback for a device whose websites are not loaded.
   changed = (await ensurePortfolioWatchTerms(portfolioWebsites, WATCH_DOMAINS)) || changed;
 
-  for (const idea of IDEAS) {
-    changed =
-      (await putIfMissing<Idea>(
-        db.ideas,
-        "ideas",
-        async () => Boolean(await db.ideas.filter((row) => row.title === idea.title).first()),
-        idea,
-      )) || changed;
-  }
+  const ideaPlans = await planSeeds<Idea>("ideas", IDEAS);
+  changed =
+    (await addMissingSeeds<Idea>(db.ideas, "ideas", ideaPlans, (rows) => {
+      const titles = new Set(rows.map((row) => row.title));
+      return (idea) => titles.has(idea.title);
+    })) || changed;
 
   await ensureSeoControlData(await db.websites.toArray());
 
