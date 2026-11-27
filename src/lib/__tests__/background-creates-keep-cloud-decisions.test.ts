@@ -419,3 +419,242 @@ describe("background creates are fill-only (MERGE-1)", () => {
     });
   });
 });
+
+// R3-1: automatic lifecycle writes (the sweep clearing or retiring a finding, the Worker merge
+// resolving an issue) on a row the cloud has never received stay fill-only, like its create.
+describe("background lifecycle writes before the first connect (R3-1)", () => {
+  const ignoredOnPhone = (id: string, old: string) => ({
+    [`decisions::${id}`]: {
+      deleted: false,
+      updatedAt: old,
+      data: {
+        id,
+        groupKey: "mention|https://blog.test/review",
+        title: "Respond to mention: Example.com reviewed",
+        context: "x",
+        source: "mention",
+        severity: "medium",
+        status: "ignored",
+        resolutionNote: "Spam blog, never respond",
+        resolvedAt: old,
+        cooldownUntil: "2026-12-10",
+        linkedTaskId: "task-from-phone",
+        occurrences: 3,
+        regressions: 0,
+        createdAt: "2026-11-01T09:00:00.000Z",
+        updatedAt: old,
+      },
+    },
+  });
+
+  async function watchExampleCom(now: string) {
+    const { db } = await import("@/lib/db");
+    await db.watchTerms.put({
+      id: "w",
+      term: "example.com",
+      type: "domain",
+      enabled: true,
+      createdAt: now,
+    } as never);
+  }
+
+  it("a finding whose mention vanished before the first connect keeps the phone's decision", async () => {
+    const sync = await import("@/lib/cloudSync");
+    const { db } = await import("@/lib/db");
+    const { runSignalSweep } = await import("@/lib/signalSweep");
+    const { stableBootstrapId } = await import("@/lib/bootstrapIdentity");
+    const now = new Date().toISOString();
+    await watchExampleCom(now);
+    await db.streamItems.put(
+      mentionOf("m1", "https://blog.test/review", "Example.com reviewed", now) as never,
+    );
+    expect((await runSignalSweep({ force: true })).created).toBe(1);
+    // The mention is gone by the next pass, so the sweep clears the finding here.
+    await db.streamItems.delete("m1");
+    const later = await runSignalSweep({
+      force: true,
+      now: new Date(Date.now() + 26 * 3_600_000),
+    });
+    expect(later.cleared).toBe(1);
+    await settle();
+    const id = await stableBootstrapId("decision-v1", "mention|https://blog.test/review");
+    expect((await db.decisions.get(id))?.status).toBe("cleared");
+    expect(await db.syncJournal.get(`decisions::${id}`)).toMatchObject({
+      createOnly: true,
+      fields: [],
+    });
+    const old = "2026-11-10T09:00:00.000Z";
+    otherDevice("phone", ignoredOnPhone(id, old), old);
+    signIn();
+    await settle();
+    expect((await sync.flushCloudChanges()).ok).toBe(true);
+    await settle();
+    expect(await db.decisions.get(id)).toMatchObject({
+      status: "ignored",
+      resolutionNote: "Spam blog, never respond",
+      cooldownUntil: "2026-12-10",
+      linkedTaskId: "task-from-phone",
+    });
+    for (const copy of driveCopies(`decisions::${id}`))
+      expect(copy).toMatchObject({
+        status: "ignored",
+        resolutionNote: "Spam blog, never respond",
+        cooldownUntil: "2026-12-10",
+      });
+  });
+
+  it("the cleared finding still goes up whole when the cloud has no copy", async () => {
+    const sync = await import("@/lib/cloudSync");
+    const { db } = await import("@/lib/db");
+    const { runSignalSweep } = await import("@/lib/signalSweep");
+    const { stableBootstrapId } = await import("@/lib/bootstrapIdentity");
+    const now = new Date().toISOString();
+    await watchExampleCom(now);
+    await db.streamItems.put(
+      mentionOf("m1", "https://blog.test/review", "Example.com reviewed", now) as never,
+    );
+    await runSignalSweep({ force: true });
+    await db.streamItems.delete("m1");
+    await runSignalSweep({ force: true, now: new Date(Date.now() + 26 * 3_600_000) });
+    await settle();
+    const id = await stableBootstrapId("decision-v1", "mention|https://blog.test/review");
+    signIn();
+    await settle();
+    expect((await sync.flushCloudChanges()).ok).toBe(true);
+    expect(driveCopies(`decisions::${id}`)).toEqual([
+      expect.objectContaining({
+        status: "cleared",
+        resolutionNote: expect.stringMatching(/^Cleared automatically/),
+      }),
+    ]);
+  });
+
+  it("an owner's decision made here before the first connect still syncs its fields", async () => {
+    const sync = await import("@/lib/cloudSync");
+    const { db } = await import("@/lib/db");
+    const { runSignalSweep } = await import("@/lib/signalSweep");
+    const { ignoreDecision } = await import("@/lib/decisions");
+    const { stableBootstrapId } = await import("@/lib/bootstrapIdentity");
+    const now = new Date().toISOString();
+    await watchExampleCom(now);
+    await db.streamItems.put(
+      mentionOf("m1", "https://blog.test/review", "Example.com reviewed", now) as never,
+    );
+    await runSignalSweep({ force: true });
+    const id = await stableBootstrapId("decision-v1", "mention|https://blog.test/review");
+    await ignoreDecision((await db.decisions.get(id))!, "Not relevant to us");
+    await settle();
+    const entry = await db.syncJournal.get(`decisions::${id}`);
+    expect(entry).toMatchObject({ createOnly: true });
+    expect(entry?.fields).toEqual(expect.arrayContaining(["status", "resolutionNote"]));
+    // Another device saw the same mention and left it open.
+    const old = "2026-11-10T09:00:00.000Z";
+    const open = ignoredOnPhone(id, old);
+    Object.assign(open[`decisions::${id}`].data, {
+      status: "open",
+      resolutionNote: undefined,
+      resolvedAt: undefined,
+      cooldownUntil: undefined,
+      linkedTaskId: undefined,
+    });
+    otherDevice("phone", JSON.parse(JSON.stringify(open)), old);
+    signIn();
+    await settle();
+    expect((await sync.flushCloudChanges()).ok).toBe(true);
+    await settle();
+    expect(await db.decisions.get(id)).toMatchObject({
+      status: "ignored",
+      resolutionNote: "Not relevant to us",
+    });
+  });
+
+  it("a Worker check that passes before the first connect keeps an SEO issue ignored elsewhere", async () => {
+    const sync = await import("@/lib/cloudSync");
+    const { db } = await import("@/lib/db");
+    const { stableBootstrapId } = await import("@/lib/bootstrapIdentity");
+    const { applyCollectedResults } = await import("@/lib/backgroundJobs/applyCollected");
+    const { nextSiteHealth } = await import("@/lib/backgroundJobs/siteHealth");
+    const site = { id: "portfolio-site-gear", name: "Gear", url: "https://gear.test" };
+    await db.websites.put({ ...site, status: "active" } as never);
+    const probe = (at: string, noindex: boolean) =>
+      ({
+        url: site.url,
+        ok: true,
+        status: 200,
+        server: "nginx",
+        noindex,
+        robots: { found: true, blocksAll: false, sitemapLinks: 1 },
+        error: null,
+        checkedAt: at,
+      }) as never;
+    const h1 = nextSiteHealth(
+      site,
+      probe("2026-11-26T03:17:00Z", true),
+      undefined,
+      new Date("2026-11-26T03:17:00Z"),
+    );
+    const h2 = nextSiteHealth(
+      site,
+      probe("2026-11-26T03:32:00Z", true),
+      h1,
+      new Date("2026-11-26T03:32:00Z"),
+    );
+    await applyCollectedResults({
+      siteHealth: { at: h2.checkedAt, sites: { [site.id]: h2 } },
+    } as never);
+    const h3 = nextSiteHealth(
+      site,
+      probe("2026-11-27T03:17:00Z", false),
+      h2,
+      new Date("2026-11-27T03:17:00Z"),
+    );
+    await applyCollectedResults({
+      siteHealth: { at: h3.checkedAt, sites: { [site.id]: h3 } },
+    } as never);
+    const id = await stableBootstrapId("site-health-v1", `${site.id}|noindex`);
+    expect((await db.seoIssues.get(id))?.status).toBe("resolved");
+    await settle();
+    expect(await db.syncJournal.get(`seoIssues::${id}`)).toMatchObject({
+      createOnly: true,
+      fields: [],
+    });
+    const old = "2026-11-20T09:00:00.000Z";
+    otherDevice(
+      "desktop",
+      {
+        [`seoIssues::${id}`]: {
+          deleted: false,
+          updatedAt: old,
+          data: {
+            id,
+            websiteId: site.id,
+            title: "Homepage is set to noindex",
+            category: "indexing",
+            severity: "critical",
+            status: "ignored",
+            url: site.url,
+            observedAt: old,
+            source: "crawl",
+            evidence: "staging copy, intentionally noindex",
+            createdAt: old,
+            updatedAt: old,
+          },
+        },
+      },
+      old,
+    );
+    signIn();
+    await settle();
+    expect((await sync.flushCloudChanges()).ok).toBe(true);
+    await settle();
+    expect(await db.seoIssues.get(id)).toMatchObject({
+      status: "ignored",
+      evidence: "staging copy, intentionally noindex",
+    });
+    for (const copy of driveCopies(`seoIssues::${id}`))
+      expect(copy).toMatchObject({
+        status: "ignored",
+        evidence: "staging copy, intentionally noindex",
+      });
+  });
+});

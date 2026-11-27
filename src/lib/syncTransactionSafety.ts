@@ -3,16 +3,26 @@ export interface CompletableTransaction {
   on: (event: 'complete', callback: () => void) => unknown;
 }
 
-/** Coalesce row operations until the whole native transaction commits. */
+/**
+ * Coalesce row operations until the whole native transaction commits. A transaction marked
+ * `background` holds automatic writes (the signal sweep, the Worker merge), so its changes are
+ * published with that flag.
+ */
 export function createCommittedMutationBuffer(
-  publish: (changes: ReadonlyMap<string, JournalOperation>, fields: ReadonlyMap<string, string[] | undefined>) => void,
+  publish: (
+    changes: ReadonlyMap<string, JournalOperation>,
+    fields: ReadonlyMap<string, string[] | undefined>,
+    background: boolean,
+  ) => void,
 ) {
   const pending = new WeakMap<object, Map<string, JournalOperation>>();
   // Changed field names per record; undefined means the whole record (create, delete or unknown).
   const changedFields = new WeakMap<object, Map<string, Set<string> | null>>();
   const ignored = new WeakSet<object>();
+  const automatic = new WeakSet<object>();
   return {
     ignore(transaction: object) { ignored.add(transaction); },
+    background(transaction: object) { automatic.add(transaction); },
     stage(transaction: CompletableTransaction, recordKey: string, operation: JournalOperation, fields?: readonly string[]) {
       if (ignored.has(transaction)) return;
       let batch = pending.get(transaction);
@@ -26,7 +36,11 @@ export function createCommittedMutationBuffer(
         transaction.on('complete', () => {
           pending.delete(transaction);
           changedFields.delete(transaction);
-          publish(committed, new Map([...committedFields].map(([k, v]) => [k, v ? [...v] : undefined])));
+          publish(
+            committed,
+            new Map([...committedFields].map(([k, v]) => [k, v ? [...v] : undefined])),
+            automatic.has(transaction),
+          );
         });
       }
       const seen = batchFields.has(recordKey);
