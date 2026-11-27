@@ -80,7 +80,7 @@ export function capturedChangeIsCurrent(
     (current.revision || current.changedAt) === (captured.revision || captured.changedAt);
 }
 
-export type PendingOutcome = 'local' | 'merged' | 'remote-delete';
+export type PendingOutcome = 'local' | 'merged' | 'remote-delete' | 'remote';
 /**
  * Settle a pending local change against the newest cloud copy.
  *
@@ -91,6 +91,9 @@ export type PendingOutcome = 'local' | 'merged' | 'remote-delete';
  *   top of the cloud copy, so a stale device can never undo newer edits.
  * - Deletes are sticky: a concurrent edit never brings back a record deleted on
  *   another device, unless the local copy was created after that delete.
+ * - An empty field list means nothing changed here beyond creating the row (a
+ *   background create of an id that names what it describes, such as a finding):
+ *   a cloud copy this device had not seen stays exactly as it is.
  */
 export function resolvePendingChange(
   local: RemoteRecord,
@@ -109,6 +112,7 @@ export function resolvePendingChange(
     }
     return { record: remote, outcome: 'remote-delete' };
   }
+  if (options.fields && options.fields.length === 0) return { record: remote, outcome: 'remote' };
   const remoteData = remote.data || {};
   let data: Record<string, unknown>;
   if (options.fields) {

@@ -19,7 +19,7 @@ import type { Table } from 'dexie';
 export type CloudStatus = 'signed-out' | 'connecting' | 'syncing' | 'synced' | 'offline' | 'error';
 export type RecordSyncState = 'saved' | 'pending' | 'failed' | 'local-only';
 type DirtyOperation = 'put' | 'delete';
-type DirtyRecord = { operation: DirtyOperation; changedAt: string; revision?: string; fields?: string[]; inferred?: boolean };
+type DirtyRecord = { operation: DirtyOperation; changedAt: string; revision?: string; fields?: string[]; inferred?: boolean; createOnly?: boolean };
 type DirtyRecordMap = Record<string, DirtyRecord>;
 type SyncResult = { ok: boolean; restored: number; remoteRows: number; repairedQueueEntries?: number; error?: string };
 type DriveFile = { id: string; name: string; modifiedTime: string };
@@ -169,11 +169,20 @@ function newChange(operation: DirtyOperation): DirtyRecord {
  * A new pending change, carrying the union of field names changed since the last
  * successful sync. `fields: undefined` means the whole record. `inferred` marks a
  * change queued without field details; the database hook supplies them later.
+ * `createOnly` marks a background create that only fills a row the cloud lacks
+ * (`fields: []`); the database hook's whole-record entry for that create never widens it.
  */
-function nextChange(recordKey: string, operation: DirtyOperation, fields?: readonly string[], inferred = false): DirtyRecord {
+function nextChange(recordKey: string, operation: DirtyOperation, fields?: readonly string[], inferred = false, createOnly = false): DirtyRecord {
   const change = newChange(operation);
   if (operation === 'delete') return change;
   const previous = readDirty()[recordKey];
+  const fillOnly = previous?.operation === 'put' && previous.createOnly;
+  if (createOnly || (fillOnly && !inferred && !fields)) {
+    change.createOnly = true;
+    change.fields = previous?.operation === 'put' && previous.fields ? [...previous.fields] : [];
+    return change;
+  }
+  if (fillOnly) change.createOnly = true;
   if (inferred) {
     if (previous?.operation === 'put') { if (previous.fields) change.fields = previous.fields; if (previous.inferred) change.inferred = true; }
     else if (!previous) change.inferred = true;
@@ -446,7 +455,8 @@ async function syncCycle(): Promise<SyncResult> {
         fields: change.inferred ? undefined : change.fields,
         seenRemote: !!remoteRecord && seenRevisions.get(recordKey) === revisionOf(remoteRecord),
       });
-      if (differsFromRemote) {
+      // A fill-only create that the cloud already holds changes nothing there and loses nothing here.
+      if (differsFromRemote && resolved.outcome !== 'remote') {
         const conflictId = `sync-conflict-${change.revision || `${collection}-${id}-${change.changedAt}`}`;
         const removedElsewhere = resolved.outcome === 'remote-delete';
         const conflict = { id: conflictId, at: new Date().toISOString(), action: 'sync', collection, recordId: id,
@@ -456,7 +466,7 @@ async function syncCycle(): Promise<SyncResult> {
         await db.auditLog.put(conflict as any);
         merged[key('auditLog', conflictId)] = { data: conflict, deleted: false, updatedAt: change.changedAt, revision: conflictId };
       }
-      if (resolved.outcome === 'remote-delete') { repairedQueueEntries.add(recordKey); continue; }
+      if (resolved.outcome === 'remote-delete' || resolved.outcome === 'remote') { repairedQueueEntries.add(recordKey); continue; }
       merged[recordKey] = resolved.record;
       outboundKeys.push(recordKey);
     }
@@ -569,6 +579,19 @@ export function markCloudRecordDirty(collection: string, id: string, operation: 
   if (!COLLECTIONS[collection] || !id) return;
   const recordKey = key(collection, id);
   const change = nextChange(recordKey, operation, fields, operation === 'put' && !fields);
+  unsavedMutations[recordKey] = change; receiptCache.delete(recordKey);
+  persistChanges({ [recordKey]: change });
+}
+/**
+ * A background create of a row whose id names what it describes (the same finding or site
+ * check on every device). It is journaled fill-only: on sync it uploads the row when the
+ * cloud has none, and never replaces a copy another device saved (the owner's decision,
+ * reason or linked task). Edits made here afterwards still sync field by field.
+ */
+export function markCloudRecordCreated(collection: string, id: string) {
+  if (!COLLECTIONS[collection] || !id) return;
+  const recordKey = key(collection, id);
+  const change = nextChange(recordKey, 'put', undefined, false, true);
   unsavedMutations[recordKey] = change; receiptCache.delete(recordKey);
   persistChanges({ [recordKey]: change });
 }

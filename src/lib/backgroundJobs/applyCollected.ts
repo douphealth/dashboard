@@ -10,7 +10,7 @@
  * Browser only (Dexie).
  */
 import { db, type AudienceReading, type SEOIssue } from "@/lib/db";
-import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
+import { markCloudRecordCreated, markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 import { stableBootstrapId } from "@/lib/bootstrapIdentity";
 import { audienceReadingId, localScore, persistCollectedItems, pruneIntelligenceHistory } from "@/lib/controlCenter";
 import { groupFeedSources } from "@/lib/intelligencePresentation";
@@ -164,7 +164,9 @@ async function applySiteHealth(bundle: CollectedBundle) {
       }
       if (!next) continue;
       await db.seoIssues.put(next);
-      markCloudRecordDirty("seoIssues", id);
+      // Same id on every device: a new issue only fills the cloud, never replaces the owner's copy.
+      if (existing) markCloudRecordDirty("seoIssues", id);
+      else markCloudRecordCreated("seoIssues", id);
       changed++;
     }
   }

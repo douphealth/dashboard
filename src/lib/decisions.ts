@@ -19,7 +19,7 @@ import { logAudit } from "@/lib/audit";
 import { todayISO, addDaysLocal, fmtLocal } from "@/lib/overdue";
 import { isRotten } from "@/lib/triage";
 import { dueState } from "@/lib/financeLedger";
-import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
+import { markCloudRecordCreated, markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 import { fingerprint, isSuppressed, isRegression, cooldownFrom } from "@/lib/fingerprint";
 import { externalMentionFilter } from "@/lib/mentionVisibility";
 import { deduplicateStreamItems } from "@/lib/intelligencePresentation";
@@ -36,12 +36,14 @@ function nowISO() {
 /**
  * Save a finding and queue it for cloud sync. Background refreshes pass the
  * fields they changed, so a sighting never overwrites a decision the owner
- * made on another device in the meantime.
+ * made on another device in the meantime. A new finding is fill-only: its id is
+ * the same on every device, so the cloud's copy (with the owner's decision) wins.
  */
-async function persist(d: Decision, fields?: readonly string[]) {
+async function persist(d: Decision, fields?: readonly string[], created = false) {
   await db.decisions.put(d);
   try {
-    markCloudRecordDirty("decisions", d.id, "put", fields);
+    if (created) markCloudRecordCreated("decisions", d.id);
+    else markCloudRecordDirty("decisions", d.id, "put", fields);
     queueCloudPush();
   } catch {
     /* offline-safe */
@@ -452,7 +454,7 @@ async function applyFinding(
     createdAt: stamp,
     updatedAt: stamp,
   };
-  await persist(d);
+  await persist(d, undefined, true);
   await logAudit({
     action: "decision",
     collection: "decisions",
