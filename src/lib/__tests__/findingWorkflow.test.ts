@@ -40,7 +40,11 @@ vi.mock("@/lib/db", () => ({
   },
 }));
 vi.mock("@/lib/audit", () => ({ logAudit: vi.fn(async () => {}) }));
-vi.mock("@/lib/cloudSync", () => ({ markCloudRecordDirty: vi.fn(), queueCloudPush: vi.fn() }));
+vi.mock("@/lib/cloudSync", () => ({
+  markCloudRecordDirty: vi.fn(),
+  queueCloudPush: vi.fn(),
+  writeInBackground: (_tables: unknown, write: () => Promise<unknown>) => write(),
+}));
 import { actOnDecision, generateDecisions, upsertDecision } from "../decisions";
 
 const finding = (patch: Partial<Decision> = {}): Decision => ({

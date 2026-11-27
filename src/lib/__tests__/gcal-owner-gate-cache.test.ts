@@ -23,6 +23,7 @@ const ownerHere = () => passcodeHere() === state.serverPasscode;
 
 beforeEach(() => {
   localStorage.clear();
+  sessionStorage.clear();
   vi.resetModules();
   state.serverPasscode = OWNER;
   state.gatewayStatus.mockReset().mockImplementation(async () =>
@@ -71,10 +72,46 @@ describe("calendar connector status behind the owner gate (MERGE-4)", () => {
   it("a refusal is asked again on the next app open, not kept for a day", async () => {
     let { calendar } = await open();
     expect(await calendar.refreshAppCalendarAccount()).toBe(false);
+    // Nothing is kept on the device for a refusal.
+    expect(localStorage.getItem("mc-gcal-app-account-v1")).toBeNull();
+    // The app is opened again in a new tab (a reload keeps the tab's answer, see below).
+    sessionStorage.clear();
     ({ calendar } = await open());
     expect(await calendar.refreshAppCalendarAccount()).toBe(false);
     expect(state.gatewayStatus).toHaveBeenCalledTimes(2);
     // Within one page it is asked once.
+    expect(await calendar.refreshAppCalendarAccount()).toBe(false);
+    expect(state.gatewayStatus).toHaveBeenCalledTimes(2);
+  });
+
+  // R3-5: a locked device pays the status call once per tab, not on every reload.
+  it("keeps a refusal for a device without a passcode while the tab is open", async () => {
+    let { calendar, passcode } = await open();
+    expect(await calendar.refreshAppCalendarAccount()).toBe(false);
+    // Reloaded in the same tab: answered from the tab, no server call.
+    ({ calendar, passcode } = await open());
+    expect(await calendar.refreshAppCalendarAccount()).toBe(false);
+    expect(calendar.isGCalConnected()).toBe(false);
+    expect(state.gatewayStatus).toHaveBeenCalledTimes(1);
+    // Entering the passcode asks again at once, in the same tab.
+    passcode.saveOwnerPasscode(OWNER);
+    expect(await calendar.refreshAppCalendarAccount()).toBe(true);
+    expect(state.gatewayStatus).toHaveBeenCalledTimes(2);
+    // Locked again and reloaded: asked again, since the tab's earlier refusal was answered since.
+    passcode.saveOwnerPasscode("");
+    ({ calendar } = await open());
+    expect(await calendar.refreshAppCalendarAccount()).toBe(false);
+    expect(state.gatewayStatus).toHaveBeenCalledTimes(3);
+    // Connect always asks.
+    expect(await calendar.refreshAppCalendarAccount({ force: true })).toBe(false);
+    expect(state.gatewayStatus).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not keep a refusal of a wrong passcode across reloads", async () => {
+    let { calendar, passcode } = await open();
+    passcode.saveOwnerPasscode("wrong-passcode");
+    expect(await calendar.refreshAppCalendarAccount()).toBe(false);
+    ({ calendar, passcode } = await open());
     expect(await calendar.refreshAppCalendarAccount()).toBe(false);
     expect(state.gatewayStatus).toHaveBeenCalledTimes(2);
   });

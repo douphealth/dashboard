@@ -10,7 +10,7 @@
  * Browser only (Dexie).
  */
 import { db, type AudienceReading, type SEOIssue } from "@/lib/db";
-import { markCloudRecordCreated, markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
+import { markCloudRecordCreated, markCloudRecordDirty, queueCloudPush, writeInBackground } from "@/lib/cloudSync";
 import { siteCheckCategory } from "@/lib/decisions";
 import { stableBootstrapId } from "@/lib/bootstrapIdentity";
 import { audienceReadingId, localScore, persistCollectedItems, pruneIntelligenceHistory } from "@/lib/controlCenter";
@@ -165,9 +165,11 @@ async function applySiteHealth(bundle: CollectedBundle) {
         next = { ...existing, status: "resolved", evidence: `Passed on ${site.checkedAt}: ${check.detail}`, lastValidatedAt: site.checkedAt, updatedAt: now };
       }
       if (!next) continue;
-      await db.seoIssues.put(next);
-      // Same id on every device: a new issue only fills the cloud, never replaces the owner's copy.
-      if (existing) markCloudRecordDirty("seoIssues", id);
+      const row = next;
+      await writeInBackground([db.seoIssues], () => db.seoIssues.put(row));
+      // Same id on every device: a new issue only fills the cloud, never replaces the owner's copy,
+      // and an automatic reopen or resolve of an issue the cloud has not received yet changes nothing there.
+      if (existing) markCloudRecordDirty("seoIssues", id, "put", undefined, { background: true });
       else markCloudRecordCreated("seoIssues", id);
       changed++;
     }

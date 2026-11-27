@@ -135,3 +135,75 @@ describe("morning email health when Today mounts twice at once", () => {
     expect(calls).toBe(1);
   });
 });
+
+// R3-4: an answer that is neither the health nor a refusal (a server error, a preview with no
+// route) waits a few minutes in this tab, and a check that never settles gives up.
+describe("morning email health when the site answers with an error", () => {
+  const NEVER = { ok: true, active: true, senderHealthy: false, heartbeat: null, todayOutcome: "pending", lastSentAt: null, lastAttemptAt: null, problem: "The email sender has never checked in." };
+  let client: typeof import("@/lib/morningBriefingClient");
+  beforeEach(async () => {
+    localStorage.clear();
+    vi.stubGlobal("window", { localStorage });
+    vi.resetModules();
+    client = await import("@/lib/morningBriefingClient");
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  });
+
+  function route(answer: () => Response) {
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      calls++;
+      return answer();
+    });
+    return () => calls;
+  }
+
+  it("does not ask again on every Today visit after a server error", async () => {
+    const t0 = Date.parse("2026-11-27T08:00:00Z");
+    const calls = route(() => new Response(JSON.stringify({ ok: false, error: "Internal error" }), { status: 500 }));
+    expect(await client.morningEmailProblem(t0)).toBeNull();
+    expect(await client.morningEmailProblem(t0 + 60_000)).toBeNull();
+    expect(await client.morningEmailProblem(t0 + 3 * 60_000)).toBeNull();
+    expect(calls()).toBe(1);
+    // A few minutes later it asks again, and a real answer is shown.
+    const after = route(() => new Response(JSON.stringify(NEVER)));
+    expect(await client.morningEmailProblem(t0 + 6 * 60_000)).toMatch(/never checked in/);
+    expect(after()).toBe(1);
+  });
+
+  it("treats a preview with no health route (a plain 404 page) the same way", async () => {
+    const t0 = Date.parse("2026-11-27T08:00:00Z");
+    const calls = route(() => new Response("<!doctype html><title>Not found</title>", { status: 404 }));
+    expect(await client.morningEmailProblem(t0)).toBeNull();
+    expect(await client.morningEmailProblem(t0 + 2 * 60_000)).toBeNull();
+    expect(calls()).toBe(1);
+  });
+
+  it("gives up on a check that never answers, so later checks can run", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const t0 = Date.parse("2026-11-27T08:00:00Z");
+    const signals: (AbortSignal | undefined)[] = [];
+    vi.stubGlobal("fetch", (_url: string, init: RequestInit) => {
+      signals.push(init.signal ?? undefined);
+      return new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+      });
+    });
+    let settled = false;
+    const first = client.morningEmailProblem(t0).then((answer) => {
+      settled = true;
+      return answer;
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(settled).toBe(true);
+    expect(await first).toBeNull();
+    expect(signals[0]?.aborted).toBe(true);
+    // The site was reached but did not answer: it is asked again a few minutes later.
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify(NEVER)));
+    expect(await client.morningEmailProblem(t0 + 6 * 60_000)).toMatch(/never checked in/);
+  });
+});

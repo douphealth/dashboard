@@ -171,13 +171,16 @@ function newChange(operation: DirtyOperation): DirtyRecord {
  * change queued without field details; the database hook supplies them later.
  * `createOnly` marks a background create that only fills a row the cloud lacks
  * (`fields: []`); the database hook's whole-record entry for that create never widens it.
+ * `background` marks an automatic write (the signal sweep, the Worker merge): on a row the
+ * cloud has never received (still fill-only) it adds no fields, so it never decides over a
+ * copy another device saved. Owner actions on that row still add theirs.
  */
-function nextChange(recordKey: string, operation: DirtyOperation, fields?: readonly string[], inferred = false, createOnly = false): DirtyRecord {
+function nextChange(recordKey: string, operation: DirtyOperation, fields?: readonly string[], inferred = false, createOnly = false, background = false): DirtyRecord {
   const change = newChange(operation);
   if (operation === 'delete') return change;
   const previous = readDirty()[recordKey];
   const fillOnly = previous?.operation === 'put' && previous.createOnly;
-  if (createOnly || (fillOnly && !inferred && !fields)) {
+  if (createOnly || (fillOnly && (background || (!inferred && !fields)))) {
     change.createOnly = true;
     change.fields = previous?.operation === 'put' && previous.fields ? [...previous.fields] : [];
     return change;
@@ -196,13 +199,13 @@ function nextChange(recordKey: string, operation: DirtyOperation, fields?: reado
 function sameChange(a?: DirtyRecord, b?: DirtyRecord) {
   return !!a && !!b && (a.revision || a.changedAt) === (b.revision || b.changedAt);
 }
-const mutationBuffer = createCommittedMutationBuffer((changes, fields) => {
+const mutationBuffer = createCommittedMutationBuffer((changes, fields, background) => {
   // Journal only what this transaction changed. Every earlier pending change is
   // already queued by its own persistChanges call; re-sending them made a burst
   // of n single-record writes cost about n²/2 journal writes.
   const next: DirtyRecordMap = {};
   for (const [recordKey, operation] of changes) {
-    const change = nextChange(recordKey, operation, fields.get(recordKey));
+    const change = nextChange(recordKey, operation, fields.get(recordKey), false, false, background);
     next[recordKey] = change;
     unsavedMutations[recordKey] = change;
     receiptCache.delete(recordKey);
@@ -575,12 +578,26 @@ export function getRecordSyncState(collection: string, id: string): RecordSyncSt
   if (journalReadError || journalError) return 'failed';
   return receiptCache.has(key(collection, id)) || verifiedClean ? 'saved' : 'pending';
 }
-export function markCloudRecordDirty(collection: string, id: string, operation: DirtyOperation = 'put', fields?: readonly string[]) {
+export function markCloudRecordDirty(collection: string, id: string, operation: DirtyOperation = 'put', fields?: readonly string[],
+  options: { background?: boolean } = {}) {
   if (!COLLECTIONS[collection] || !id) return;
   const recordKey = key(collection, id);
-  const change = nextChange(recordKey, operation, fields, operation === 'put' && !fields);
+  const change = nextChange(recordKey, operation, fields, operation === 'put' && !fields, false, !!options.background);
   unsavedMutations[recordKey] = change; receiptCache.delete(recordKey);
   persistChanges({ [recordKey]: change });
+}
+/**
+ * Automatic work (the signal sweep, the Worker merge) writes rows through here, together with
+ * `markCloudRecordDirty(..., { background: true })`. While a row is still a fill-only create the
+ * cloud has never received (see markCloudRecordCreated), these writes keep it fill-only: on sync
+ * a copy another device saved, with the owner's decision, stays whole, and this device's row is
+ * uploaded whole only when the cloud has none. On any other row their fields sync as usual.
+ */
+export function writeInBackground<T>(tables: Table<any, any>[], write: () => Promise<T>): Promise<T> {
+  return db.transaction('rw', tables, async transaction => {
+    mutationBuffer.background(transaction);
+    return await write();
+  });
 }
 /**
  * A background create of a row whose id names what it describes (the same finding or site

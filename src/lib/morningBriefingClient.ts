@@ -408,19 +408,32 @@ export function noteBriefingDataChanged() {
   activeKeeperNote?.();
 }
 
-type HealthAnswer = { health: SenderHealth } | { refused: true } | { failed: true };
+/**
+ * `failed: "site"`: the site was reached but gave no usable answer (a server error, a preview
+ * without the route, no answer in time). `failed: "network"`: it could not be reached (offline).
+ */
+type HealthAnswer = { health: SenderHealth } | { refused: true } | { failed: "site" | "network" };
+/** A health check that has not answered by then is given up, so the next one can run. */
+const HEALTH_TIMEOUT_MS = 15_000;
 
 /** The health action's answer, its owner-gate refusal, or no answer at all (offline, server error). */
 async function askSenderHealth(passcode: string): Promise<HealthAnswer> {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS) : null;
   try {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (passcode) headers[OWNER_PASSCODE_HEADER] = passcode;
-    const res = await fetch(ENDPOINT, { method: "POST", cache: "no-store", headers, body: JSON.stringify({ action: "health" }) });
+    const res = await fetch(ENDPOINT, {
+      method: "POST", cache: "no-store", headers, body: JSON.stringify({ action: "health" }),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
     const data = (await res.json().catch(() => null)) as (SenderHealth & { code?: string }) | null;
     if (res.ok && data?.ok) return { health: data };
-    return data && GATE_REFUSALS.has(data.code ?? "") ? { refused: true } : { failed: true };
+    return data && GATE_REFUSALS.has(data.code ?? "") ? { refused: true } : { failed: "site" };
   } catch {
-    return { failed: true };
+    return { failed: controller?.signal.aborted ? "site" : "network" };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -441,6 +454,13 @@ const HEALTH_AT_KEY = "mc-briefing-health-at";
 let healthRefusedWith: string | null = null;
 /** One check at a time: a second Today mount while one is asking shows nothing twice. */
 let healthChecking = false;
+/**
+ * When the site last answered the check with an error, in this tab. Such an answer rarely
+ * changes within minutes (a server fault, a preview without the route), so Today waits a few
+ * minutes instead of asking on every visit. Being offline is not such an answer.
+ */
+let healthFailedAt: number | null = null;
+const HEALTH_RETRY_AFTER_ERROR_MS = 5 * 60_000;
 
 /**
  * At most once an hour per device: the morning email's problem, if it has one. Only a real
@@ -454,13 +474,16 @@ export async function morningEmailProblem(now = Date.now()): Promise<string | nu
   } catch { /* storage unavailable: ask anyway */ }
   const passcode = readOwnerPasscode();
   if (healthRefusedWith === passcode || healthChecking) return null;
+  if (healthFailedAt !== null && now >= healthFailedAt && now - healthFailedAt < HEALTH_RETRY_AFTER_ERROR_MS) return null;
   healthChecking = true;
   let answer: HealthAnswer;
   try { answer = await askSenderHealth(passcode); } finally { healthChecking = false; }
   if ("refused" in answer) healthRefusedWith = passcode;
+  if ("failed" in answer && answer.failed === "site") healthFailedAt = now;
   if (!("health" in answer)) return null;
   const health = answer.health;
   healthRefusedWith = null;
+  healthFailedAt = null;
   try { localStorage.setItem(HEALTH_AT_KEY, String(now)); } catch { /* asked again on the next visit */ }
   // Collector health on this device, so Today's attention list and the panel show it too.
   try {

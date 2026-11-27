@@ -19,7 +19,12 @@ import { logAudit } from "@/lib/audit";
 import { todayISO, addDaysLocal, fmtLocal } from "@/lib/overdue";
 import { isRotten } from "@/lib/triage";
 import { dueState } from "@/lib/financeLedger";
-import { markCloudRecordCreated, markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
+import {
+  markCloudRecordCreated,
+  markCloudRecordDirty,
+  queueCloudPush,
+  writeInBackground,
+} from "@/lib/cloudSync";
 import { fingerprint, isSuppressed, isRegression, cooldownFrom } from "@/lib/fingerprint";
 import { externalMentionFilter } from "@/lib/mentionVisibility";
 import { deduplicateStreamItems } from "@/lib/intelligencePresentation";
@@ -40,12 +45,15 @@ function nowISO() {
  * fields they changed, so a sighting never overwrites a decision the owner
  * made on another device in the meantime. A new finding is fill-only: its id is
  * the same on every device, so the cloud's copy (with the owner's decision) wins.
+ * `background` marks the sweep's own lifecycle writes (refresh, reopen, clear,
+ * merge): on a finding the cloud has never received they stay fill-only too.
  */
-async function persist(d: Decision, fields?: readonly string[], created = false) {
-  await db.decisions.put(d);
+async function persist(d: Decision, fields?: readonly string[], created = false, background = false) {
+  if (background) await writeInBackground([db.decisions], () => db.decisions.put(d));
+  else await db.decisions.put(d);
   try {
     if (created) markCloudRecordCreated("decisions", d.id);
-    else markCloudRecordDirty("decisions", d.id, "put", fields);
+    else markCloudRecordDirty("decisions", d.id, "put", fields, { background });
     queueCloudPush();
   } catch {
     /* offline-safe */
@@ -437,9 +445,10 @@ async function regressionOf(
 
 async function applyFinding(
   input: FindingObservation & { options?: string[]; fingerprintParts?: unknown[] },
-  opts: { allowCreate?: boolean; now?: Date } = {},
+  opts: { allowCreate?: boolean; now?: Date; background?: boolean } = {},
 ): Promise<{ id: string | null; outcome: UpsertOutcome }> {
   const now = opts.now ?? new Date();
+  const background = !!opts.background;
   const today = fmtLocal(now);
   const stamp = now.toISOString();
   const groupKey = input.groupKey;
@@ -470,7 +479,7 @@ async function applyFinding(
     // Still listed but too old to act on (an expired mention): count it, never reopen it.
     if (existing.status !== "open" && input.retireNote) {
       if (!touched) return { id: existing.id, outcome: "unchanged" };
-      await persist({ ...existing, ...seen }, seenFields);
+      await persist({ ...existing, ...seen }, seenFields, false, background);
       return { id: existing.id, outcome: "touched" };
     }
 
@@ -481,7 +490,7 @@ async function applyFinding(
         deferredDue || stale ? null : await regressionOf(existing, input.severity, now, observedAt);
       if (!deferredDue && !why) {
         if (!touched) return { id: existing.id, outcome: "unchanged" };
-        await persist({ ...existing, ...seen }, seenFields);
+        await persist({ ...existing, ...seen }, seenFields, false, background);
         return { id: existing.id, outcome: "touched" };
       }
       const reopened: Decision = {
@@ -502,7 +511,7 @@ async function applyFinding(
             : undefined,
         updatedAt: stamp,
       };
-      await persist(reopened);
+      await persist(reopened, undefined, false, background);
       if (why) {
         await logAudit({
           action: "decision",
@@ -534,6 +543,8 @@ async function applyFinding(
       material
         ? [...seenFields, "context", "recommendation", "severity", "websiteId", "updatedAt"]
         : seenFields,
+      false,
+      background,
     );
     return { id: existing.id, outcome: material ? "changed" : "touched" };
   }
@@ -563,7 +574,7 @@ async function applyFinding(
     createdAt: stamp,
     updatedAt: stamp,
   };
-  await persist(d, undefined, true);
+  await persist(d, undefined, true, background);
   await logAudit({
     action: "decision",
     collection: "decisions",
@@ -618,6 +629,7 @@ const SEVERITY_ORDER: Record<Decision["severity"], number> = {
 /**
  * Apply observations. New findings are created most-severe first, at most
  * `maxNew` per pass; the rest wait for the next pass. Existing ones are always refreshed.
+ * These are automatic writes (see persist's `background`).
  */
 export async function applyObservations(
   observations: FindingObservation[],
@@ -629,7 +641,11 @@ export async function applyObservations(
   const counts = { created: 0, changed: 0, reopened: 0, deferred: 0 };
   for (const observation of ordered) {
     const room = opts.maxNew === undefined || counts.created < opts.maxNew;
-    const { outcome } = await applyFinding(observation, { allowCreate: room, now: opts.now });
+    const { outcome } = await applyFinding(observation, {
+      allowCreate: room,
+      now: opts.now,
+      background: true,
+    });
     if (outcome === "created") counts.created++;
     else if (outcome === "changed") counts.changed++;
     else if (outcome === "reopened") counts.reopened++;
@@ -743,16 +759,21 @@ export async function reconcileDecisions(input: {
       }
     }
     if (!note) continue;
-    await persist({
-      ...d,
-      status: "cleared",
-      resolutionNote: note,
-      resolvedAt: now.toISOString(),
-      deferUntil: undefined,
-      cooldownUntil: undefined,
-      ...(evidenceAt ? { evidenceAt } : {}),
-      updatedAt: now.toISOString(),
-    });
+    await persist(
+      {
+        ...d,
+        status: "cleared",
+        resolutionNote: note,
+        resolvedAt: now.toISOString(),
+        deferUntil: undefined,
+        cooldownUntil: undefined,
+        ...(evidenceAt ? { evidenceAt } : {}),
+        updatedAt: now.toISOString(),
+      },
+      undefined,
+      false,
+      true,
+    );
     await logAudit({
       action: "decision",
       collection: "decisions",
@@ -801,20 +822,26 @@ export async function mergeDuplicateDecisions(now: Date = new Date()): Promise<n
             updatedAt: stamp,
           }
         : {};
-    await persist({
-      ...keep,
-      ...lifecycle,
-      occurrences: Math.max(...rows.map((r) => r.occurrences || 0)),
-    });
+    await persist(
+      { ...keep, ...lifecycle, occurrences: Math.max(...rows.map((r) => r.occurrences || 0)) },
+      undefined,
+      false,
+      true,
+    );
     for (const copy of copies) {
-      await persist({
-        ...copy,
-        status: "cleared",
-        mergedInto: keep.id,
-        resolutionNote: `Merged duplicate of ${keep.id}`,
-        resolvedAt: copy.resolvedAt ?? stamp,
-        updatedAt: stamp,
-      });
+      await persist(
+        {
+          ...copy,
+          status: "cleared",
+          mergedInto: keep.id,
+          resolutionNote: `Merged duplicate of ${keep.id}`,
+          resolvedAt: copy.resolvedAt ?? stamp,
+          updatedAt: stamp,
+        },
+        undefined,
+        false,
+        true,
+      );
       merged++;
     }
   }
@@ -1078,7 +1105,8 @@ export async function reopenDueDecisions(): Promise<number> {
   const today = todayISO();
   const later = await db.decisions.where("status").equals("later").toArray();
   const due = later.filter((d) => (d.deferUntil ?? today) <= today);
-  for (const d of due) await persist({ ...d, status: "open", updatedAt: nowISO() });
+  for (const d of due)
+    await persist({ ...d, status: "open", updatedAt: nowISO() }, undefined, false, true);
   return due.length;
 }
 

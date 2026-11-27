@@ -5,7 +5,12 @@
 import { db, type Decision, type Task, type Validation, type ValidationStatus } from "@/lib/db";
 import { todayISO, addDaysLocal, fmtLocal } from "@/lib/overdue";
 import { stableBootstrapId } from "@/lib/bootstrapIdentity";
-import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
+import {
+  markCloudRecordCreated,
+  markCloudRecordDirty,
+  queueCloudPush,
+  writeInBackground,
+} from "@/lib/cloudSync";
 import { reviewDaysFor, scopeLabel, scopeOf } from "@/lib/decisions";
 import { failedCheckListed } from "@/lib/failedChecks";
 
@@ -87,7 +92,10 @@ export async function recordValidation(input: {
   };
   await db.validations.put(v);
   try {
-    markCloudRecordDirty("validations", v.id);
+    // A stable id names the check, so another device may hold it already, with the owner's
+    // verdict: the create only fills the cloud and never replaces that copy.
+    if (input.id) markCloudRecordCreated("validations", v.id);
+    else markCloudRecordDirty("validations", v.id);
     queueCloudPush();
   } catch {
     /* offline-safe */
@@ -187,26 +195,34 @@ export async function settleFindingValidations(input: {
       result = `Failed: ${scopeLabel(finding.groupKey)} still reports this (checked ${today}). The finding was reopened.`;
     }
     if (!status) continue;
-    await setValidationResult(v.id, status, result);
+    await setValidationResult(v.id, status, result, { background: true });
     counts[status === "passed" ? "passed" : "failed"]++;
   }
   return counts;
 }
 
+/**
+ * Record a check's verdict. `background` marks the sweep's own verdict: on a check the cloud
+ * has never received it stays fill-only, so a verdict the owner gave on another device wins.
+ */
 export async function setValidationResult(
   id: string,
   status: ValidationStatus,
   result?: string,
+  options: { background?: boolean } = {},
 ): Promise<void> {
   const now = new Date().toISOString();
-  await db.validations.update(id, {
-    status,
-    result,
-    validatedAt: status === "passed" || status === "failed" ? now : undefined,
-    updatedAt: now,
-  });
+  const update = () =>
+    db.validations.update(id, {
+      status,
+      result,
+      validatedAt: status === "passed" || status === "failed" ? now : undefined,
+      updatedAt: now,
+    });
+  if (options.background) await writeInBackground([db.validations], update);
+  else await update();
   try {
-    markCloudRecordDirty("validations", id);
+    markCloudRecordDirty("validations", id, "put", undefined, { background: options.background });
     queueCloudPush();
   } catch {
     /* offline-safe */
