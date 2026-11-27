@@ -2,7 +2,8 @@
 // when their saved data is stale, whichever page is open, so Home and the
 // morning email do not depend on visiting each page. What the email Worker
 // collected while the app was closed is merged first, so only what it did not
-// cover is fetched again here.
+// cover is fetched again here. The same shell keeps the morning email's data copy
+// fresh from every page (morningBriefingClient.installBriefingSnapshotKeeper).
 import { useEffect } from "react";
 import { db } from "@/lib/db";
 import { BACKGROUND_STALE_MS, staleAudienceIds, staleCollectors } from "@/lib/backgroundCollection";
@@ -48,9 +49,15 @@ export function pullWorkerResults(now = Date.now()): Promise<void> {
     if (!result.available) return;
     const { applyCollectedResults } = await import("@/lib/backgroundJobs/applyCollected");
     await applyCollectedResults(result.bundle);
+    void noteEmailData();
     try { localStorage.setItem(PULL_KEY, result.at); } catch { /* next pull repeats; merging is idempotent */ }
   })().catch(() => undefined).finally(() => { pulling = null; });
   return pulling;
+}
+
+/** New data for the morning email: its copy refreshes soon (loaded on demand, never blocks). */
+function noteEmailData() {
+  return import("@/lib/morningBriefingClient").then((m) => m.noteBriefingDataChanged()).catch(() => undefined);
 }
 
 async function collectIfStale() {
@@ -76,6 +83,7 @@ async function collectIfStale() {
   if (stale.mentions) await runMentionCollector(false, { staleOnly: true }).catch(() => undefined);
   const audienceIds = stale.audience ? staleAudienceIds({ now, audienceAccounts }) : [];
   if (audienceIds.length) await runAudienceCollector(audienceIds).catch(() => undefined);
+  void noteEmailData();
 }
 
 function whenIdle(task: () => void) {
@@ -111,15 +119,19 @@ export function useBackgroundIntelligence() {
     // A device that reconnects to cloud sync later still gets the Worker's results.
     let disposed = false;
     let offCloud = () => {};
+    let offKeeper = () => {};
     const mountedAt = Date.now();
     void prepareWorkerMerge()
-      .then(({ onCloudStatus }) => {
+      .then(async (cloudSync) => {
         if (disposed) return;
-        offCloud = onCloudStatus((status) => {
+        offCloud = cloudSync.onCloudStatus((status) => {
           // The first pull waits for the first screen to settle, like the collectors.
           if (status !== "synced" || document.visibilityState !== "visible" || Date.now() - mountedAt < START_DELAY_MS) return;
           void pullWorkerResults();
         });
+        // The morning email's data copy, refreshed from whichever page is open.
+        const { installBriefingSnapshotKeeper } = await import("@/lib/morningBriefingClient");
+        if (!disposed) offKeeper = installBriefingSnapshotKeeper(cloudSync);
       })
       .catch(() => undefined);
     return () => {
@@ -127,6 +139,7 @@ export function useBackgroundIntelligence() {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
       offCloud();
+      offKeeper();
     };
   }, []);
 }

@@ -33,6 +33,9 @@ export interface MorningBriefingStatus {
   needsReconnect: boolean;
   mode?: "google" | "app-password";
   snapshotAt?: string | null;
+  /** Why the server has no readable data copy ("missing", "unreadable"), if so. */
+  snapshotProblem?: string | null;
+  dataWarning?: { problem: string; ageHours: number | null; at: string } | null;
   /** The sender checked in within the last two hours. */
   senderHealthy?: boolean;
   heartbeat?: SenderHeartbeat | null;
@@ -50,6 +53,8 @@ export interface SenderHealth {
   lastSentAt: string | null;
   lastAttemptAt: string | null;
   problem: string | null;
+  /** The last email was built without, or from old, data. */
+  dataWarning?: { problem: string; ageHours: number | null; at: string } | null;
 }
 
 const ENDPOINT = "/api/public/morning-briefing";
@@ -117,14 +122,252 @@ export async function sendMorningBriefingNow(): Promise<{ sent: boolean; subject
   }
 }
 
-/** Keeps the server's encrypted copy of your data fresh for the 07:00 email (at most every 20 min). */
-export async function refreshBriefingSnapshot(): Promise<void> {
-  if (typeof window === "undefined" || !hasBrowserGoogleSession()) return;
-  const KEY = "mc-briefing-snapshot-at";
-  const last = Number(localStorage.getItem(KEY) || 0);
-  if (Date.now() - last < 20 * 60_000) return;
-  localStorage.setItem(KEY, String(Date.now()));
-  try { await call({ action: "snapshot", timeZone: browserTimeZone() }); } catch { localStorage.removeItem(KEY); }
+// ─── The email's data copy, kept fresh from any page ─────────────────────────
+// The 07:00 email is built from an encrypted copy of your data on the server. A
+// shell-level keeper refreshes it from whichever page is open: two minutes after
+// a change or a completed cloud push (at most every ten minutes), when the page
+// is hidden or closed, and every 30 minutes while visible (calendar and other
+// devices). With a Google sign-in the server reads the synced Drive backup and
+// 14 days of calendar; without one, a device that has pulled from the cloud
+// sends its own records (owner passcode or Cloudflare Access), merged on the
+// server record by record so a stale device never undoes newer changes.
+
+export const SNAPSHOT_AFTER_CHANGE_MS = 2 * 60_000;
+export const SNAPSHOT_MIN_GAP_MS = 10 * 60_000;
+export const SNAPSHOT_FALLBACK_MS = 30 * 60_000;
+/** Shared by every tab, so two tabs do not both refresh. */
+const SNAPSHOT_AT_KEY = "mc-briefing-snapshot-at";
+/** A copy sent while the page closes must fit the browser's keepalive limit. */
+const KEEPALIVE_MAX_BYTES = 60_000;
+
+export type SnapshotRoute = "google" | "device";
+
+export interface SnapshotKeeperDeps {
+  now(): number;
+  setTimer(fn: () => void, ms: number): unknown;
+  clearTimer(handle: unknown): void;
+  /** How a copy can be sent right now, or null to wait (offline, sync settling, not set up). */
+  route(): SnapshotRoute | null;
+  send(route: SnapshotRoute, opts: { keepalive: boolean }): Promise<boolean>;
+  readLastRun(): number;
+  writeLastRun(ms: number): void;
+}
+
+/** The refresh schedule, free of browser APIs so it can be tested with a fake clock. */
+export function createSnapshotKeeper(deps: SnapshotKeeperDeps) {
+  let pendingSince = 0;
+  let lastChangeAt = 0;
+  let timer: unknown = null;
+  let inFlight: Promise<boolean> | null = null;
+
+  const schedule = () => {
+    if (timer !== null) deps.clearTimer(timer);
+    timer = null;
+    if (!pendingSince) return;
+    const at = Math.max(lastChangeAt + SNAPSHOT_AFTER_CHANGE_MS, deps.readLastRun() + SNAPSHOT_MIN_GAP_MS);
+    timer = deps.setTimer(() => { timer = null; void run(false); }, Math.max(0, at - deps.now()));
+  };
+
+  function run(keepalive: boolean): Promise<boolean> {
+    if (inFlight) return inFlight;
+    const route = deps.route();
+    // Not possible now: the next change, push or the fallback tries again.
+    if (!route) return Promise.resolve(false);
+    const covered = lastChangeAt;
+    deps.writeLastRun(deps.now());
+    inFlight = deps.send(route, { keepalive })
+      .catch(() => false)
+      .then((ok) => {
+        // A change made while the copy was being sent is still pending.
+        if (ok && lastChangeAt <= covered) pendingSince = 0;
+        return ok;
+      })
+      .finally(() => { inFlight = null; schedule(); });
+    return inFlight;
+  }
+
+  return {
+    /** Something changed here (an edit, collected data, a completed push). */
+    noteChange() {
+      lastChangeAt = deps.now();
+      if (!pendingSince) pendingSince = lastChangeAt;
+      schedule();
+    },
+    /** Called every few minutes while the page is visible: the slow fallback. */
+    tick() {
+      if (deps.now() - deps.readLastRun() < SNAPSHOT_FALLBACK_MS) return;
+      // With Google the copy also refreshes the calendar and other devices' changes.
+      if (pendingSince || deps.route() === "google") void run(false);
+    },
+    /** The page is being hidden or closed: send now if something changed since the last copy. */
+    flush() {
+      if (!pendingSince || deps.now() - deps.readLastRun() < 60_000) return Promise.resolve(false);
+      return run(true);
+    },
+    pending: () => pendingSince > 0,
+    dispose() { if (timer !== null) deps.clearTimer(timer); timer = null; },
+  };
+}
+
+/** The parts of cloud sync the keeper reads (passed in so this module stays out of the shell bundle). */
+export interface KeeperCloud {
+  getCloudStatus(): string;
+  getPendingCloudCount(): number;
+  getLastCloudSync(): string | null;
+  cloudNeedsReconnect(): boolean;
+  onCloudStatus(cb: (status: "signed-out" | "connecting" | "syncing" | "synced" | "offline" | "error", error: string | null) => void): () => void;
+  onDirtyRecordsChange(cb: () => void): () => void;
+}
+
+/**
+ * Which way this device can refresh the copy. Google when signed in with nothing waiting to
+ * sync (the server then reads Drive, which has everything). Otherwise this device's own
+ * records, but only once it has pulled from the cloud (so it holds other devices' deletes),
+ * or when it was never connected (its records are the only copy).
+ */
+export function snapshotRoute(
+  cloud: Pick<KeeperCloud, "getCloudStatus" | "getPendingCloudCount" | "getLastCloudSync" | "cloudNeedsReconnect">,
+  googleSignedIn: boolean,
+  hasPasscode = false,
+): SnapshotRoute | null {
+  const status = cloud.getCloudStatus();
+  if (googleSignedIn && status === "synced" && cloud.getPendingCloudCount() === 0) return "google";
+  if (status === "connecting" || status === "syncing" || status === "offline") return null;
+  // Signed in with changes still on their way to Drive: Google follows once they are pushed,
+  // unless the owner passcode lets this device send them directly.
+  if (googleSignedIn && !hasPasscode) return null;
+  if (cloud.getLastCloudSync()) return "device";
+  return status === "signed-out" && !cloud.cloudNeedsReconnect() ? "device" : null;
+}
+
+async function reportSnapshot(ok: boolean, detail: string) {
+  try {
+    const { reportSync } = await import("@/lib/reliability");
+    await reportSync("briefing-snapshot", ok
+      ? { status: "ok", label: "Email snapshot", detail }
+      : { status: "error", label: "Email snapshot", error: detail.slice(0, 200) });
+  } catch { /* health reporting never breaks the caller */ }
+}
+
+async function postSnapshot(body: Record<string, unknown>, headers: Record<string, string>, keepalive: boolean) {
+  const text = JSON.stringify(body);
+  const res = await fetch(ENDPOINT, {
+    method: "POST", cache: "no-store", headers: { "Content-Type": "application/json", ...headers }, body: text,
+    keepalive: keepalive && text.length <= KEEPALIVE_MAX_BYTES,
+  });
+  const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; code?: string };
+  return { ok: res.ok && data.ok !== false, error: data.error || `HTTP ${res.status}`, code: data.code };
+}
+
+let keeperInstalled = false;
+let activeKeeperNote: (() => void) | null = null;
+
+/** Start the keeper for this tab. Returns a function that stops it. */
+export function installBriefingSnapshotKeeper(cloud: KeeperCloud): () => void {
+  if (typeof window === "undefined" || keeperInstalled) return () => {};
+  keeperInstalled = true;
+  let serverReady: boolean | null = null;
+  let changedKeys = new Set<string>();
+  const seen = new Map<string, string>();
+  let sawPending = false;
+
+  const send = async (route: SnapshotRoute, { keepalive }: { keepalive: boolean }) => {
+    const { readDeviceUpload, readHealthRows } = await import("@/lib/morningBriefing/deviceSnapshot");
+    const health = await readHealthRows();
+    const sentKeys = new Set(changedKeys);
+    let result: { ok: boolean; error: string; code?: string };
+    if (route === "google") {
+      // Only a token already here: never open a Google window from the background.
+      const token = readGoogleToken();
+      if (!token || !googleTokenHasScopes(token, [GDRIVE_APPDATA_SCOPE])) return false;
+      result = await postSnapshot({ action: "snapshot", timeZone: browserTimeZone(), health }, { Authorization: `Bearer ${token.access_token}` }, keepalive);
+    } else {
+      const upload = await readDeviceUpload({ lastPullAt: cloud.getLastCloudSync(), changedKeys: sentKeys, deltaOnly: keepalive });
+      const passcode = readOwnerPasscode();
+      result = await postSnapshot(
+        { action: "snapshot-local", timeZone: browserTimeZone(), records: upload.records, health },
+        passcode ? { [OWNER_PASSCODE_HEADER]: passcode } : {}, keepalive);
+      if (!result.ok && (result.code === "access-required" || result.code === "access-not-configured"))
+        result.error = "Refreshing the email's data copy needs a Google sign-in or the owner passcode on this device.";
+    }
+    if (result.ok) changedKeys = new Set([...changedKeys].filter((key) => !sentKeys.has(key)));
+    await reportSnapshot(result.ok, result.ok ? (route === "google" ? "Copied from Google Drive with 14 days of calendar" : "Copied from this device") : result.error);
+    return result.ok;
+  };
+
+  const keeper = createSnapshotKeeper({
+    now: () => Date.now(),
+    setTimer: (fn, ms) => window.setTimeout(fn, ms),
+    clearTimer: (handle) => window.clearTimeout(handle as number),
+    route: () => (serverReady && navigator.onLine !== false ? snapshotRoute(cloud, hasBrowserGoogleSession(), !!readOwnerPasscode()) : null),
+    send,
+    readLastRun: () => { try { return Number(localStorage.getItem(SNAPSHOT_AT_KEY) || 0); } catch { return 0; } },
+    writeLastRun: (ms) => { try { localStorage.setItem(SNAPSHOT_AT_KEY, String(ms)); } catch { /* per-tab only */ } },
+  });
+
+  // Note which records changed here (the journal), so a copy sent later still includes them
+  // after cloud sync has acknowledged and forgotten them.
+  let reading: Promise<void> | null = null;
+  let again = false;
+  const captureJournal = () => {
+    if (reading) { again = true; return; }
+    reading = (async () => {
+      const { readPendingJournal } = await import("@/lib/morningBriefing/deviceSnapshot");
+      do {
+        again = false;
+        let fresh = false;
+        for (const [key, change] of Object.entries(await readPendingJournal())) {
+          if (seen.get(key) === change.changedAt) continue;
+          seen.set(key, change.changedAt);
+          changedKeys.add(key);
+          fresh = true;
+        }
+        if (fresh) keeper.noteChange();
+      } while (again);
+    })().catch(() => undefined).finally(() => { reading = null; });
+  };
+
+  const offDirty = cloud.onDirtyRecordsChange(() => {
+    if (cloud.getPendingCloudCount() > 0) { sawPending = true; captureJournal(); }
+  });
+  const offStatus = cloud.onCloudStatus((status: string) => {
+    if (status !== "synced") return;
+    // A completed push: Drive now has this device's changes.
+    if (sawPending && cloud.getPendingCloudCount() === 0) { sawPending = false; keeper.noteChange(); }
+    else keeper.tick();
+  });
+  activeKeeperNote = captureJournal;
+  const onHide = () => { if (document.visibilityState === "hidden") void keeper.flush(); };
+  const onPageHide = () => { void keeper.flush(); };
+  document.addEventListener("visibilitychange", onHide);
+  window.addEventListener("pagehide", onPageHide);
+  const interval = window.setInterval(() => { if (document.visibilityState === "visible") keeper.tick(); }, 5 * 60_000);
+
+  // Only the live site keeps a copy (it needs storage and DIGEST_CRON_SECRET): elsewhere, say so once.
+  void getServerReadiness()
+    .then(({ serverReady: ready }) => {
+      serverReady = ready;
+      if (!ready) return;
+      captureJournal();
+      keeper.tick();
+    })
+    .catch(() => { serverReady = false; });
+
+  return () => {
+    keeperInstalled = false;
+    activeKeeperNote = null;
+    keeper.dispose();
+    offDirty();
+    offStatus();
+    document.removeEventListener("visibilitychange", onHide);
+    window.removeEventListener("pagehide", onPageHide);
+    window.clearInterval(interval);
+  };
+}
+
+/** Collected data or a Worker merge landed: refresh the copy soon (no-op until the keeper runs). */
+export function noteBriefingDataChanged() {
+  activeKeeperNote?.();
 }
 
 /**
@@ -153,6 +396,17 @@ export async function morningEmailProblem(now = Date.now()): Promise<string | nu
     localStorage.setItem(KEY, String(now));
   } catch { /* storage unavailable: ask anyway */ }
   const health = await fetchSenderHealth();
+  if (health) {
+    // Collector health on this device, so Today's attention list and the panel show it too.
+    try {
+      const { reportSync } = await import("@/lib/reliability");
+      await reportSync("email-sender", !health.active
+        ? { status: "not-configured", label: "Morning email" }
+        : health.problem
+          ? { status: "error", label: "Morning email", error: health.problem.slice(0, 200) }
+          : { status: "ok", label: "Morning email", detail: health.lastSentAt ? `Last sent ${health.lastSentAt}` : undefined });
+    } catch { /* health reporting never breaks the caller */ }
+  }
   return health?.active ? health.problem : null;
 }
 
