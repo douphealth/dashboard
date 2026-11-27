@@ -11,6 +11,7 @@ import {
   validGoogleToken,
   type StoredGoogleToken,
 } from "@/lib/googleDirectAuth";
+import { readOwnerPasscode } from "@/lib/ownerPasscode";
 
 const CONFIG_STORAGE_KEY = "mc_gcal_config";
 
@@ -98,16 +99,30 @@ export function clearGCalConfig(): void {
 // The app ships with a Google Calendar account already authorized on the
 // server. When that is available every calendar read and write goes through
 // it, and the user never signs in or pastes anything.
+//
+// The server answers only the owner (Cloudflare Access or the owner passcode), so every answer
+// belongs to the passcode it was given with: entering, changing or removing the passcode asks
+// again, and a refusal is never kept as "not connected".
 let appAccountReady: boolean | null = null;
+/** The owner passcode ("" for none) `appAccountReady` was answered with. */
+let appAccountOwner = "";
 // The answer rarely changes, so it is kept for a day on this device instead of costing a
 // server call on every app open. Pressing Connect always asks again.
 const APP_ACCOUNT_STATUS_KEY = "mc-gcal-app-account-v1";
 const APP_ACCOUNT_STATUS_TTL_MS = 24 * 60 * 60_000;
 
+/** This page's answer, unless the owner passcode changed since (here or in another tab). */
+function currentAppAccount(): boolean | null {
+  if (appAccountReady !== null && appAccountOwner !== readOwnerPasscode()) appAccountReady = null;
+  return appAccountReady;
+}
+
 function readCachedAppAccount(): boolean | null {
   try {
     const cached = JSON.parse(localStorage.getItem(APP_ACCOUNT_STATUS_KEY) || "null");
     if (!cached || typeof cached.available !== "boolean" || typeof cached.at !== "number") return null;
+    // An answer saved without this mark may be a refusal kept by mistake: ask again.
+    if (typeof cached.withPasscode !== "boolean" || cached.withPasscode !== Boolean(readOwnerPasscode())) return null;
     const age = Date.now() - cached.at;
     return age >= 0 && age < APP_ACCOUNT_STATUS_TTL_MS ? cached.available : null;
   } catch {
@@ -115,10 +130,17 @@ function readCachedAppAccount(): boolean | null {
   }
 }
 
-function rememberAppAccount(available: boolean) {
+/** An answer for this page and passcode only (a refusal, or the server could not tell). */
+function holdForPage(available: boolean, owner: string) {
   appAccountReady = available;
+  appAccountOwner = owner;
+}
+
+function rememberAppAccount(available: boolean, owner = readOwnerPasscode()) {
+  holdForPage(available, owner);
   try {
-    localStorage.setItem(APP_ACCOUNT_STATUS_KEY, JSON.stringify({ available, at: Date.now() }));
+    // Whether a passcode was given, never the passcode: adding or removing one asks again.
+    localStorage.setItem(APP_ACCOUNT_STATUS_KEY, JSON.stringify({ available, at: Date.now(), withPasscode: Boolean(owner) }));
   } catch {
     /* kept for this page only */
   }
@@ -136,13 +158,22 @@ function forgetAppAccount() {
 // What the server function answers when the connector keys are not set.
 const APP_ACCOUNT_REMOVED = /^Google Calendar is not connected to this app\b/;
 
+/** The owner gate refused a connector call (Cloudflare Access or the owner passcode). */
+function isOwnerGateRefusal(error: unknown): boolean {
+  return error instanceof Error && (error.name === "CloudflareAccessError" || /\bCloudflare Access\b/.test(error.message));
+}
+
 let appAccountCheck: Promise<boolean> | null = null;
 
 export async function refreshAppCalendarAccount(options: { force?: boolean } = {}): Promise<boolean> {
   if (!options.force) {
-    if (appAccountReady !== null) return appAccountReady;
+    const known = currentAppAccount();
+    if (known !== null) return known;
     const cached = readCachedAppAccount();
-    if (cached !== null) return (appAccountReady = cached);
+    if (cached !== null) {
+      holdForPage(cached, readOwnerPasscode());
+      return cached;
+    }
     // Several panels ask at once on open; they share one server call.
     if (appAccountCheck) return appAccountCheck;
   }
@@ -153,24 +184,27 @@ export async function refreshAppCalendarAccount(options: { force?: boolean } = {
 }
 
 async function askAppCalendarAccount(): Promise<boolean> {
+  const owner = readOwnerPasscode();
   try {
     const { gcalGatewayStatus } = await import("@/lib/googleCalendarGateway.functions");
-    const { available } = await gcalGatewayStatus();
-    rememberAppAccount(available);
-    return available;
+    const status = await gcalGatewayStatus();
+    // Refused by the owner gate, or the server could not tell: not a day-long "not connected".
+    if (status.reason) holdForPage(status.available, owner);
+    else rememberAppAccount(status.available, owner);
+    return status.available;
   } catch {
     // Unreachable is not "not configured": keep it for this page only, ask again next open.
-    appAccountReady = false;
+    holdForPage(false, owner);
     return false;
   }
 }
 
 export function hasAppCalendarAccount(): boolean {
-  return appAccountReady === true;
+  return currentAppAccount() === true;
 }
 
 export function isGCalConnected(): boolean {
-  return appAccountReady === true || validGoogleToken() !== null;
+  return currentAppAccount() === true || validGoogleToken() !== null;
 }
 
 export class GCalAuthError extends Error {
@@ -252,16 +286,35 @@ async function gcalApi<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 }
 
-async function gcalApiOnce<T>(path: string, init: RequestInit = {}): Promise<T> {
-  if (await refreshAppCalendarAccount()) {
-    const { gcalGatewayRequest } = await import("@/lib/googleCalendarGateway.functions");
-    const { status, body } = await gcalGatewayRequest({
+/**
+ * One request through the app's connector, or null when the owner gate refused it (locked here,
+ * or the passcode changed on the server): the cached "connected" is then dropped and the caller
+ * uses this device's own Google sign-in. Any other failure, such as a network error, is thrown
+ * as it is, without switching to another way of signing in.
+ */
+async function connectorRequest(path: string, init: RequestInit): Promise<{ status: number; body: string } | null> {
+  const { gcalGatewayRequest } = await import("@/lib/googleCalendarGateway.functions");
+  const owner = readOwnerPasscode();
+  try {
+    return await gcalGatewayRequest({
       data: {
         path,
         method: (init.method as any) || "GET",
         body: init.body ? JSON.parse(String(init.body)) : undefined,
       },
     });
+  } catch (error) {
+    if (!isOwnerGateRefusal(error)) throw error;
+    forgetAppAccount();
+    holdForPage(false, owner);
+    return null;
+  }
+}
+
+async function gcalApiOnce<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const answer = (await refreshAppCalendarAccount()) ? await connectorRequest(path, init) : null;
+  if (answer) {
+    const { status, body } = answer;
     if (status === 503 && APP_ACCOUNT_REMOVED.test(body || "")) {
       // The connector was removed after the cached "available" answer. Record the server's
       // answer and fall through to the owner's own Google sign-in, which reports "not

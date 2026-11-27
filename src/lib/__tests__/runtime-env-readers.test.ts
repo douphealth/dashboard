@@ -61,7 +61,8 @@ describe("paid intelligence switch", () => {
 describe("calendar connector (reaches the owner's private calendar)", () => {
   it("is available only to the owner", async () => {
     request.current = new Request("https://site.example/_serverFn");
-    expect(await call(gcalGatewayStatus)).toEqual({ available: false });
+    // The answer depends on who asked, so the browser keeps it for that page only (MERGE-4).
+    expect(await call(gcalGatewayStatus)).toEqual({ available: false, reason: "owner-required" });
     request.current = new Request("https://site.example/_serverFn", { headers: { "x-mc-owner-passcode": OWNER } });
     expect(await call(gcalGatewayStatus)).toEqual({ available: true });
   });
