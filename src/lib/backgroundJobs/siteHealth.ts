@@ -38,11 +38,14 @@ export function probeVerdicts(probe: WpProbe): Record<SiteCheckName, Verdict> {
   const noindex: Verdict = probe.noindex
     ? { state: "fail", detail: "The homepage tells search engines not to index it (noindex)." }
     : { state: "pass", detail: "The homepage can be indexed." };
-  const robots: Verdict = !probe.robots
-    ? { state: "unknown", detail: "robots.txt could not be read." }
-    : probe.robots.found && probe.robots.blocksAll === true
+  // Only a 404 or 410 proves there is no robots.txt; a failed fetch, 5xx or refusal proves nothing.
+  const r = probe.robots;
+  const unreadable = !r || (!r.found && r.status !== undefined && r.status !== 404 && r.status !== 410);
+  const robots: Verdict = !r || unreadable
+    ? { state: "unknown", detail: r?.status ? `robots.txt could not be read (HTTP ${r.status}).` : "robots.txt could not be read." }
+    : r.found && r.blocksAll === true
       ? { state: "fail", detail: "robots.txt blocks every crawler (Disallow: /)." }
-      : { state: "pass", detail: probe.robots.found ? "robots.txt allows crawling." : "No robots.txt (crawling allowed)." };
+      : { state: "pass", detail: r.found ? "robots.txt allows crawling." : "No robots.txt (crawling allowed)." };
   return { homepage, noindex, robots };
 }
 

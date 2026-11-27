@@ -49,7 +49,7 @@ export async function probeSite(input: string): Promise<WpProbe> {
 
   const [rest, robots, feed, plain] = await Promise.allSettled([
     get(origin + "/wp-json/", 7000).then(async (r) => r.ok && /"namespaces"/.test(await text(r, 200_000))),
-    get(origin + "/robots.txt", 6000).then(async (r) => (r.ok ? text(r, 100_000) : null)),
+    get(origin + "/robots.txt", 6000).then(async (r) => ({ status: r.status, body: r.ok ? await text(r, 100_000) : null })),
     meta.wpVersion ? Promise.resolve(null) : get(origin + "/feed/", 7000).then(async (r) => (r.ok ? text(r, 60_000) : null)),
     get(`http://${u.hostname}/`, 6000, "manual"),
   ]);
@@ -68,7 +68,8 @@ export async function probeSite(input: string): Promise<WpProbe> {
   }
 
   const feedVersion = feed.status === "fulfilled" && feed.value ? parseFeedGenerator(feed.value) : null;
-  const robotsTxt = robots.status === "fulfilled" ? robots.value : null;
+  // A robots.txt that could not be fetched has no status; a missing one answers 404.
+  const robotsRes = robots.status === "fulfilled" ? robots.value : { status: null, body: null };
   const redirect =
     plain.status === "fulfilled"
       ? plain.value.status >= 300 && plain.value.status < 400
@@ -96,7 +97,9 @@ export async function probeSite(input: string): Promise<WpProbe> {
     ogTitle: meta.ogTitle,
     ogImage: meta.ogImage,
     noindex: meta.noindex || /noindex/i.test(h.get("x-robots-tag") || ""),
-    robots: robotsTxt === null ? { found: false, blocksAll: null, sitemapLinks: 0 } : { found: true, ...parseRobots(robotsTxt) },
+    robots: robotsRes.body === null
+      ? { found: false, blocksAll: null, sitemapLinks: 0, status: robotsRes.status }
+      : { found: true, ...parseRobots(robotsRes.body), status: robotsRes.status },
     sitemapUrl,
     error: home.ok ? null : `Homepage returned HTTP ${home.status}`,
   };

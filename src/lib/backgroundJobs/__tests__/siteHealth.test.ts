@@ -43,6 +43,20 @@ describe("reading one probe (BG-5)", () => {
     expect(probeVerdicts(probe({ ok: false, status: 429 })).homepage.state).toBe("unknown");
   });
 
+  it("tells a missing robots.txt (404) from one that could not be read (error, 5xx, refused)", () => {
+    expect(probeVerdicts(probe({ robots: { found: false, blocksAll: null, sitemapLinks: 0, status: 404 } })).robots.state).toBe("pass");
+    expect(probeVerdicts(probe({ robots: { found: false, blocksAll: null, sitemapLinks: 0, status: 410 } })).robots.state).toBe("pass");
+    for (const status of [null, 500, 503, 403, 429]) {
+      expect(probeVerdicts(probe({ robots: { found: false, blocksAll: null, sitemapLinks: 0, status } })).robots).toMatchObject({ state: "unknown", detail: expect.stringMatching(/could not be read/) });
+    }
+    // One unreadable robots.txt between two "Disallow: /" probes still confirms the failure.
+    const blocked = probe({ robots: { found: true, blocksAll: true, sitemapLinks: 0, status: 200 } });
+    const first = nextSiteHealth(site, blocked, undefined, NOW);
+    const blip = nextSiteHealth(site, probe({ robots: { found: false, blocksAll: null, sitemapLinks: 0, status: null } }), first, later(1));
+    expect(blip.checks.robots).toMatchObject({ state: "unknown", failures: 1 });
+    expect(nextSiteHealth(site, blocked, blip, later(2)).checks.robots).toMatchObject({ state: "fail", failures: 2 });
+  });
+
   it("needs two failing probes in a row; an unknown neither confirms nor clears; a pass clears", () => {
     const first = nextSiteHealth(site, probe({ noindex: true }), undefined, NOW);
     expect(first.checks.noindex).toMatchObject({ state: "fail", failures: 1 });
