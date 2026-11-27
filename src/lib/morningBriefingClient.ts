@@ -408,45 +408,71 @@ export function noteBriefingDataChanged() {
   activeKeeperNote?.();
 }
 
+type HealthAnswer = { health: SenderHealth } | { refused: true } | { failed: true };
+
+/** The health action's answer, its owner-gate refusal, or no answer at all (offline, server error). */
+async function askSenderHealth(passcode: string): Promise<HealthAnswer> {
+  try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (passcode) headers[OWNER_PASSCODE_HEADER] = passcode;
+    const res = await fetch(ENDPOINT, { method: "POST", cache: "no-store", headers, body: JSON.stringify({ action: "health" }) });
+    const data = (await res.json().catch(() => null)) as (SenderHealth & { code?: string }) | null;
+    if (res.ok && data?.ok) return { health: data };
+    return data && GATE_REFUSALS.has(data.code ?? "") ? { refused: true } : { failed: true };
+  } catch {
+    return { failed: true };
+  }
+}
+
 /**
  * Sender health for Today. Needs Cloudflare Access or the owner passcode, never a Google
  * sign-in. Returns null when this device cannot ask (locked, offline, local preview).
  */
 export async function fetchSenderHealth(): Promise<SenderHealth | null> {
-  try {
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    const passcode = readOwnerPasscode();
-    if (passcode) headers[OWNER_PASSCODE_HEADER] = passcode;
-    const res = await fetch(ENDPOINT, { method: "POST", cache: "no-store", headers, body: JSON.stringify({ action: "health" }) });
-    const data = (await res.json().catch(() => null)) as SenderHealth | null;
-    return res.ok && data?.ok ? data : null;
-  } catch {
-    return null;
-  }
+  const answer = await askSenderHealth(readOwnerPasscode());
+  return "health" in answer ? answer.health : null;
 }
 
-/** At most once an hour per device: the morning email's problem, if it has one. */
+const HEALTH_AT_KEY = "mc-briefing-health-at";
+/**
+ * The passcode ("" for none) the owner gate last refused the health check with, in this tab.
+ * Today does not ask again with it, but does as soon as the stored passcode changes.
+ */
+let healthRefusedWith: string | null = null;
+/** One check at a time: a second Today mount while one is asking shows nothing twice. */
+let healthChecking = false;
+
+/**
+ * At most once an hour per device: the morning email's problem, if it has one. Only a real
+ * answer starts the hour, so a device that could not ask yet (locked, offline) asks again once
+ * it can. Behind Cloudflare Access there is no passcode, so a device without one still asks.
+ */
 export async function morningEmailProblem(now = Date.now()): Promise<string | null> {
   if (typeof window === "undefined") return null;
-  const KEY = "mc-briefing-health-at";
   try {
-    if (now - Number(localStorage.getItem(KEY) || 0) < 60 * 60_000) return null;
-    localStorage.setItem(KEY, String(now));
+    if (now - Number(localStorage.getItem(HEALTH_AT_KEY) || 0) < 60 * 60_000) return null;
   } catch { /* storage unavailable: ask anyway */ }
-  const health = await fetchSenderHealth();
-  if (health) {
-    // Collector health on this device, so Today's attention list and the panel show it too.
-    try {
-      const { reportSync } = await import("@/lib/reliability");
-      await reportSync("email-sender", !health.active
-        ? { status: "not-configured", label: "Morning email" }
-        : health.problem
-          // Old data behind a sent email is a warning on Today, not a failing sender.
-          ? { status: health.problemKind === "data" ? "stale" : "error", label: "Morning email", error: health.problem.slice(0, 200) }
-          : { status: "ok", label: "Morning email", detail: health.lastSentAt ? `Last sent ${health.lastSentAt}` : undefined });
-    } catch { /* health reporting never breaks the caller */ }
-  }
-  return health?.active ? health.problem : null;
+  const passcode = readOwnerPasscode();
+  if (healthRefusedWith === passcode || healthChecking) return null;
+  healthChecking = true;
+  let answer: HealthAnswer;
+  try { answer = await askSenderHealth(passcode); } finally { healthChecking = false; }
+  if ("refused" in answer) healthRefusedWith = passcode;
+  if (!("health" in answer)) return null;
+  const health = answer.health;
+  healthRefusedWith = null;
+  try { localStorage.setItem(HEALTH_AT_KEY, String(now)); } catch { /* asked again on the next visit */ }
+  // Collector health on this device, so Today's attention list and the panel show it too.
+  try {
+    const { reportSync } = await import("@/lib/reliability");
+    await reportSync("email-sender", !health.active
+      ? { status: "not-configured", label: "Morning email" }
+      : health.problem
+        // Old data behind a sent email is a warning on Today, not a failing sender.
+        ? { status: health.problemKind === "data" ? "stale" : "error", label: "Morning email", error: health.problem.slice(0, 200) }
+        : { status: "ok", label: "Morning email", detail: health.lastSentAt ? `Last sent ${health.lastSentAt}` : undefined });
+  } catch { /* health reporting never breaks the caller */ }
+  return health.active ? health.problem : null;
 }
 
 /** Saves a Gmail app password (checked with Gmail first) and turns the daily email on. */
