@@ -403,7 +403,9 @@ async function syncCycle(): Promise<SyncResult> {
     if (trusted && applied!.seedChecked && sameFileMap(applied!.fileMap, fileMap) && !Object.keys(readDirty()).length
       && !journalError && !journalReadError && Object.keys(unsavedMutations).length === 0) {
       // Nothing changed in the cloud or here since the last verified sync: no download,
-      // no backfill scan and no apply transaction.
+      // no backfill scan and no apply transaction. A sign-out or account switch during the
+      // checks above must not be reported as a completed sync.
+      if (epoch !== currentEpoch || readGoogleToken()?.access_token !== token.access_token) throw new Error('Account changed during sync; nothing was changed.');
       verifiedClean = true;
       lastSyncInMemory = new Date().toISOString();
       try { localStorage.setItem(LAST_SYNC_KEY, lastSyncInMemory); } catch { /* display only */ }

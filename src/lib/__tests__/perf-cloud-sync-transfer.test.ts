@@ -242,3 +242,28 @@ describe("cloud sync backfill after a cloud file disappears (PERF-1)", () => {
     expect(Object.keys(JSON.parse(restoredFile.content).records)).toContain("tasks::t1");
   });
 });
+
+describe("signing out during an unchanged-cloud sync (PERF-1)", () => {
+  it("never reports 'synced' after the owner signed out mid-check", async () => {
+    const token = localStorage.getItem("mc_google_access_token_v1")!;
+    const app = await openApp();
+    expect((await app.sync.pullFromCloud()).ok).toBe(true);
+    const lastSync = app.sync.getLastCloudSync();
+    const originalGet = app.db.syncMeta.get.bind(app.db.syncMeta);
+    const get = vi.spyOn(app.db.syncMeta, "get").mockImplementation((async (id: string) => {
+      // The owner presses Sign out while the persisted sync state is being read.
+      if (String(id).startsWith("cloud-applied:")) await app.sync.signOutOfCloud();
+      return originalGet(id);
+    }) as typeof app.db.syncMeta.get);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const result = await app.sync.pullFromCloud();
+      expect(result.ok).toBe(false);
+      expect(app.sync.getCloudStatus()).toBe("signed-out");
+      expect(app.sync.getLastCloudSync()).toBe(lastSync);
+    } finally {
+      get.mockRestore();
+      localStorage.setItem("mc_google_access_token_v1", token);
+    }
+  });
+});
