@@ -9,11 +9,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
   gatewayStatus: vi.fn(async () => ({ available: false })),
+  gatewayRequest: vi.fn(async (_input: unknown) => ({ status: 200, body: "{}" })),
   prepareGoogleSignIn: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/googleCalendarGateway.functions", () => ({
   gcalGatewayStatus: state.gatewayStatus,
-  gcalGatewayRequest: vi.fn(),
+  gcalGatewayRequest: state.gatewayRequest,
 }));
 vi.mock("@/lib/googleDirectAuth", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/googleDirectAuth")>()),
@@ -25,6 +26,7 @@ const root = resolve(import.meta.dirname, "../../..");
 beforeEach(() => {
   localStorage.clear();
   state.gatewayStatus.mockClear();
+  state.gatewayRequest.mockClear();
   state.prepareGoogleSignIn.mockClear();
   vi.resetModules();
 });
@@ -63,6 +65,34 @@ describe("calendar connector status (PERF-8)", () => {
     await calendar.refreshAppCalendarAccount({ force: true });
     expect(state.gatewayStatus).toHaveBeenCalledTimes(2);
   });
+
+  it("a removed connector reads as not connected, not as a busy calendar", async () => {
+    // Cached a day ago: the connector was available.
+    state.gatewayStatus.mockResolvedValueOnce({ available: true });
+    const calendar = await import("@/lib/googleCalendar");
+    expect(await calendar.refreshAppCalendarAccount()).toBe(true);
+    // The connector keys were removed since: the server answers "not connected".
+    state.gatewayRequest.mockResolvedValue({
+      status: 503,
+      body: "Google Calendar is not connected to this app.",
+    });
+    try {
+      const failure = await calendar.listCalendars().catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(calendar.GCalAuthError);
+      expect(calendar.isGCalBusy(failure)).toBe(false);
+      // Asked once, not retried as if Google were rate limiting.
+      expect(state.gatewayRequest).toHaveBeenCalledTimes(1);
+      expect(calendar.gcalCooldownRemaining()).toBe(0);
+      // The stale "available" answer is replaced: no more connector calls on this device.
+      expect(calendar.hasAppCalendarAccount()).toBe(false);
+      vi.resetModules();
+      const reopened = await import("@/lib/googleCalendar");
+      expect(await reopened.refreshAppCalendarAccount()).toBe(false);
+      expect(state.gatewayStatus).toHaveBeenCalledTimes(1);
+    } finally {
+      state.gatewayRequest.mockReset();
+    }
+  }, 15_000);
 });
 
 describe("Google sign-in script preload (PERF-8)", () => {

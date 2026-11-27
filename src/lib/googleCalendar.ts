@@ -115,6 +115,15 @@ function readCachedAppAccount(): boolean | null {
   }
 }
 
+function rememberAppAccount(available: boolean) {
+  appAccountReady = available;
+  try {
+    localStorage.setItem(APP_ACCOUNT_STATUS_KEY, JSON.stringify({ available, at: Date.now() }));
+  } catch {
+    /* kept for this page only */
+  }
+}
+
 function forgetAppAccount() {
   appAccountReady = null;
   try {
@@ -123,6 +132,9 @@ function forgetAppAccount() {
     /* next check asks the server */
   }
 }
+
+// What the server function answers when the connector keys are not set.
+const APP_ACCOUNT_REMOVED = /^Google Calendar is not connected to this app\b/;
 
 let appAccountCheck: Promise<boolean> | null = null;
 
@@ -144,12 +156,7 @@ async function askAppCalendarAccount(): Promise<boolean> {
   try {
     const { gcalGatewayStatus } = await import("@/lib/googleCalendarGateway.functions");
     const { available } = await gcalGatewayStatus();
-    appAccountReady = available;
-    try {
-      localStorage.setItem(APP_ACCOUNT_STATUS_KEY, JSON.stringify({ available, at: Date.now() }));
-    } catch {
-      /* kept for this page only */
-    }
+    rememberAppAccount(available);
   } catch {
     // Unreachable is not "not configured": keep it for this page only, ask again next open.
     appAccountReady = false;
@@ -254,13 +261,20 @@ async function gcalApiOnce<T>(path: string, init: RequestInit = {}): Promise<T> 
         body: init.body ? JSON.parse(String(init.body)) : undefined,
       },
     });
-    if (status === 204 || !body) return undefined as T;
-    if (status < 200 || status >= 300) {
-      // Revoked or removed connector credentials: stop trusting the day-long cached status.
-      if (status === 401 || status === 403) forgetAppAccount();
-      throw new Error(`Google Calendar ${status}: ${body.slice(0, 600)}`);
+    if (status === 503 && APP_ACCOUNT_REMOVED.test(body || "")) {
+      // The connector was removed after the cached "available" answer. Record the server's
+      // answer and fall through to the owner's own Google sign-in, which reports "not
+      // connected" when there is none, instead of retrying as if Google were busy.
+      rememberAppAccount(false);
+    } else {
+      if (status === 204 || !body) return undefined as T;
+      if (status < 200 || status >= 300) {
+        // Revoked or removed connector credentials: stop trusting the day-long cached status.
+        if (status === 401 || status === 403) forgetAppAccount();
+        throw new Error(`Google Calendar ${status}: ${body.slice(0, 600)}`);
+      }
+      return JSON.parse(body) as T;
     }
-    return JSON.parse(body) as T;
   }
   const token = await ensureToken();
   const res = await fetch(`https://www.googleapis.com/calendar/v3${path}`, {
