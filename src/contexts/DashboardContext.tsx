@@ -141,6 +141,13 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
         // Prefer restoring cloud records before seeding reference catalogs.
         // A timeout ensures optional starter data eventually appears if Google hangs.
         const cloudSettled = Promise.race([cloud, new Promise(resolve => window.setTimeout(resolve, 8_000))]);
+        // Google Tasks/Calendar passes after edits, on focus, when back online and every two
+        // minutes on every page (not only while Today or Calendar is open). Deferred behind the
+        // cloud start like everything else here; it does nothing on a device without Google.
+        void cloudSettled
+          .then(() => import("@/lib/googleSync"))
+          .then(module => module.startGoogleAutoSync())
+          .catch(error => console.warn("Google auto-sync unavailable", error));
         // The catalog bootstrap runs only when the catalog, this device's websites or the seeded
         // tables changed (or weekly), and only once the main thread is idle.
         void cloudSettled
