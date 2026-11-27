@@ -1,35 +1,38 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 const root = join(__dirname, "..", "..", "..");
 const read = (p: string) => readFileSync(join(root, p), "utf8");
-
-describe("production hardening gates", () => {
-  it("server digest accepts only sanitized snapshots from a verified Google identity", () => {
-    const route = read("src/routes/api/public/digest.ts");
-    const snapshot = read("src/lib/dailyDigestSnapshot.ts");
-
-    expect(route).toContain("verifiedGoogleEmail");
-    expect(route).toContain("openidconnect.googleapis.com/v1/userinfo");
-    expect(route).toContain("validSnapshot");
-    expect(route).not.toContain("supabaseAdmin");
-    expect(route).not.toContain("papalexios@gmail.com");
-
-    expect(snapshot).not.toContain("db.credentials");
-    expect(snapshot).not.toContain("db.notes");
-    expect(snapshot).not.toContain("wpPassword");
-    expect(snapshot).not.toContain("apiKey");
+const sourceFiles = (dir: string): string[] =>
+  readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) return name === "__tests__" ? [] : sourceFiles(path);
+    return /\.(ts|tsx)$/.test(name) && !/\.test\.tsx?$/.test(name) ? [path] : [];
   });
 
-  it("daily digest scheduler requires a server-side secret and never embeds it", () => {
-    const route = read("src/routes/api/public/digest.ts");
-    const workflow = read(".github/workflows/daily-mission-control-email.yml");
-
-    expect(route).toContain('env("DIGEST_CRON_SECRET")');
-    expect(route).toContain('request.headers.get("x-mission-control-cron")');
-    expect(workflow).toContain("secrets.MISSION_CONTROL_DIGEST_CRON_SECRET");
-    expect(workflow).not.toMatch(/MISSION_CONTROL_DIGEST_CRON_SECRET:\s*['"][^$]/);
+describe("production hardening gates", () => {
+  it("ships no second email system: no digest route, scheduler or outside mail service", () => {
+    // The morning email is sent only by the Cloudflare Worker (AGENTS.md). The
+    // retired digest stored snapshots in Supabase and mailed through Mailflare
+    // or Resend; none of it may come back.
+    for (const path of [
+      "src/routes/api/public/digest.ts",
+      "src/lib/dailyDigestSync.ts",
+      "src/lib/dailyDigestSnapshot.ts",
+      "src/lib/email-templates/overdue-digest.tsx",
+      ".github/workflows/daily-mission-control-email.yml",
+    ])
+      expect(existsSync(join(root, path)), path).toBe(false);
+    expect(read("src/lib/email-templates/registry.ts")).not.toContain("overdue-digest");
+    const routes = read("src/routeTree.gen.ts");
+    expect(routes).not.toContain("/api/public/digest");
+    for (const dir of ["src/routes", "src/lib"]) {
+      for (const file of sourceFiles(join(root, dir))) {
+        const text = readFileSync(file, "utf8");
+        expect(text, file).not.toMatch(/MAILFLARE_|RESEND_API_KEY|api\.resend\.com/);
+      }
+    }
   });
 
   it("account sync is restricted to Google's private app storage", () => {

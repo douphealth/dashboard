@@ -33,8 +33,6 @@ import {
   matchIdentity,
 } from "@/lib/intelligenceQuality";
 
-const LAST_RUN_KEY = "mc-cc-last-run";
-
 function chunksOf<T>(items: T[], size: number): T[][] {
   const chunks: T[][] = [];
   for (let index = 0; index < items.length; index += size) {
@@ -760,29 +758,6 @@ async function collectAudienceOnce(ids?: string[]) {
   queueCloudPush();
   // Like Trends: say why nothing was checked when Access refused every call.
   return { updated: readings.length, succeeded, unavailable, details, accessBlocked: succeeded ? null : accessBlocked };
-}
-
-export async function runAllCollectors(useAi = false) {
-  const [industry, mentions, audience] = await Promise.all([
-    runIndustryCollector(useAi).catch(() => ({ added: 0, errors: ["Industry collector failed"], checked: 0, total: 0 })),
-    runMentionCollector(useAi).catch(() => ({ added: 0, errors: ["Mention collector failed"], checked: 0, total: 0, failed: 0 })),
-    runAudienceCollector().catch(() => ({ updated: 0, succeeded: 0, unavailable: 0, error: "Audience collector failed" })),
-  ]);
-  const checked = industry.checked + mentions.checked + audience.succeeded;
-  const total = industry.total + mentions.total + audience.updated;
-  const errors = [...industry.errors, ...mentions.errors, ...("error" in audience ? [audience.error] : []), ...(audience.unavailable ? [`${audience.unavailable} audience profiles unavailable`] : [])];
-  const outcome = errors.length ? checked > 0 ? "partial" : "unavailable" : total ? "complete" : "not-configured";
-  const attemptedAt = new Date().toISOString();
-  try { localStorage.setItem(LAST_RUN_KEY, attemptedAt); } catch { /* Optional last-attempt display only. */ }
-  return { industry, mentions, audience, errors, outcome, attemptedAt };
-}
-
-export function lastCollectorRun(): string | null {
-  try {
-    return localStorage.getItem(LAST_RUN_KEY);
-  } catch {
-    return null;
-  }
 }
 
 async function setStreamItemsStatus(ids: string[], status: StreamItem["status"]) {
