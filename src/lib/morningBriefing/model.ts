@@ -23,6 +23,7 @@ import { comparableAudienceReadings, readingsForCurrentIdentity, roundingUnit } 
 import type { AudienceReading } from "../db";
 import { buildNicheProfiles, compileTopics, effectiveStoryTime, HIGH_PRIORITY, mentionIdentityRelevance, scoreStory } from "../intelligenceScore";
 import { externalMentionFilter } from "../mentionVisibility";
+import { failedCheckListed } from "../failedChecks";
 
 type Rec = Record<string, unknown>;
 
@@ -462,7 +463,7 @@ export function buildMorningBriefing(
     ["critical", "high"].includes(str(i.severity)) && !["resolved", "fixed", "ignored", "closed", "done", "wont-fix"].includes(str(i.status)));
   if (seriousSeo.length) watch.push({ label: `${seriousSeo.length} serious SEO issue${seriousSeo.length === 1 ? "" : "s"} open`,
     detail: seriousSeo.slice(0, 2).map((i) => str(i.title)).join(" · ").slice(0, 200), tone: "amber" });
-  const validationsDue = source.validations.filter((v) => v.status === "failed" ||
+  const validationsDue = source.validations.filter((v) => failedCheckListed(v, source.validations, today) ||
     (isoDay(v.reviewAt) && isoDay(v.reviewAt) <= today && !["passed", "failed"].includes(str(v.status))));
   if (validationsDue.length) watch.push({ label: `${validationsDue.length} change${validationsDue.length === 1 ? "" : "s"} to verify`,
     detail: validationsDue.slice(0, 2).map((v) => str(v.title)).join(" · ").slice(0, 200), tone: "blue" });

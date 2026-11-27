@@ -7,6 +7,7 @@ import { todayISO, addDaysLocal, fmtLocal } from "@/lib/overdue";
 import { stableBootstrapId } from "@/lib/bootstrapIdentity";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 import { reviewDaysFor, scopeLabel, scopeOf } from "@/lib/decisions";
+import { failedCheckListed } from "@/lib/failedChecks";
 
 export const OPEN_STATUSES: ValidationStatus[] = ["pending", "validating", "monitoring"];
 
@@ -14,10 +15,14 @@ export function isOpenValidation(v: Validation): boolean {
   return OPEN_STATUSES.includes(v.status);
 }
 
-/** Only things needing proof now, or very soon. Newest review date first. */
+/**
+ * Only things needing proof now, or very soon. Newest review date first. A
+ * failed check shows for two weeks, and only until a newer check of the same
+ * change exists (the reopened finding carries the problem from there).
+ */
 export function pendingValidations(all: Validation[], today = todayISO(), limit = 4): Validation[] {
   return all
-    .filter((v) => v.status === "failed" || isOpenValidation(v))
+    .filter((v) => failedCheckListed(v, all, today) || isOpenValidation(v))
     .sort((a, b) => {
       if (a.status === "failed" && b.status !== "failed") return -1;
       if (b.status === "failed" && a.status !== "failed") return 1;
@@ -92,8 +97,7 @@ export async function recordValidation(input: {
 
 /**
  * Scopes the signal sweep observes in full, so it can judge a fix by itself.
- * Mentions are not here: whether a reply or link request worked is not
- * observable yet, so those checks ask the owner.
+ * Anything else (manual findings) asks the owner.
  */
 const OBSERVED_SCOPES = new Set([
   "seo",
@@ -113,7 +117,6 @@ const SECTION_OF_SCOPE: Record<string, string> = {
   "search-drop": "seo",
   wp: "wp-manage",
   "wp-plugins": "wp-manage",
-  mention: "mentions",
   "cf-deploy": "cloudflare",
   "cf-stuck": "cloudflare",
   "audience-drop": "audience",
@@ -140,8 +143,10 @@ export async function settleFindingValidations(input: {
   for (const d of input.decisions) {
     if (d.mergedInto || !d.linkedTaskId) continue;
     byTask.set(d.linkedTaskId, d);
-    // Paying a bill or finishing an overdue task is bookkeeping, not a fix to verify.
+    // Paying a bill or finishing an overdue task is bookkeeping, and reviewing a
+    // mention or story is a reply, not a fix: none of them has a result to verify.
     if (d.source === "payment" || d.source === "task") continue;
+    if (scopeOf(d.groupKey) === "mention" || scopeOf(d.groupKey) === "story") continue;
     const task = input.tasks.get(d.linkedTaskId);
     if (!task || task.deletedAt || task.status !== "done") continue;
     const doneAt = new Date(task.completedAt || "");
