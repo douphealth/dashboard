@@ -3,8 +3,9 @@
 // morning email do not depend on visiting each page. What the email Worker
 // collected while the app was closed is merged first, so only what it did not
 // cover is fetched again here. The same shell keeps the morning email's data copy
-// fresh from every page (morningBriefingClient.installBriefingSnapshotKeeper), and
-// the signal sweep turns saved signals into findings (see signalSweep.ts).
+// fresh from every page (morningBriefingClient.installBriefingSnapshotKeeper), the
+// signal sweep turns saved signals into findings (see signalSweep.ts), and SEO actions
+// follow their linked tasks as soon as one changes (seoActionTasks.installSeoActionMirror).
 import { useEffect } from "react";
 import type { SweepScheduler } from "@/lib/signalSweep";
 import type { CloudReadiness } from "@/lib/cloudSync";
@@ -137,6 +138,13 @@ export function useBackgroundIntelligence() {
         else sweep = installed;
       })
       .catch(() => undefined);
+    // SEO actions follow their tasks the moment Tasks, Today or any page changes one.
+    let stopSeoMirror = () => {};
+    void import("@/lib/seoActionTasks")
+      .then(({ installSeoActionMirror }) => {
+        if (!cancelled) stopSeoMirror = installSeoActionMirror();
+      })
+      .catch(() => undefined);
     // A device that reconnects to cloud sync later still gets the Worker's results.
     let disposed = false;
     let offCloud = () => {};
@@ -159,6 +167,7 @@ export function useBackgroundIntelligence() {
       cancelled = true;
       sweep?.stop();
       sweep = null;
+      stopSeoMirror();
       disposed = true;
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
