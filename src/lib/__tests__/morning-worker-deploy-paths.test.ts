@@ -92,3 +92,51 @@ describe("morning email Worker auto-deploy (AUD-6)", () => {
       expect(covered(file), file).toBe(true);
   });
 });
+
+/**
+ * BG-1 / OPS-9: the Worker must build from the repository root with the command the workflow and
+ * the docs use, every pull request must prove that, and the Worker entry is typechecked.
+ */
+describe("morning email Worker build (BG-1, OPS-9)", () => {
+  const wranglerToml = readFileSync(resolve(root, "workers/morning-briefing-cron/wrangler.toml"), "utf8");
+  const ciTsconfig = ts.parseConfigFileTextToJson("tsconfig.json", readFileSync(resolve(root, "tsconfig.json"), "utf8"))
+    .config as { include?: string[] };
+  /** Top-level jobs of the workflow, by name. */
+  const jobs = Object.fromEntries(
+    (workflow.split(/\njobs:\n/)[1] ?? "")
+      .split(/\n(?= {2}[\w-]+:\n)/)
+      .map((chunk) => [/^ {2}([\w-]+):/.exec(chunk)?.[1] ?? "", chunk] as const),
+  );
+
+  it("has no cwd-relative tsconfig key, which breaks the build when run from the repository root", () => {
+    expect(wranglerToml).not.toMatch(/^\s*tsconfig\s*=/m);
+  });
+
+  it("pins one exact wrangler version everywhere it runs", () => {
+    const versions = [...workflow.matchAll(/wrangler@([^\s"']+)/g)].map((m) => m[1]);
+    expect(versions.length).toBeGreaterThan(0);
+    for (const version of versions) expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(new Set(versions).size).toBe(1);
+  });
+
+  it("bundles the Worker on every pull request with a secret-free dry run", () => {
+    expect(workflow).toMatch(/^\s{2}pull_request:/m);
+    const build = jobs.build ?? "";
+    expect(build).toMatch(/wrangler@[\d.]+ deploy --dry-run --outdir \S+ --config workers\/morning-briefing-cron\/wrangler\.toml/);
+    expect(build).not.toMatch(/secrets\./);
+    // Deploying needs a green build first, and never runs for a pull request.
+    expect(jobs.deploy ?? "").toMatch(/\n {4}needs: build\n/);
+    expect(jobs.deploy ?? "").toMatch(/\n {4}if: github\.event_name != 'pull_request'\n/);
+  });
+
+  it("runs the pull request build for the same paths that trigger a deploy", () => {
+    const lists = [...workflow.matchAll(/\n {4}paths:\n((?: {6}- .+\n)+)/g)].map((m) => m[1]);
+    expect(lists).toHaveLength(2);
+    expect(lists[1]).toBe(lists[0]);
+  });
+
+  it("typechecks the Worker entry with the project", () => {
+    const included = (ciTsconfig.include ?? []).some((pattern) => glob(pattern).test("workers/morning-briefing-cron/src/index.ts"));
+    expect(included).toBe(true);
+  });
+});

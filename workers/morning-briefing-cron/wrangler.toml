@@ -1,10 +1,11 @@
-# Deploy: npx wrangler deploy --config workers/morning-briefing-cron/wrangler.toml
-# (or automatically by .github/workflows/morning-briefing-worker.yml on push to main)
+# Deploy from the repository root: npx --yes wrangler@4.168.0 deploy --config workers/morning-briefing-cron/wrangler.toml
+# (or automatically by .github/workflows/morning-briefing-worker.yml on push to main).
+# No `tsconfig` key: wrangler resolves it against the current directory but bundles from this
+# folder, so it broke root builds. esbuild finds the root tsconfig.json (and its @/ paths) itself.
 name = "mission-control-morning-briefing"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
-tsconfig = "../../tsconfig.json"
 
 # Same namespace the Pages site binds (see vite.config.ts) — settings + encrypted data snapshot.
 [[kv_namespaces]]
