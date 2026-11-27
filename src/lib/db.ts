@@ -183,6 +183,8 @@ export interface SEOAction {
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
+  /** When the linked task was first created (unindexed). A task the owner later deletes is never recreated. */
+  taskCreatedAt?: string;
 }
 
 export type SEOChangeObject =

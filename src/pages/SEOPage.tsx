@@ -779,10 +779,12 @@ export default function SEOPage() {
       createdAt: now,
       updatedAt: now,
     });
-    // The action also becomes a task, so it shows on Today and in the morning email.
-    await ensureSeoActionTask(actionId);
+    // A live action also becomes a task, so it shows on Today and in the morning email.
+    const taskId = await ensureSeoActionTask(actionId);
     setActionOpen(false);
-    toast.success("Action added to the queue and to your tasks.");
+    toast.success(
+      taskId ? "Action added to the queue and to your tasks." : "Action added to the queue.",
+    );
   };
 
   const setActionStatus = async (action: SEOAction, status: SEOActionStatus) => {

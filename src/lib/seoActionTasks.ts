@@ -4,6 +4,10 @@
 // Today and the morning email through the normal task lists. Status is mirrored
 // both ways: the SEO page updates the task in the same transaction, and the
 // signal sweep settles the other direction (newest change wins).
+//
+// A task is created once per action: the action remembers it (taskCreatedAt),
+// so a task the owner deletes for good is never recreated. Only live actions
+// (ready, in progress, blocked) get one; backlog parks it.
 
 import { db, type SEOAction, type SEOActionStatus, type Task } from "@/lib/db";
 import { addDaysLocal, fmtLocal } from "@/lib/overdue";
@@ -13,6 +17,8 @@ import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 export const seoActionTaskId = (actionId: string) => `seo-action-task-${actionId}`;
 
 const LIVE: ReadonlySet<SEOActionStatus> = new Set(["ready", "in-progress", "blocked"]);
+/** Statuses whose task is parked (archived) rather than on Today. */
+const PARKED: ReadonlySet<SEOActionStatus> = new Set(["cancelled", "backlog"]);
 
 function taskStatusOf(status: SEOActionStatus): Task["status"] {
   if (status === "in-progress" || status === "blocked" || status === "done") return status;
@@ -50,29 +56,43 @@ export function buildSeoActionTask(action: SEOAction, now: Date = new Date()): T
   };
 }
 
-function dirty(collection: "tasks" | "seoActions", id: string) {
+function dirty(collection: "tasks" | "seoActions", id: string, fields?: readonly string[]) {
   try {
-    markCloudRecordDirty(collection, id);
+    markCloudRecordDirty(collection, id, "put", fields);
     queueCloudPush();
   } catch {
     /* offline-safe */
   }
 }
 
-/** Create the action's linked task if it does not exist yet (idempotent on every device). */
+/**
+ * Create a live action's linked task, once. Returns the task id, or null when
+ * the action is not live or its task was deleted after it was created.
+ */
 export async function ensureSeoActionTask(
   actionId: string,
   now: Date = new Date(),
 ): Promise<string | null> {
   const id = seoActionTaskId(actionId);
-  const created = await db.transaction("rw", db.seoActions, db.tasks, async () => {
+  const outcome = await db.transaction("rw", db.seoActions, db.tasks, async () => {
     const action = await db.seoActions.get(actionId);
-    if (!action || (await db.tasks.get(id))) return false;
+    if (!action) return { created: false, marked: false };
+    const task = await db.tasks.get(id);
+    if (task) {
+      // Tasks made before the marker existed: remember them so a purge sticks.
+      if (action.taskCreatedAt) return { created: false, marked: false };
+      await db.seoActions.put({ ...action, taskCreatedAt: task.createdAt || now.toISOString() });
+      return { created: false, marked: true };
+    }
+    if (action.taskCreatedAt || !LIVE.has(action.status)) return { created: false, marked: false };
     await db.tasks.put(buildSeoActionTask(action, now));
-    return true;
+    await db.seoActions.put({ ...action, taskCreatedAt: now.toISOString() });
+    return { created: true, marked: true };
   });
-  if (created) dirty("tasks", id);
-  return created || (await db.tasks.get(id)) ? id : null;
+  if (outcome.created) dirty("tasks", id);
+  if (outcome.marked) dirty("seoActions", actionId, ["taskCreatedAt"]);
+  const task = await db.tasks.get(id);
+  return task && !task.deletedAt ? id : null;
 }
 
 /** SEO page status change: the action and its task change together. */
@@ -83,39 +103,50 @@ export async function setSeoActionStatus(actionId: string, status: SEOActionStat
   const before = await db.transaction("rw", db.seoActions, db.tasks, async () => {
     const action = await db.seoActions.get(actionId);
     if (!action) throw new Error("This SEO action no longer exists.");
+    const task = await db.tasks.get(taskId);
+    // Picked up for the first time: the action gets its task now (never a deleted one again).
+    const createTask =
+      !task && !action.taskCreatedAt && action.source !== "system" && LIVE.has(status);
     const next: SEOAction = {
       ...action,
       status,
       updatedAt: stamp,
       completedAt: status === "done" ? stamp : undefined,
+      ...(createTask || (task && !action.taskCreatedAt)
+        ? { taskCreatedAt: task?.createdAt || stamp }
+        : {}),
     };
     await db.seoActions.put(next);
-    const task = await db.tasks.get(taskId);
     if (task && !task.deletedAt) {
+      const parked = PARKED.has(status);
       await db.tasks.put({
         ...task,
         status: taskStatusOf(status),
         completedAt: status === "done" ? stamp : undefined,
-        // Cancelled parks the task; a live status brings it back; done keeps it as is.
-        archived: status === "cancelled" ? true : LIVE.has(status) ? false : task.archived,
-        archivedAt: status === "cancelled" ? stamp : task.archivedAt,
+        // Cancelled and backlog park the task; a live status brings it back; done keeps it as is.
+        archived: parked ? true : LIVE.has(status) ? false : task.archived,
+        archivedAt: parked
+          ? task.archivedAt || stamp
+          : LIVE.has(status)
+            ? undefined
+            : task.archivedAt,
         updatedAt: stamp,
         touchedAt: fmtLocal(now),
       });
-    } else if (!task && action.source !== "system" && LIVE.has(status)) {
+    } else if (createTask) {
       await db.tasks.put(buildSeoActionTask(next, now));
     }
-    return action;
+    return { before: action, taskWritten: (!!task && !task.deletedAt) || createTask };
   });
   dirty("seoActions", actionId);
-  dirty("tasks", taskId);
+  if (before.taskWritten) dirty("tasks", taskId);
   await logAudit({
     action: "update",
     collection: "seoActions",
     recordId: actionId,
-    label: `${before.title} (seoActions)`,
+    label: `${before.before.title} (seoActions)`,
     detail: "status",
-    before,
+    before: before.before,
   });
 }
 
@@ -123,7 +154,7 @@ export async function setSeoActionStatus(actionId: string, status: SEOActionStat
  * Sweep step: settle status the SEO page did not mirror (another device or an
  * older app version), and backfill linked tasks once for live manual or
  * issue actions. Seeded system actions, done, cancelled and backlog actions
- * never get a task.
+ * never get a task, and an action whose task was deleted keeps it deleted.
  */
 export async function reconcileSeoActionTasks(
   now: Date = new Date(),
@@ -131,14 +162,21 @@ export async function reconcileSeoActionTasks(
   const stamp = now.toISOString();
   const counts = { backfilled: 0, mirrored: 0 };
   const actions = await db.seoActions.toArray();
-  for (const action of actions) {
+  for (const listed of actions) {
+    let action = listed;
     const id = seoActionTaskId(action.id);
     const task = await db.tasks.get(id);
     if (!task) {
+      if (action.taskCreatedAt) continue;
       if (!LIVE.has(action.status) || (action.source !== "manual" && action.source !== "issue"))
         continue;
       if (await ensureSeoActionTask(action.id, now)) counts.backfilled++;
       continue;
+    }
+    if (!action.taskCreatedAt) {
+      // A task made before the marker existed: remember it, so deleting it later sticks.
+      await ensureSeoActionTask(action.id, now);
+      action = (await db.seoActions.get(action.id)) ?? action;
     }
     if (task.deletedAt) continue;
     const taskStamp = task.updatedAt || task.completedAt || task.createdAt;
@@ -162,7 +200,7 @@ export async function reconcileSeoActionTasks(
       });
       dirty("tasks", id);
       counts.mirrored++;
-    } else if (!taskNewer && action.status === "cancelled" && !task.archived) {
+    } else if (!taskNewer && PARKED.has(action.status) && !task.archived) {
       await db.tasks.put({ ...task, archived: true, archivedAt: stamp, updatedAt: stamp });
       dirty("tasks", id);
       counts.mirrored++;

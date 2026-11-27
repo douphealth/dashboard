@@ -121,6 +121,44 @@ describe("SEO actions are tasks too", () => {
     expect((await db.tasks.get(seoActionTaskId("stuck")))?.status).toBe("blocked");
   });
 
+  it("never recreates a task the owner deleted for good", async () => {
+    await db.seoActions.put(action());
+    await ensureSeoActionTask("a1");
+    // Trash › Delete forever, or the 30-day Trash purge.
+    await db.tasks.delete(seoActionTaskId("a1"));
+    const pass = await runSignalSweep({ force: true });
+    expect(pass.seoTasksBackfilled).toBe(0);
+    expect(await db.tasks.get(seoActionTaskId("a1"))).toBeUndefined();
+    await setSeoActionStatus("a1", "in-progress");
+    expect(await db.tasks.get(seoActionTaskId("a1"))).toBeUndefined();
+    expect((await db.seoActions.get("a1"))?.status).toBe("in-progress");
+  });
+
+  it("backfills an older action's task once, and not again after it is purged", async () => {
+    await db.seoActions.put(action());
+    expect((await runSignalSweep({ force: true })).seoTasksBackfilled).toBe(1);
+    await db.tasks.delete(seoActionTaskId("a1"));
+    expect((await runSignalSweep({ force: true })).seoTasksBackfilled).toBe(0);
+    expect(await db.tasks.count()).toBe(0);
+  });
+
+  it("a backlog action gets no task, and moving an action to backlog parks its task", async () => {
+    await db.seoActions.bulkPut([action({ id: "someday", status: "backlog" }), action()]);
+    expect(await ensureSeoActionTask("someday")).toBeNull();
+    expect(await db.tasks.get(seoActionTaskId("someday"))).toBeUndefined();
+    await ensureSeoActionTask("a1");
+    await setSeoActionStatus("a1", "backlog");
+    expect(await db.tasks.get(seoActionTaskId("a1"))).toMatchObject({
+      archived: true,
+      status: "todo",
+    });
+    await setSeoActionStatus("a1", "ready");
+    expect((await db.tasks.get(seoActionTaskId("a1")))?.archived).toBe(false);
+    // A backlog action that is picked up gets its task then.
+    await setSeoActionStatus("someday", "ready");
+    expect((await db.tasks.get(seoActionTaskId("someday")))?.status).toBe("todo");
+  });
+
   it("acting on the SEO finding links the action's task instead of a second task", async () => {
     const issue = {
       id: "i1",
