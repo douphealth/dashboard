@@ -4,7 +4,7 @@ import "fake-indexeddb/auto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createElement } from "react";
-import { cleanup, render } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { requestSettingsTab } from "@/lib/settingsTabRequest";
 
@@ -37,6 +37,18 @@ describe("opening Settings on a given tab (BR-3)", () => {
     expect(activeTab(first.container)).toBe("Daily email");
     first.unmount();
     // The next visit to Settings starts on Profile again.
+    expect(activeTab(render(createElement(SettingsPage)).container)).toBe("Profile");
+  });
+
+  // R3-3: the warning's toast can be pressed while Settings is already open (no remount).
+  it("switches an open Settings page to the tab asked for, and does not keep the request", async () => {
+    const { default: SettingsPage } = await import("@/pages/SettingsPage");
+    const open = render(createElement(SettingsPage));
+    expect(activeTab(open.container)).toBe("Profile");
+    act(() => requestSettingsTab("daily-email"));
+    expect(activeTab(open.container)).toBe("Daily email");
+    open.unmount();
+    // The request was used here: the next, unrelated visit starts on Profile.
     expect(activeTab(render(createElement(SettingsPage)).container)).toBe("Profile");
   });
 

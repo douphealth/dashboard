@@ -52,7 +52,11 @@ import PlanningSettings from "@/components/PlanningSettings";
 import ConnectionsPanel from "@/components/ConnectionsPanel";
 import DailyEmailSettings from "@/components/DailyEmailSettings";
 import DeploymentStatus from "@/components/DeploymentStatus";
-import { clearRequestedSettingsTab, requestedSettingsTab } from "@/lib/settingsTabRequest";
+import {
+  clearRequestedSettingsTab,
+  onSettingsTabRequest,
+  requestedSettingsTab,
+} from "@/lib/settingsTabRequest";
 
 import { toast } from "sonner";
 import { DataStatusPanel, EncryptedBackupPanel } from "@/components/DataSafetyPanels";
@@ -114,8 +118,15 @@ export default function SettingsPage() {
   const [activeTab, setActiveTab] = useState(
     () => tabs.find((tab) => tab.id === requestedSettingsTab())?.id ?? "profile",
   );
-  // Shown once: the next visit to Settings starts on Profile again.
-  useEffect(() => clearRequestedSettingsTab(), []);
+  // Shown once: the next visit to Settings starts on Profile again. A request made while this
+  // page is open (Settings does not remount) switches the tab now and is used up here too.
+  useEffect(() => {
+    clearRequestedSettingsTab();
+    return onSettingsTabRequest((tab) => {
+      clearRequestedSettingsTab();
+      if (tabs.some((known) => known.id === tab)) setActiveTab(tab);
+    });
+  }, []);
   const [name, setName] = useState(userName);
   const [role, setRole] = useState(userRole);
   const [confirmDelete, setConfirmDelete] = useState("");
