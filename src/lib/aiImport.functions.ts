@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { ANTHROPIC_BASE, ANTHROPIC_KEY, ANTHROPIC_SMALL_MODEL } from "@/lib/anthropicServer";
+import { anthropicConfigFrom } from "@/lib/anthropicServer";
 import { hasGateway, responsesJson, type ResponseInputPart } from "@/lib/aiGateway.server";
 import { readCloudflareRuntimeEnv } from "@/lib/cloudflareRuntimeEnv.server";
 
@@ -354,7 +354,8 @@ export const aiParseImport = createServerFn({ method: "POST" })
     }
 
     // ── Fallback: Anthropic (when configured) ───────────────────────────────
-    if (!ANTHROPIC_KEY) return localFallbackImport(data);
+    const anthropic = anthropicConfigFrom(env);
+    if (!anthropic) return localFallbackImport(data);
 
     const images = data.images ?? [];
     const inlineImages = [
@@ -386,15 +387,15 @@ Return JSON only.${combinedText ? `\n\nExtra context:\n${combinedText}` : ""}`
         ]
       : instruction;
 
-    const res = await fetch(`${ANTHROPIC_BASE}/v1/messages`, {
+    const res = await fetch(`${anthropic.base}/v1/messages`, {
       method: "POST",
       headers: {
-        "x-api-key": ANTHROPIC_KEY,
+        "x-api-key": anthropic.key,
         "anthropic-version": "2023-06-01",
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        model: ANTHROPIC_SMALL_MODEL,
+        model: anthropic.model,
         max_tokens: 8192,
         system: SYSTEM_PROMPT,
         messages: [{ role: "user", content: userContent }],

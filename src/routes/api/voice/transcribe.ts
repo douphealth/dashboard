@@ -216,7 +216,7 @@ export const Route = createFileRoute("/api/voice/transcribe")({
           }
         }
 
-        if (isAnthropicAvailable()) {
+        if (await isAnthropicAvailable()) {
           const structured = await anthropicToolUse(
             `${SYSTEM_PROMPT}\nCurrent date: ${today}.`,
             [

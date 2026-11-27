@@ -1,4 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
+import { getRequest } from "@tanstack/react-start/server";
+import { requireCloudflareViewer } from "@/lib/cloudflareAccess.server";
+import { readCloudflareRuntimeEnv } from "@/lib/cloudflareRuntimeEnv.server";
 
 /**
  * Server-side bridge to the Google Calendar account already connected to this
@@ -8,15 +11,26 @@ import { createServerFn } from "@tanstack/react-start";
 
 const GATEWAY = "https://connector-gateway.lovable.dev/google_calendar";
 
-function credentials() {
-  const lovableKey = process.env["LOVABLE_API_KEY"];
-  const connectionKey = process.env["GOOGLE_CALENDAR_API_KEY"];
+/**
+ * The connector reaches the owner's private calendar, so only the owner (Cloudflare Access or
+ * the owner passcode) may use it. Keys are read per request so they also reach the Pages site.
+ */
+async function credentials() {
+  const env = await readCloudflareRuntimeEnv();
+  await requireCloudflareViewer(getRequest(), env);
+  const lovableKey = env.LOVABLE_API_KEY;
+  const connectionKey = env.GOOGLE_CALENDAR_API_KEY;
   return { lovableKey, connectionKey, ready: Boolean(lovableKey && connectionKey) };
 }
 
 export const gcalGatewayStatus = createServerFn({ method: "GET" }).handler(async () => {
-  const { ready } = credentials();
-  return { available: ready };
+  // Anyone else is told it is unavailable, and the app uses this device's own Google sign-in.
+  try {
+    const { ready } = await credentials();
+    return { available: ready };
+  } catch {
+    return { available: false };
+  }
 });
 
 type GcalRequestInput = {
@@ -39,7 +53,7 @@ export const gcalGatewayRequest = createServerFn({ method: "POST" })
     > & { body?: unknown };
   })
   .handler(async ({ data }) => {
-    const { lovableKey, connectionKey, ready } = credentials();
+    const { lovableKey, connectionKey, ready } = await credentials();
     if (!ready) {
       return { status: 503, body: "Google Calendar is not connected to this app." };
     }

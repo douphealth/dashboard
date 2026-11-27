@@ -9,6 +9,7 @@ import {
   type RawItem,
 } from "./controlCenter.server";
 import { anthropicComplete, isAnthropicAvailable } from "@/lib/anthropicServer";
+import { paidIntelligenceSettings } from "@/lib/paidIntelligence.server";
 import { canonicalWebUrl } from "@/lib/intelligenceQuality";
 import { rankResearchCoverage } from "@/lib/researchRanking";
 import {
@@ -248,7 +249,7 @@ export const rankStories = createServerFn({ method: "POST" })
     await requireIntelligenceViewer();
     if (!data.stories.length)
       return { ranked: [] as { id: string; score: number; summary: string }[] };
-    if (process.env.MC_ALLOW_PAID_INTELLIGENCE !== "true" || !isAnthropicAvailable())
+    if (!(await paidIntelligenceSettings()).paid || !(await isAnthropicAvailable()))
       return { ranked: [] as { id: string; score: number; summary: string }[] };
 
     const systemPrompt =

@@ -1,6 +1,7 @@
 import { parseFeed, googleNewsUrl, hostOf, type RawItem } from './controlCenter.server';
 import { canonicalWebUrl, isGoogleNewsUrl, isRecentIso, isSameArticle } from './intelligenceQuality';
 import { mapLimited } from './intelligenceRunQuality';
+import { paidIntelligenceSettings } from './paidIntelligence.server';
 
 export interface MentionSearchItem extends RawItem {
   retrievalProviders: string[];
@@ -120,12 +121,12 @@ async function rss(url: string) {
   if (!/<(?:rss|feed)\b/i.test(xml)) throw new Error('Provider returned a non-feed response, not a successful empty search.');
   return parseFeed(xml).slice(0, 30).map(unwrapBing);
 }
-async function organic(query: string): Promise<RawItem[]> {
+async function organic(query: string, credentials: { login: string; password: string }): Promise<RawItem[]> {
   const greek = /[\u0370-\u03ff]/u.test(query);
   const body = await request('https://api.dataforseo.com/v3/serp/google/organic/live/advanced', {
     method: 'POST', headers: {
       'Content-Type': 'application/json',
-      Authorization: `Basic ${btoa(`${process.env.DATAFORSEO_LOGIN}:${process.env.DATAFORSEO_PASSWORD}`)}`,
+      Authorization: `Basic ${btoa(`${credentials.login}:${credentials.password}`)}`,
     },
     body: JSON.stringify([{ keyword: query, location_code: greek ? 2300 : 2840, language_code: greek ? 'el' : 'en', depth: 10 }]),
   });
@@ -180,14 +181,15 @@ export async function searchExternalMentions(query: string, options: { allowPaid
       cache.set(query, shared);
       return reused(shared.value);
     }
-    const paidConfigured = Boolean(process.env.MC_ALLOW_PAID_INTELLIGENCE === "true" && process.env.DATAFORSEO_LOGIN && process.env.DATAFORSEO_PASSWORD);
+    const paidCredentials = (await paidIntelligenceSettings()).dataForSeo;
+    const paidConfigured = Boolean(paidCredentials);
     // The client budget (one paid lookup per rule per day) is clamped here too,
     // so a stale client or a second tab cannot repeat a paid call.
     const usePaid = paidConfigured && options.allowPaid !== false && !(await paidWithinInterval(query));
     const sources = [
       ...(usePaid ? [{
         name: 'DataForSEO web search',
-        run: () => organic(query),
+        run: () => organic(query, paidCredentials!),
       }] : []),
       {
         name: 'Bing web RSS',

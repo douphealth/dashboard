@@ -1,4 +1,5 @@
 import { assertFeedDocument } from "./publicFeedFetch.server";
+import { paidIntelligenceSettings } from "./paidIntelligence.server";
 import { attributedArticle, canonicalWebUrl } from "./intelligenceQuality";
 import { isSearchRedirect, samePublicationWindow, titleKeys } from "./researchStories";
 import {
@@ -101,15 +102,12 @@ function flattenDataForSeoItems(value: unknown, out: Array<Record<string, unknow
   if (Array.isArray(nested)) flattenDataForSeoItems(nested, out);
 }
 
-function dataForSeoCredentials(): { login: string; password: string } | null {
-  if (process.env.MC_ALLOW_PAID_INTELLIGENCE !== "true") return null;
-  const login = process.env.DATAFORSEO_LOGIN?.trim();
-  const password = process.env.DATAFORSEO_PASSWORD?.trim();
-  return login && password ? { login, password } : null;
+async function dataForSeoCredentials(): Promise<{ login: string; password: string } | null> {
+  return (await paidIntelligenceSettings()).dataForSeo;
 }
 
 async function dataForSeoNews(query: string): Promise<RawItem[] | null> {
-  const credentials = dataForSeoCredentials();
+  const credentials = await dataForSeoCredentials();
   if (!credentials) return null;
 
   const auth = btoa(`${credentials.login}:${credentials.password}`);
@@ -288,7 +286,7 @@ export function mergeNewsCoverage(
 }
 
 async function searchNewsCoverageUncached(query: string, days: number): Promise<NewsCoverageResult> {
-  const configuredDataForSeo = Boolean(dataForSeoCredentials());
+  const configuredDataForSeo = Boolean(await dataForSeoCredentials());
   const providers: Array<{
     provider: NewsProvider;
     configured: boolean;
