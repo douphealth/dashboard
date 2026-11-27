@@ -59,7 +59,8 @@ function catalogFingerprint(): string {
 // a lazy import instead of slowing every open. Every other build, including a Lovable publish
 // and the Cloudflare Pages deploy, only warns: a size budget must never block a release.
 // Measured at introduction: 45 files, about 1,126,000 bytes (it was 111 files before icons
-// were grouped into one chunk).
+// were grouped into one chunk); 42 files, about 1,023,000 bytes once the vault gate, data
+// safety panels and app de-duplication left the shell.
 const STARTUP_JS_BUDGET_BYTES = 1_200_000;
 const STARTUP_JS_BUDGET_FILES = 60;
 function startupBudgetPlugin(): Plugin {
