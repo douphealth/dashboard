@@ -54,14 +54,15 @@ export interface JobDeps {
 
 async function defaultDeps(): Promise<JobDeps> {
   const [feeds, collectors, wp, bing, runtime] = await Promise.all([
-    import("@/lib/controlCenter.server"),
+    import("./savedFeed.server"),
     import("@/lib/intelligenceCollectors.server"),
     import("@/lib/wpProbe.server"),
     import("./bing.server"),
     import("@/lib/cloudflareRuntimeEnv.server"),
   ]);
   return {
-    readFeed: feeds.readSourceFeed,
+    // Saved feed URLs only: a refused feed costs one request, not a crawl for a new one.
+    readFeed: feeds.readSavedFeed,
     collectMentions: collectors.collectMentionCoverage,
     collectAudience: collectors.collectAudienceMetrics,
     probeSite: wp.probeSite,
@@ -102,6 +103,7 @@ const staleFor = (intervalMs: number) => intervalMs - 30 * 60_000;
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 300);
 
 const feedsJob: Job<CollectConfig["feeds"][number]> = {
+  // One saved feed URL and at most three redirect hops (readSavedFeed), whether it answers or not.
   name: "feeds", intervalMs: 6 * HOUR_MS, cost: 4,
   id: (s) => s.id,
   async units(ctx) {

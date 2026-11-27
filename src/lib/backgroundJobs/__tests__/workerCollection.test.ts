@@ -260,3 +260,51 @@ describe("the Worker's quarter-hour runs (BG-2)", () => {
     expect(hosts.size).toBe(Math.floor(TICK_BUDGET / 4));
   });
 });
+
+describe("the Worker reads saved feed URLs only, within its subrequest budget (LOOP-R1)", () => {
+  // Sources under a path (/blog/) are the worst case for a discovery crawl: the homepage plus six guessed paths.
+  function failingFeeds(count: number) {
+    return Object.fromEntries(Array.from({ length: count }, (_, i) => rec("feedSources", {
+      id: `f${String(i).padStart(2, "0")}`, name: `Feed ${i}`, url: `https://news${i}.example.com/blog/`, feedUrl: `https://news${i}.example.com/blog/feed/`,
+      topics: ["running shoes"], enabled: true, lastCheckedAt: ago(3 * DAY),
+    })));
+  }
+  function countingFetch(statuses = [403, 404, 500]) {
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      urls.push(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      return new Response("blocked", { status: statuses[urls.length % statuses.length] });
+    });
+    return urls;
+  }
+
+  it.each([["a collection-only run", TICK_BUDGET], ["the email's run", EMAIL_RUN_BUDGET]])(
+    "spends no more fetches than %s allows when saved feeds fail, and records each failure",
+    async (_run, budget) => {
+      const kv = memoryKv();
+      const env = briefingEnv(kv);
+      await kv.put(COLLECT_CONFIG_KEY, await sealJson(buildCollectConfig(failingFeeds(20), NOW), SITE_SECRET));
+      const urls = countingFetch();
+      // The real feed reader (no readFeed override), as on the deployed Worker.
+      const result = await runDueJobs(env, { now: NOW, budget });
+      const feeds = result.ran.find((r) => r.job === "feeds")!;
+      expect(feeds.units).toBe(Math.floor(budget / 4));
+      expect(urls.length).toBeLessThanOrEqual(budget);
+      // One request per source, to its saved feed URL: no homepage read, no guessed paths.
+      expect(urls).toHaveLength(feeds.units);
+      expect(urls.every((url) => /^https:\/\/news\d+\.example\.com\/blog\/feed\/$/.test(url))).toBe(true);
+      const collected = await openJson<NonNullable<CollectedBundle["feeds"]>>(kv.map.get(collectedKey("feeds"))!, SITE_SECRET);
+      expect(Object.values(collected.sources)).toHaveLength(feeds.units);
+      expect(Object.values(collected.sources).every((s) => /^HTTP (403|404|500)\b/.test(s.error ?? ""))).toBe(true);
+    },
+  );
+
+  it("does not crawl publishers for feeds when the email reads them at send time", async () => {
+    const urls = countingFetch([404]);
+    const snap: BriefingSnapshot = { at: ago(3 * DAY), timeZone: "Europe/Athens", records: failingFeeds(8) as never, calendar: {} };
+    await composeFromSnapshot(snap, "Europe/Athens", NOW, null);
+    // The send-time top-up reads at most six saved feeds, one request each.
+    expect(urls).toHaveLength(6);
+    expect(urls.every((url) => /^https:\/\/news\d+\.example\.com\/blog\/feed\/$/.test(url))).toBe(true);
+  });
+});
