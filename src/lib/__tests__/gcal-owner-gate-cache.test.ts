@@ -54,9 +54,10 @@ function deviceSignIn() {
 
 describe("calendar connector status behind the owner gate (MERGE-4)", () => {
   it("is not kept as 'not connected' when it was asked before the passcode was entered", async () => {
-    let { calendar, passcode } = await open();
+    const first = await open();
+    let calendar = first.calendar;
     expect(await calendar.refreshAppCalendarAccount()).toBe(false);
-    passcode.saveOwnerPasscode(OWNER);
+    first.passcode.saveOwnerPasscode(OWNER);
     // Same page: the answer was for no passcode, so it is asked again.
     expect(await calendar.refreshAppCalendarAccount()).toBe(true);
     expect(calendar.isGCalConnected()).toBe(true);
@@ -79,10 +80,11 @@ describe("calendar connector status behind the owner gate (MERGE-4)", () => {
   });
 
   it("stops using the connector once the owner locks this device", async () => {
-    let { calendar, passcode } = await open();
-    passcode.saveOwnerPasscode(OWNER);
+    const first = await open();
+    let calendar = first.calendar;
+    first.passcode.saveOwnerPasscode(OWNER);
     expect(await calendar.refreshAppCalendarAccount()).toBe(true);
-    passcode.saveOwnerPasscode("");
+    first.passcode.saveOwnerPasscode("");
     // Same page: the "connected" answer belonged to the passcode just removed.
     expect(calendar.hasAppCalendarAccount()).toBe(false);
     expect(calendar.isGCalConnected()).toBe(false);
