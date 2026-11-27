@@ -54,8 +54,10 @@ function catalogFingerprint(): string {
 }
 
 // Startup JavaScript budget: everything the browser must download (the client entry, the app
-// shell and their static imports) before any page can render. The build fails when it grows
-// past this, so new heavy imports land behind a lazy import instead of slowing every open.
+// shell and their static imports) before any page can render. The CI quality build (which sets
+// MC_ENFORCE_STARTUP_BUDGET=1) fails when it grows past this, so new heavy imports land behind
+// a lazy import instead of slowing every open. Every other build, including a Lovable publish
+// and the Cloudflare Pages deploy, only warns: a size budget must never block a release.
 // Measured at introduction: 45 files, about 1,126,000 bytes (it was 111 files before icons
 // were grouped into one chunk).
 const STARTUP_JS_BUDGET_BYTES = 1_200_000;
@@ -98,8 +100,11 @@ function startupBudgetPlugin(): Plugin {
       const enforced =
         this.environment.config.mode === "production" &&
         this.environment.config.build.minify !== false;
+      const failOnOverrun = process.env.MC_ENFORCE_STARTUP_BUDGET === "1";
       if (enforced && (bytes > STARTUP_JS_BUDGET_BYTES || startup.size > STARTUP_JS_BUDGET_FILES)) {
-        this.error(`${summary}. Load new heavy modules lazily.`);
+        if (failOnOverrun) this.error(`${summary}. Load new heavy modules lazily.`);
+        this.warn(`${summary}. Over budget: load new heavy modules lazily.`);
+        return;
       }
       this.info(summary);
     },

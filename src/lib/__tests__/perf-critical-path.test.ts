@@ -27,4 +27,31 @@ describe("startup critical path (PERF-5)", () => {
     expect(config).toMatch(/startupBudgetPlugin\(\)/);
     expect(config).toMatch(/STARTUP_JS_BUDGET_FILES = \d+/);
   });
+
+  it("fails only the CI quality build on a budget overrun, never a Lovable publish or Pages deploy", () => {
+    const plugin = config.slice(config.indexOf("function startupBudgetPlugin"));
+    const body = plugin.slice(0, plugin.indexOf("\n}\n"));
+    // An overrun fails the build only when CI asks for it; every other build warns.
+    expect(body).toMatch(/process\.env\.MC_ENFORCE_STARTUP_BUDGET === "1"/);
+    expect(body).toMatch(/this\.warn\(/);
+    const failure = body.indexOf("this.error(");
+    expect(failure).toBeGreaterThan(-1);
+    const guard = body.lastIndexOf("if (", failure);
+    expect(body.slice(guard, failure)).toMatch(/failOnOverrun/);
+    expect(body).toMatch(/const failOnOverrun = process\.env\.MC_ENFORCE_STARTUP_BUDGET === "1"/);
+    // The application quality workflow holds pull requests and main to the budget.
+    const quality = readFileSync(
+      resolve(root, ".github/workflows/application-quality.yml"),
+      "utf8",
+    );
+    expect(quality).toMatch(
+      /- run: bun run build:cloudflare\n\s+env:\n\s+MC_ENFORCE_STARTUP_BUDGET: "1"/,
+    );
+    // The Pages-equivalent build check stays exactly like the deploy build.
+    const pages = readFileSync(
+      resolve(root, ".github/workflows/cloudflare-build-check.yml"),
+      "utf8",
+    );
+    expect(pages).not.toMatch(/MC_ENFORCE_STARTUP_BUDGET/);
+  });
 });
