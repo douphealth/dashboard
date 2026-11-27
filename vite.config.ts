@@ -15,6 +15,10 @@ async function nitroPlugin() {
     preset: process.env.NITRO_PRESET || "cloudflare-pages",
     // Cloudflare reads bindings from the generated wrangler.json, so they live here (in the repo), not in the dashboard.
     cloudflare: {
+      // Hashed JS/CSS must never wake the Pages Function. Nitro lists static files one by one
+      // and truncates at 100 rules, which left the entry script and every stylesheet on the
+      // Function; one wildcard keeps them all static. scripts/check-cloudflare-routes.mjs guards it.
+      pages: { routes: { exclude: ["/assets/*"] } },
       wrangler: {
         // Morning email: settings + encrypted data snapshot, shared with workers/morning-briefing-cron.
         kv_namespaces: [{ binding: "MC_BRIEFING_KV", id: "b1ab1f285e494e43a7fcad1ec1b616a5" }],

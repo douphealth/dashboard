@@ -37,6 +37,7 @@ jobs:
       - run: bun run lint
       - run: bun run test
       - run: bun run build:cloudflare
+      - run: node scripts/check-cloudflare-routes.mjs dist/_routes.json
       - name: Install real browsers
         run: bunx playwright install --with-deps chromium webkit
       - name: Run isolated application, backup, editor and library checks
