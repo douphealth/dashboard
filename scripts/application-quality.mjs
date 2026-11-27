@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { chromium } from 'playwright';
+import { annotateFailure } from './quality-vault.mjs';
 
 const base = process.env.QUALITY_BASE_URL || 'http://127.0.0.1:4173';
 assert(['localhost', '127.0.0.1'].includes(new URL(base).hostname), 'Local isolated server required');
@@ -22,6 +23,7 @@ async function check(name, test) {
     results.push({ name, status: 'pass', detail });
   } catch (error) {
     results.push({ name, status: 'fail', error: String(error.message || error) });
+    annotateFailure(name, error);
   }
   console.log('QUALITY_RESULT', JSON.stringify(results.at(-1)));
 }
@@ -117,10 +119,11 @@ try {
   await check('Mobile workspace directory scrolls and navigates to Settings', async () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole('navigation', { name: 'Mobile navigation' })
-      .getByRole('button', { name: 'Open all workspaces', exact: true }).click();
-    const sheet = page.getByRole('dialog', { name: 'Everything, in one place.', exact: true });
-    // The separate pin control is named "Pin Settings" / "Unpin Settings".
-    const settings = sheet.getByRole('button', { name: /^Settings/ });
+      .getByRole('button', { name: 'Open all sections', exact: true }).click();
+    const sheet = page.getByRole('dialog', { name: 'Menu', exact: true });
+    // Only the category list: "Recently opened" chips and favourites are separate shortcuts,
+    // and the pin control is named "Pin Settings" / "Unpin Settings".
+    const settings = sheet.locator('section[aria-label$=" workspaces"]').getByRole('button', { name: /^Settings/ });
     assert.equal(await settings.count(), 1, 'Exactly one Settings navigation action is required');
     await settings.scrollIntoViewIfNeeded();
     assert(await settings.isVisible());
@@ -141,6 +144,7 @@ try {
   });
 } catch (error) {
   results.push({ name: 'Browser harness', status: 'fail', error: String(error.stack || error) });
+  annotateFailure('Browser harness', error);
 } finally {
   writeFileSync('quality-artifacts/results.json', JSON.stringify({ testedAt: new Date().toISOString(), scope: 'Isolated Chromium; synthetic local records. No real provider or multi-device validation.', results }, null, 2));
   console.log('QUALITY_SUMMARY', JSON.stringify({ passed: results.filter(item => item.status === 'pass').length, failed: results.filter(item => item.status === 'fail').length }));

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { chromium } from 'playwright';
+import { annotateFailure } from './quality-vault.mjs';
 const base = process.env.QUALITY_BASE_URL || 'http://127.0.0.1:4173';
 if (!['127.0.0.1', 'localhost'].includes(new URL(base).hostname)) throw new Error('Backup tests must only use an isolated local server.');
 mkdirSync('quality-artifacts', { recursive:true });
@@ -14,7 +15,7 @@ try {
   await page.locator('#main-content').waitFor({ timeout:60000 });
   const run = async (name, fn) => {
     try { const data = await page.evaluate(fn); assert.equal(data.ok, true, JSON.stringify(data)); results.push({ name, status:'pass' }); }
-    catch (error) { results.push({ name, status:'fail', error:error.message }); }
+    catch (error) { results.push({ name, status:'fail', error:error.message }); annotateFailure(name, error); }
     console.log(JSON.stringify(results.at(-1)));
   };
   await run('Full localStorage does not prevent a verified IndexedDB backup', async () => {
