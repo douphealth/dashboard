@@ -1,0 +1,141 @@
+/**
+ * Merge what the email Worker collected while the app was closed into this device's data, with
+ * the same rules and stable ids as the app's own collectors (see controlCenter.ts):
+ * - stories and mentions go through persistCollectedItems, so they get stream-v2 ids, respect
+ *   retention tombstones (an archived or pruned item never comes back) and dedupe across devices;
+ * - audience readings keep their per-day ids, so a Worker copy and a device copy converge;
+ * - check times are stamped with the Worker's run time, never "now", so the app skips work the
+ *   Worker already did and repeats work it did not.
+ * Browser only (Dexie).
+ */
+import { db, type AudienceReading } from "@/lib/db";
+import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
+import { audienceReadingId, localScore, persistCollectedItems, pruneIntelligenceHistory } from "@/lib/controlCenter";
+import { groupFeedSources } from "@/lib/intelligencePresentation";
+import { isTrustedAudienceReading } from "@/lib/intelligenceQuality";
+import { bareHost, isMutedCoverage, isOwnedDomainCoverage, mentionEvidenceType } from "@/lib/intelligenceRunQuality";
+import { buildNicheProfiles, compileTopics, mentionIdentityRelevance } from "@/lib/intelligenceScore";
+import { feedSourceEvidence } from "@/lib/trendSources";
+import { beyondIndustryRetention } from "@/lib/trendRetention";
+import { groupWatchTerms } from "@/lib/watchTermIdentity";
+import type { CollectedBundle } from "./results";
+
+import { sameProfileUrl } from "./briefingMerge";
+
+const at = (iso?: string) => { const t = Date.parse(iso || ""); return Number.isFinite(t) ? t : 0; };
+
+type Incoming = Parameters<typeof persistCollectedItems>[1][number];
+
+async function applyFeeds(bundle: CollectedBundle) {
+  const feeds = bundle.feeds;
+  if (!feeds) return 0;
+  const rows = await db.feedSources.toArray();
+  // Only sources still enabled here: a source removed or paused since adds nothing.
+  const sources = new Map(groupFeedSources(rows).filter((s) => s.enabled).map((s) => [s.id, s]));
+  const topics = compileTopics([...sources.values()].flatMap((s) => s.topics ?? []));
+  const profiles = buildNicheProfiles(await db.websites.toArray());
+  const payload: Incoming[] = [];
+  for (const item of feeds.items) {
+    const src = sources.get(item.sourceId);
+    if (!src || beyondIndustryRetention(item.publishedAt)) continue;
+    const evidence = feedSourceEvidence(src);
+    payload.push({
+      title: item.title, url: item.url, source: item.source || src.name, sourceUrl: item.sourceUrl, sourceId: src.id, summary: item.summary,
+      publishedAt: item.publishedAt, dateBasis: "published",
+      score: localScore({ title: item.title, summary: item.summary, publishedAt: item.publishedAt, dateBasis: "published" }, topics, Date.now(), profiles),
+      verification: evidence.verification, confidence: evidence.confidence, evidenceType: evidence.evidenceType,
+      discoveredAt: item.firstSeenAt,
+    });
+  }
+  const added = await persistCollectedItems("industry", payload);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  for (const [id, check] of Object.entries(feeds.sources)) {
+    for (const memberId of sources.get(id)?.memberIds ?? []) {
+      const row = byId.get(memberId);
+      if (!row || at(row.lastCheckedAt) >= at(check.checkedAt)) continue;
+      await db.feedSources.update(memberId, { lastCheckedAt: check.checkedAt, feedUrl: check.feedUrl ?? row.feedUrl, lastError: check.error ?? undefined });
+      markCloudRecordDirty("feedSources", memberId);
+    }
+  }
+  return added;
+}
+
+async function applyMentions(bundle: CollectedBundle) {
+  const mentions = bundle.mentions;
+  if (!mentions) return 0;
+  const rows = await db.watchTerms.toArray();
+  const watches = new Map(groupWatchTerms(rows).filter((w) => w.enabled).map((w) => [w.id, w]));
+  const ownedHosts = [...new Set((await db.websites.toArray()).map((site) => bareHost(site.url || "")).filter(Boolean))];
+  const payload: Incoming[] = [];
+  for (const item of mentions.items) {
+    const watch = watches.get(item.termId);
+    // Today's rules decide: a rule paused or a publisher muted since the Worker ran adds nothing.
+    if (!watch || isOwnedDomainCoverage(watch, item, ownedHosts) || isMutedCoverage(item, watch.mutedHosts)) continue;
+    const publishedAt = item.publishedAt || item.fetchedAt;
+    const dateBasis = item.publishedAt ? "published" as const : "discovered" as const;
+    payload.push({
+      title: item.title, url: item.url, alternateUrls: item.alternateUrls, source: item.source || "Publisher unavailable", sourceUrl: item.sourceUrl,
+      summary: item.summary, sourceId: watch.id, matchedTerm: watch.term, publishedAt, dateBasis,
+      score: localScore({ title: item.title, summary: item.summary, publishedAt, dateBasis }, [], Date.now(), [], mentionIdentityRelevance(item)),
+      verification: item.verification, verificationReason: item.verificationReason, confidence: item.confidence,
+      matchedAnchors: item.matchedAnchors, corroborationCount: item.corroborationCount,
+      evidenceType: mentionEvidenceType(item.retrievalProviders),
+      discoveredAt: item.firstSeenAt,
+    } as Incoming);
+  }
+  const added = await persistCollectedItems("mention", payload);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  for (const [id, check] of Object.entries(mentions.terms)) {
+    for (const memberId of watches.get(id)?.memberIds ?? []) {
+      const row = byId.get(memberId);
+      if (!row || at(row.lastCheckedAt) >= at(check.checkedAt)) continue;
+      await db.watchTerms.update(memberId, {
+        lastCheckedAt: check.checkedAt, lastSuccessAt: check.checked ? check.checkedAt : row.lastSuccessAt, lastError: check.error || undefined,
+        ...(check.paidUsed ? { lastPaidAt: check.checkedAt } : {}),
+      });
+      markCloudRecordDirty("watchTerms", memberId);
+    }
+  }
+  return added;
+}
+
+async function applyAudience(bundle: CollectedBundle) {
+  const audience = bundle.audience;
+  if (!audience) return 0;
+  const accounts = new Map((await db.audienceAccounts.toArray()).map((a) => [a.id, a]));
+  let stored = 0;
+  for (const reading of audience.readings) {
+    const account = accounts.get(reading.accountId);
+    // A reading taken from a URL the profile no longer has is another account's number.
+    if (!account || !isTrustedAudienceReading(reading) || !sameProfileUrl(reading.sourceUrl, account.url)) continue;
+    const id = await audienceReadingId(reading);
+    const existing = await db.audienceReadings.get(id);
+    if (existing && at(existing.capturedAt) >= at(reading.capturedAt)) continue;
+    await db.audienceReadings.put({ ...reading, id } as AudienceReading);
+    markCloudRecordDirty("audienceReadings", id);
+    stored++;
+  }
+  for (const [id, check] of Object.entries(audience.accounts)) {
+    const account = accounts.get(id);
+    if (!account || at(account.lastCheckedAt) >= at(check.checkedAt)) continue;
+    await db.audienceAccounts.update(id, {
+      lastCheckedAt: check.checkedAt,
+      lastStatus: check.trusted ? "ok" : check.status === "ok" ? "unavailable" : (check.status as "unavailable" | "limited"),
+      lastEvidence: check.evidence, lastAction: check.action,
+      lastError: check.trusted ? undefined : check.errorCode || "metric-unavailable",
+      lastSuccessAt: check.trusted ? check.checkedAt : account.lastSuccessAt,
+    });
+    markCloudRecordDirty("audienceAccounts", id);
+  }
+  return stored;
+}
+
+export async function applyCollectedResults(bundle: CollectedBundle) {
+  const stories = await applyFeeds(bundle);
+  const mentions = await applyMentions(bundle);
+  const readings = await applyAudience(bundle);
+  if (stories || mentions) await pruneIntelligenceHistory().catch(() => undefined);
+  queueCloudPush();
+  return { stories, mentions, readings };
+}
+

@@ -12,7 +12,8 @@ compatibility_flags = ["nodejs_compat"]
 binding = "MC_BRIEFING_KV"
 id = "b1ab1f285e494e43a7fcad1ec1b616a5"
 
-# Minute 2 of every hour; the code sends only once the owner's send hour arrives.
+# Every quarter hour (one trigger). Minute 2 is the email run: it sends only once the
+# owner's send hour arrives. Every run then collects a little (src/lib/backgroundJobs).
 # Secret (same value as on the Pages project): npx wrangler secret put DIGEST_CRON_SECRET
 [triggers]
-crons = ["2 * * * *"]
+crons = ["2,17,32,47 * * * *"]

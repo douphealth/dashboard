@@ -1,18 +1,62 @@
 // Shell-level background collection: Trends, Mentions and Audience refresh
 // when their saved data is stale, whichever page is open, so Home and the
-// morning email do not depend on visiting each page.
+// morning email do not depend on visiting each page. What the email Worker
+// collected while the app was closed is merged first, so only what it did not
+// cover is fetched again here.
 import { useEffect } from "react";
 import { db } from "@/lib/db";
 import { BACKGROUND_STALE_MS, staleAudienceIds, staleCollectors } from "@/lib/backgroundCollection";
 
 /** Let the first screen settle before any network work starts. */
 const START_DELAY_MS = 15_000;
+const PULL_KEY = "mc-worker-collected-at";
+const PULL_EVERY_MS = 30 * 60_000;
 let lastCheckAt = 0;
 let checking = false;
+let lastPullAt = 0;
+let pulling: Promise<void> | null = null;
+
+/**
+ * Worker rows merge only onto current data: after this device's first cloud pull in this
+ * session (so tombstones and archive states from other devices are here), or on a device
+ * that has never been connected to cloud sync.
+ */
+export function readyForWorkerMerge(status: string, needsReconnect: boolean) {
+  return status === "synced" || (status === "signed-out" && !needsReconnect);
+}
+
+/**
+ * Cloud sync, once loaded (it is part of the shell, so this resolves at once in the app).
+ * Until then the merge waits; the app's own collection is never held up by it.
+ */
+let cloud: typeof import("@/lib/cloudSync") | null = null;
+export function prepareWorkerMerge() {
+  return import("@/lib/cloudSync").then((module) => { cloud = module; return module; });
+}
+
+/** Pull and merge the Worker's results, at most every 30 minutes. Never throws. */
+export function pullWorkerResults(now = Date.now()): Promise<void> {
+  if (pulling) return pulling;
+  if (now - lastPullAt < PULL_EVERY_MS || !cloud || !readyForWorkerMerge(cloud.getCloudStatus(), cloud.cloudNeedsReconnect())) return Promise.resolve();
+  lastPullAt = now;
+  pulling = (async () => {
+    let since: string | undefined;
+    try { since = localStorage.getItem(PULL_KEY) || undefined; } catch { /* storage unavailable: pull everything */ }
+    // Owner-gated: a locked device or a local preview is refused, and nothing changes.
+    const { pullCollected } = await import("@/lib/collectedResults.functions");
+    const result = await pullCollected({ data: { since } });
+    if (!result.available) return;
+    const { applyCollectedResults } = await import("@/lib/backgroundJobs/applyCollected");
+    await applyCollectedResults(result.bundle);
+    try { localStorage.setItem(PULL_KEY, result.at); } catch { /* next pull repeats; merging is idempotent */ }
+  })().catch(() => undefined).finally(() => { pulling = null; });
+  return pulling;
+}
 
 async function collectIfStale() {
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
   lastCheckAt = Date.now();
+  await pullWorkerResults();
   const [feedSources, watchTerms, audienceAccounts] = await Promise.all([
     db.feedSources.toArray(),
     db.watchTerms.toArray(),
@@ -64,9 +108,25 @@ export function useBackgroundIntelligence() {
       if (document.visibilityState === "visible") run();
     };
     document.addEventListener("visibilitychange", onVisibility);
+    // A device that reconnects to cloud sync later still gets the Worker's results.
+    let disposed = false;
+    let offCloud = () => {};
+    const mountedAt = Date.now();
+    void prepareWorkerMerge()
+      .then(({ onCloudStatus }) => {
+        if (disposed) return;
+        offCloud = onCloudStatus((status) => {
+          // The first pull waits for the first screen to settle, like the collectors.
+          if (status !== "synced" || document.visibilityState !== "visible" || Date.now() - mountedAt < START_DELAY_MS) return;
+          void pullWorkerResults();
+        });
+      })
+      .catch(() => undefined);
     return () => {
+      disposed = true;
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
+      offCloud();
     };
   }, []);
 }

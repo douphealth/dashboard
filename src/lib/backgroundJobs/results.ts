@@ -1,0 +1,104 @@
+/**
+ * Shapes of what the email Worker collects while the app is closed, and the KV keys they live
+ * under (the MC_BRIEFING_KV namespace shared with the Pages site). Pure: no I/O, Worker-safe.
+ *
+ * Every collected payload is sealed with the scheduler secret (DIGEST_CRON_SECRET), like the
+ * data snapshot. The job state is plain JSON and holds no data, only times, cursors and errors.
+ */
+import type { AudienceReading, WatchTerm } from "@/lib/db";
+
+export const COLLECT_CONFIG_KEY = "collect-config:v1";
+export const JOBS_STATE_KEY = "jobs-state:v1";
+export const PAID_LEDGER_KEY = "paid-ledger:v1";
+
+export const JOB_NAMES = ["feeds", "mentions", "audience"] as const;
+export type JobName = (typeof JOB_NAMES)[number];
+export const collectedKey = (job: JobName) => `collected:${job}:v1`;
+
+/**
+ * What the Worker may collect, written (sealed) by the site whenever the owner's browser
+ * refreshes the email snapshot. Only names, URLs and rule settings: never credentials or notes.
+ */
+export interface CollectConfig {
+  version: 1;
+  at: string;
+  /** Enabled trend sources with a verified feed URL (the Worker never crawls for feeds). */
+  feeds: { id: string; name: string; url: string; feedUrl: string; topics: string[]; memberIds: string[]; lastCheckedAt?: string }[];
+  /** Enabled watch rules, grouped as on the Mentions page. */
+  watches: {
+    id: string; term: string; type: WatchTerm["type"]; anchors: string[]; negatives: string[]; aliases: string[]; mutedHosts: string[];
+    memberIds: string[]; lastCheckedAt?: string; lastPaidAt?: string;
+  }[];
+  /** Tracked social profiles. */
+  audience: { id: string; platform: string; url: string; lastCheckedAt?: string }[];
+  /** Active portfolio websites, for the unattended site health check. */
+  sites: { id: string; name: string; url: string }[];
+  /** Every portfolio host: their pages are never external mentions, and Bing is read only for them. */
+  ownedHosts: string[];
+}
+
+export interface JobState {
+  /** Units (sources, rules, profiles, sites) already done in the current pass. */
+  done?: string[];
+  passStartedAt?: string;
+  lastRunAt?: string;
+  lastCompletedAt?: string;
+  lastError?: string | null;
+}
+export type JobsState = { version: 1; jobs: Partial<Record<JobName, JobState>> };
+
+export interface CollectedFeedItem {
+  sourceId: string;
+  title: string;
+  url: string;
+  source?: string;
+  sourceUrl?: string;
+  summary?: string;
+  publishedAt: string;
+  firstSeenAt: string;
+}
+export interface CollectedFeeds {
+  at: string;
+  sources: Record<string, { checkedAt: string; feedUrl: string | null; error: string | null; memberIds: string[] }>;
+  items: CollectedFeedItem[];
+}
+
+export interface CollectedMentionItem {
+  termId: string;
+  term: string;
+  title: string;
+  url: string;
+  alternateUrls?: string[];
+  source?: string;
+  sourceUrl?: string;
+  summary?: string;
+  publishedAt?: string;
+  firstSeenAt: string;
+  fetchedAt: string;
+  verification: "exact-domain" | "exact-handle" | "anchored-name" | "exact-brand" | "search-only";
+  verificationReason: string;
+  confidence: "high" | "medium" | "low";
+  matchedAnchors: string[];
+  retrievalProviders: string[];
+  corroborationCount: number;
+}
+export interface CollectedMentions {
+  at: string;
+  terms: Record<string, { checkedAt: string; checked: boolean; error: string | null; paidUsed: boolean; memberIds: string[]; term: string }>;
+  items: CollectedMentionItem[];
+}
+
+/** A reading as the collector returns it, with the profile URL it was read from. */
+export type CollectedReading = Omit<AudienceReading, "id"> & { sourceUrl: string; action?: string; errorCode?: string };
+export interface CollectedAudience {
+  at: string;
+  accounts: Record<string, { checkedAt: string; trusted: boolean; status: string; evidence?: string; action?: string; errorCode?: string }>;
+  /** Identity-verified readings only: the latest per profile identity and UTC day, 14 days kept. */
+  readings: CollectedReading[];
+}
+
+export interface CollectedBundle {
+  feeds?: CollectedFeeds | null;
+  mentions?: CollectedMentions | null;
+  audience?: CollectedAudience | null;
+}

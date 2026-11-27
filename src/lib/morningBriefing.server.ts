@@ -19,6 +19,9 @@ import {
 import { trendTopUpCandidates } from "@/lib/briefingTrendsTopUp.server";
 import { MorningBriefingEmail } from "@/lib/email-templates/morning-briefing";
 import { cloudflareSmtpConnect, normalizeAppPassword, smtpSend, SmtpError, type SmtpConnect } from "@/lib/morningBriefing/smtp";
+import { buildCollectConfig } from "@/lib/backgroundJobs/config";
+import { collectedNews, mergeCollectedIntoSource } from "@/lib/backgroundJobs/briefingMerge";
+import { COLLECT_CONFIG_KEY, JOB_NAMES, collectedKey, type CollectedBundle } from "@/lib/backgroundJobs/results";
 
 export const BRIEFING_SCOPES = [
   "openid",
@@ -531,12 +534,13 @@ export interface Schedule { enabled: boolean; sendHour: number; timeZone: string
 interface MailConfig { email: string; appPassword: string; savedAt: string }
 export interface BriefingSnapshot { at: string; timeZone: string; records: RemoteRecords; calendar: Record<string, BriefingCalendarEvent[]> }
 
-async function sealJson(value: unknown, secret: string) {
+/** Seal any value with the scheduler secret (AES-GCM), as the snapshot and collected results are. */
+export async function sealJson(value: unknown, secret: string) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const data = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await vaultKey(secret), enc.encode(JSON.stringify(value))));
   return `v1.${b64(iv)}.${b64(data)}`;
 }
-async function openJson<T>(sealed: string, secret: string): Promise<T> {
+export async function openJson<T>(sealed: string, secret: string): Promise<T> {
   const [, iv, data] = sealed.split(".");
   const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(iv || "") }, await vaultKey(secret), unb64(data || ""));
   return JSON.parse(dec.decode(plain)) as T;
@@ -608,6 +612,8 @@ export async function storeSnapshot(env: BriefingEnv, accessToken: string, timeZ
   days.forEach((events, d) => { if (events) calendar[addDaysISO(zonedParts(now, tz).date, d)] = events as BriefingCalendarEvent[]; });
   const snap: BriefingSnapshot = { at: now.toISOString(), timeZone: tz, records: records as RemoteRecords, calendar };
   await kv.put(SNAPSHOT_KEY, await sealJson(snap, env.cronSecret));
+  // What the Worker may collect while the app is closed (names, URLs and rule settings only).
+  await kv.put(COLLECT_CONFIG_KEY, await sealJson(buildCollectConfig(records as RemoteRecords, now), env.cronSecret));
   return { ok: true, recordCount: Object.keys(records as RemoteRecords).length, calendarDays: Object.keys(calendar).length };
 }
 async function loadSnapshot(env: BriefingEnv): Promise<BriefingSnapshot | null> {
@@ -616,11 +622,23 @@ async function loadSnapshot(env: BriefingEnv): Promise<BriefingSnapshot | null> 
   return openSealed<BriefingSnapshot>(raw, env.cronSecret);
 }
 
-export async function composeFromSnapshot(snap: BriefingSnapshot | null, timeZone: string, now = new Date()) {
+/** What the Worker collected while the app was closed; a payload that cannot be opened is skipped. */
+export async function loadCollected(env: BriefingEnv): Promise<CollectedBundle> {
+  const bundle: CollectedBundle = {};
+  if (!env.kv || env.cronSecret.length < 16) return bundle;
+  for (const job of JOB_NAMES) {
+    const raw = await env.kv.get(collectedKey(job));
+    (bundle as Record<string, unknown>)[job] = raw ? await openJson(raw, env.cronSecret).catch(() => null) : null;
+  }
+  return bundle;
+}
+
+export async function composeFromSnapshot(snap: BriefingSnapshot | null, timeZone: string, now = new Date(), collected: CollectedBundle | null = null) {
   const today = zonedParts(now, timeZone).date;
   const cal = snap?.calendar || {};
-  const source = sourceFromBackupRecords(snap?.records || {});
-  const extraNews = await trendTopUpCandidates(source.feedSources ?? [], { now }).catch(() => []);
+  const source = mergeCollectedIntoSource(sourceFromBackupRecords(snap?.records || {}), collected);
+  // Stories the Worker read in the last 12 hours stand in for reading feeds now.
+  const extraNews = collectedNews(collected, now) ?? await trendTopUpCandidates(source.feedSources ?? [], { now }).catch(() => []);
   const briefing = buildMorningBriefing(source, {
     now, timeZone, extraNews,
     calendar: cal[today] ?? null,
@@ -701,7 +719,8 @@ export async function deliverViaAppPassword(env: BriefingEnv, opts: { force?: bo
   await saveState(env, base);
   try {
     const snap = await loadSnapshot(env);
-    const composed = await composeFromSnapshot(snap, sched.timeZone, now);
+    const collected = await loadCollected(env).catch(() => null);
+    const composed = await composeFromSnapshot(snap, sched.timeZone, now, collected);
     const boundary = `mc_${crypto.randomUUID().replace(/-/g, "")}`;
     const data = buildMime(mail.email, BRIEFING_RECIPIENT, composed.subject, composed.text, composed.html, boundary);
     await smtpSend(opts.connect || (await cloudflareSmtpConnect()), { user: mail.email, pass: mail.appPassword, from: mail.email, to: [BRIEFING_RECIPIENT], data });
