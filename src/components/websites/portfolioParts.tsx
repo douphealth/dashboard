@@ -2,6 +2,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Copy, Eye, EyeOff, KeyRound } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { decryptOrNull, vaultProtectionConfigured, vaultSessionActive } from "@/lib/encryption";
+import { isCiphertext } from "@/lib/recordSecrets";
 import type { Tone } from "@/components/websites/portfolioConfig";
 
 export function Chip({
@@ -160,10 +162,90 @@ export function SecretRow({
   );
 }
 
+/**
+ * A stored website password: kept encrypted until the owner reveals or copies it, then
+ * opened with the private vault key. Values saved before encryption still display as typed.
+ */
+export function EncryptedSecretRow({
+  label,
+  value,
+  onCopy,
+}: {
+  label: string;
+  value: string;
+  onCopy: (plaintext: string) => void;
+}) {
+  const [revealed, setRevealed] = useState<string | null>(null);
+  const [problem, setProblem] = useState("");
+
+  useEffect(() => {
+    if (revealed === null) return;
+    const timer = window.setTimeout(() => setRevealed(null), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [revealed]);
+
+  const open = async (): Promise<string | null> => {
+    setProblem("");
+    const plain = await openWebsiteSecret(value);
+    if (plain === null) {
+      setProblem(
+        vaultSessionActive()
+          ? "Can't open on this device"
+          : vaultProtectionConfigured()
+            ? "Unlock your private vault (Credentials) to open"
+            : "Set up your private vault in Credentials to open",
+      );
+    }
+    return plain;
+  };
+
+  return (
+    <div className="pf-secret">
+      <b>{label}</b>
+      <span className="pf-secret-value" role={problem ? "status" : undefined}>
+        {problem || (revealed ?? "••••••••••")}
+      </span>
+      <span className="flex shrink-0 items-center gap-0.5">
+        <button
+          type="button"
+          className="pf-icon-btn"
+          onClick={async () => {
+            if (revealed !== null) { setRevealed(null); return; }
+            const plain = await open();
+            if (plain !== null) setRevealed(plain);
+          }}
+          aria-label={revealed !== null ? `Hide ${label}` : `Reveal ${label} for 10 seconds`}
+          title={revealed !== null ? "Hide" : "Reveal for 10 seconds"}
+        >
+          {revealed !== null ? <EyeOff size={12} aria-hidden /> : <Eye size={12} aria-hidden />}
+        </button>
+        <button
+          type="button"
+          className="pf-icon-btn"
+          onClick={async () => {
+            const plain = await open();
+            if (plain !== null) onCopy(plain);
+          }}
+          aria-label={`Copy ${label}`}
+          title={`Copy ${label.toLowerCase()}`}
+        >
+          <Copy size={12} aria-hidden />
+        </button>
+      </span>
+    </div>
+  );
+}
+
+/** Plaintext of a stored website password, or null when this device cannot open it. */
+async function openWebsiteSecret(value: string): Promise<string | null> {
+  if (!isCiphertext(value)) return value;
+  return decryptOrNull(value);
+}
+
 export function AccessHint() {
   return (
     <span className="pf-note inline-flex items-center gap-1">
-      <KeyRound size={11} aria-hidden /> Stored in this browser only
+      <KeyRound size={11} aria-hidden /> Passwords are kept in your private vault
     </span>
   );
 }

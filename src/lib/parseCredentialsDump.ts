@@ -290,9 +290,10 @@ export function parseCredentialsDump(text: string): SplitCategory[] | null {
     const wpEmail2 = emails[1] || "";
 
     const notesLines: string[] = [];
+    // The secondary password goes only into its encrypted vault entry below, never into notes.
     if (wpUsername2 || wpPassword2 || wpEmail2) {
       notesLines.push(
-        `Secondary WP user: ${wpUsername2} / ${wpPassword2}${wpEmail2 ? " (" + wpEmail2 + ")" : ""}`,
+        `Secondary WP user: ${wpUsername2}${wpEmail2 ? " (" + wpEmail2 + ")" : ""}${wpPassword2 ? " · password in Credentials" : ""}`,
       );
     }
     if (site.virusdie.length) notesLines.push("Virusdie protected");

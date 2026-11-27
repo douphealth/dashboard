@@ -42,7 +42,9 @@ describe("production truth gate", () => {
     expect(cloudflare).toContain("cloudflareAccountTokens(");
     expect(tokenConfig).toContain("CLOUDFLARE_ACCOUNT_TOKENS_JSON");
     expect(cloudflare).toContain("not_connected");
-    expect(src).toMatch(/process\.env\[(['"])VERCEL_API_TOKEN\1\]/);
+    // Read per request through the runtime reader so the live Pages site sees it (OPS-7).
+    expect(src).toMatch(/const token = env\.VERCEL_API_TOKEN;/);
+    expect(src).toMatch(/if \(!token\) \{\s*return \{\s*truthState: "not_connected"/);
     expect(src).toMatch(/truthState: ['"]not_connected['"]/);
   });
 

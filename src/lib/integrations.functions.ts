@@ -64,8 +64,9 @@ export interface VercelProjectRow {
 }
 
 export const getVercelProjects = createServerFn({ method: "GET" }).handler(async () => {
-  await requireCloudflareViewer(getRequest(), await readCloudflareRuntimeEnv());
-  const token = process.env["VERCEL_API_TOKEN"];
+  const env = await readCloudflareRuntimeEnv();
+  await requireCloudflareViewer(getRequest(), env);
+  const token = env.VERCEL_API_TOKEN;
   const fetchedAt = nowIso();
   if (!token) {
     return {

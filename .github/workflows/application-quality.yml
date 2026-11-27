@@ -1,4 +1,7 @@
 name: Application quality
+# Real-browser checks only. Typecheck, lint, unit tests and the build already run in
+# ci.yml and cloudflare-build-check.yml, and the browser checks use the dev server,
+# so repeating them here only delayed (and, when they failed, skipped) these checks.
 on:
   pull_request:
   push:
@@ -17,10 +20,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check browser runner syntax
         run: |
-          node --check scripts/application-quality.mjs
-          node --check scripts/version-quality.mjs
-          node --check scripts/browser-reliability.mjs
-          node --check scripts/library-quality.mjs
+          for script in application-quality version-quality browser-reliability library-quality intake-quality premium-quality quality-vault; do
+            node --check "scripts/$script.mjs"
+          done
       - name: Capture source and tested commit
         run: |
           mkdir -p quality-artifacts
@@ -33,34 +35,49 @@ jobs:
           retention-days: 3
       - uses: oven-sh/setup-bun@v2
       - run: bun install
-      - run: bun run typecheck
-      - run: bun run lint
-      - run: bun run test
-      - run: bun run build:cloudflare
       - name: Install real browsers
         run: bunx playwright install --with-deps chromium webkit
-      - name: Run isolated application, backup, editor and library checks
+      - name: Start the isolated dev server
+        id: server
         shell: bash
         run: |
-          bun run dev --host 127.0.0.1 --port 4173 > quality-artifacts/dev-server.log 2>&1 &
-          SERVER_PID=$!
-          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
-          READY=0
+          nohup bun run dev --host 127.0.0.1 --port 4173 > quality-artifacts/dev-server.log 2>&1 &
           for n in $(seq 1 90); do
-            if curl -fsS http://127.0.0.1:4173/ > /dev/null; then READY=1; break; fi
+            if curl -fsS http://127.0.0.1:4173/ > /dev/null; then exit 0; fi
             sleep 2
           done
-          test "$READY" = 1
-          set +e
-          node scripts/application-quality.mjs
-          APP_RESULT=$?
-          node scripts/version-quality.mjs
-          BACKUP_RESULT=$?
-          node scripts/browser-reliability.mjs
-          EDITOR_RESULT=$?
-          node scripts/library-quality.mjs
-          LIBRARY_RESULT=$?
-          exit $((APP_RESULT || BACKUP_RESULT || EDITOR_RESULT || LIBRARY_RESULT))
+          echo "::error title=Dev server::The dev server did not answer within 3 minutes"
+          exit 1
+      # Each suite is its own step: one red suite no longer hides whether the others passed.
+      - name: Application checks
+        id: app
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        run: node scripts/application-quality.mjs
+      - name: Backup and restore checks
+        id: backup
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        run: node scripts/version-quality.mjs
+      - name: Editor and sync checks
+        id: editor
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        run: node scripts/browser-reliability.mjs
+      - name: Library, intake and credential checks
+        id: library
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        run: node scripts/library-quality.mjs
+      - name: Summary
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          {
+            echo "### Application quality"
+            echo "| Suite | Result |"
+            echo "| --- | --- |"
+            echo "| Application | ${{ steps.app.outcome }} |"
+            echo "| Backup and restore | ${{ steps.backup.outcome }} |"
+            echo "| Editor and sync | ${{ steps.editor.outcome }} |"
+            echo "| Library, intake and credentials | ${{ steps.library.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

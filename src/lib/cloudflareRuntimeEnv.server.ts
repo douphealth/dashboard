@@ -57,6 +57,13 @@ const KEYS = [
   "LINKEDIN_VERSION",
   // AI gateway fallback key (aiGateway.server.ts).
   "GEMINI_API_KEY",
+  // Optional direct AI API fallback (anthropicServer.ts): key, endpoint and the model to use.
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_SMALL_FAST_MODEL",
+  // Calendar connector key (googleCalendarGateway.functions.ts) and Vercel projects (integrations.functions.ts).
+  "GOOGLE_CALENDAR_API_KEY",
+  "VERCEL_API_TOKEN",
 ] as const;
 type CloudflareRuntimeEnv = Record<string, string | undefined>;
 

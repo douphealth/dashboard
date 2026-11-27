@@ -13,6 +13,9 @@ async function nitroPlugin() {
   const { nitro } = await import("nitro/vite");
   return nitro({
     preset: process.env.NITRO_PRESET || "cloudflare-pages",
+    // Pinned so Workers runtime behaviour (including process.env population, from 2025-04-01)
+    // changes only on purpose, not with the day of the build.
+    compatibilityDate: "2026-11-01",
     // Cloudflare reads bindings from the generated wrangler.json, so they live here (in the repo), not in the dashboard.
     cloudflare: {
       wrangler: {

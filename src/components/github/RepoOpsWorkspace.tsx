@@ -714,20 +714,28 @@ export default function RepoOpsWorkspace({
         )}
       </div>
 
-      {!cfKnown && !cf.loading && (
-        <p className="flex items-start gap-2 rounded-xl border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+      {/* The slot is kept while Cloudflare is checked, so nothing below jumps when it answers. */}
+      {!cfKnown && (
+        <p
+          className="flex items-start gap-2 rounded-xl border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
+          aria-busy={cf.loading || undefined}
+        >
           <CircleAlert size={14} className="mt-px shrink-0" />
-          <span>
-            Cloudflare isn’t connected here, so deployment shows recorded app links only — missing
-            evidence is never reported as “undeployed”.{" "}
-            <button
-              type="button"
-              className="font-semibold text-primary hover:underline"
-              onClick={() => setSection("cloudflare")}
-            >
-              Open Cloudflare setup →
-            </button>
-          </span>
+          {cf.loading ? (
+            <span>Checking Cloudflare connection…</span>
+          ) : (
+            <span>
+              Cloudflare isn’t connected here, so deployment shows recorded app links only — missing
+              evidence is never reported as “undeployed”.{" "}
+              <button
+                type="button"
+                className="font-semibold text-primary hover:underline"
+                onClick={() => setSection("cloudflare")}
+              >
+                Open Cloudflare setup →
+              </button>
+            </span>
+          )}
         </p>
       )}
 

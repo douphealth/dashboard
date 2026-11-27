@@ -156,7 +156,12 @@ export async function unlockPrivateVault(passphrase: string) {
 }
 /** Tells open pages to retry secrets they could not open before. */
 export const VAULT_KEYS_EVENT = "mc-vault-keys-changed";
-function notifyKeys() { if (typeof window !== "undefined") window.dispatchEvent(new Event(VAULT_KEYS_EVENT)); }
+function notifyKeys() {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new Event(VAULT_KEYS_EVENT));
+  // Website passwords saved before this unlock are encrypted now (idempotent, vault key only).
+  void import("./recordSecrets").then(m => m.encryptWebsiteSecretsInPlace()).catch(() => undefined);
+}
 /** Unlock passwords saved on another device that used a different passphrase; this device then uses that passphrase. */
 export async function addOtherDevicePassphrase(passphrase: string) {
   if (!vaultSessionActive()) throw new Error("Unlock your private vault first.");

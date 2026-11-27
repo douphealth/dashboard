@@ -74,6 +74,15 @@ import {
   categoryVisual,
 } from "@/components/websites/portfolioConfig";
 import { Chip, Meter } from "@/components/websites/portfolioParts";
+import WebsiteVaultNotice from "@/components/websites/WebsiteVaultNotice";
+import { decryptOrNull } from "@/lib/encryption";
+import {
+  VaultLockedError,
+  WEBSITE_SECRET_FIELDS,
+  isCiphertext,
+  websiteSecretProtection,
+  type WebsiteSecretField,
+} from "@/lib/recordSecrets";
 import { cn } from "@/lib/utils";
 
 type SortField = "importance" | "name" | "status" | "category" | "dateAdded" | "lastUpdated";
@@ -166,6 +175,9 @@ export default function WebsitesPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkMode, setBulkMode] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  const [saving, setSaving] = useState(false);
+  // Passwords as opened for this edit: unchanged ones keep their stored ciphertext on save.
+  const [openedSecrets, setOpenedSecrets] = useState<Partial<Record<WebsiteSecretField, string | null>>>({});
   const cd = useConfirmDialog();
 
   // ─── Derived portfolio data ────────────────────────────────────
@@ -269,18 +281,38 @@ export default function WebsitesPage() {
 
   const openAdd = () => {
     setEditId(null);
+    setOpenedSecrets({});
     setForm({ ...emptyWebsite, dateAdded: today(), lastUpdated: today() });
     setModalOpen(true);
   };
 
-  const openEdit = (site: Website) => {
-    setEditId(site.id);
+  const openEdit = async (site: Website) => {
     const { id: _id, ...rest } = site;
-    setForm({ ...emptyWebsite, ...rest });
+    const opened: Partial<Record<WebsiteSecretField, string | null>> = {};
+    for (const field of WEBSITE_SECRET_FIELDS) {
+      const stored = site[field] || "";
+      opened[field] = !stored ? "" : isCiphertext(stored) ? await decryptOrNull(stored) : stored;
+    }
+    if (Object.values(opened).some((value) => value === null)) {
+      toast.error(
+        websiteSecretProtection() === "locked"
+          ? "Your private vault is locked, so saved passwords are hidden. They stay unchanged unless you type a new one."
+          : "A saved password could not be opened here. It stays unchanged unless you type a new one.",
+      );
+    }
+    setEditId(site.id);
+    setOpenedSecrets(opened);
+    setForm({
+      ...emptyWebsite,
+      ...rest,
+      wpPassword: opened.wpPassword ?? "",
+      hostingPassword: opened.hostingPassword ?? "",
+    });
     setModalOpen(true);
   };
 
-  const saveForm = () => {
+  const saveForm = async () => {
+    if (saving) return;
     if (!form.name.trim()) {
       toast.error("Website name is required.");
       return;
@@ -289,8 +321,19 @@ export default function WebsitesPage() {
       toast.error("Website URL is required.");
       return;
     }
+    const original = editId ? websites.find((site) => site.id === editId) : undefined;
+    const secrets: Partial<Record<WebsiteSecretField, string>> = {};
+    for (const field of WEBSITE_SECRET_FIELDS) {
+      const typed = form[field] || "";
+      const opened = openedSecrets[field];
+      // Unreadable here and left empty, or unchanged: keep exactly what is stored.
+      if (original && ((opened === null && !typed) || (opened !== null && opened !== undefined && typed === opened))) {
+        secrets[field] = original[field] || "";
+      } else secrets[field] = typed;
+    }
     const payload = {
       ...form,
+      ...secrets,
       name: form.name.trim(),
       url: cleanUrl(form.url),
       wpAdminUrl: cleanUrl(form.wpAdminUrl),
@@ -313,14 +356,29 @@ export default function WebsitesPage() {
         .then((sites) => ensurePortfolioWatchTerms(sites))
         .then((changed) => changed && queueCloudPush())
         .catch(() => undefined);
-    if (editId) {
-      void updateItem<Website>("websites", editId, payload).then(syncWatchRules);
-      toast.success("Website updated");
-    } else {
-      void addItem("websites", { ...payload, dateAdded: today() } as any).then(syncWatchRules);
-      toast.success("Website added");
+    setSaving(true);
+    try {
+      // Passwords are encrypted before the write; a locked vault stops the save and keeps the form.
+      if (editId) {
+        await updateItem<Website>("websites", editId, payload);
+        toast.success("Website updated");
+      } else {
+        await addItem("websites", { ...payload, dateAdded: today() } as any);
+        toast.success("Website added");
+      }
+      void syncWatchRules();
+      setModalOpen(false);
+    } catch (error) {
+      toast.error(
+        error instanceof VaultLockedError
+          ? "Unlock your private vault below to save these passwords. Nothing was saved."
+          : error instanceof Error
+            ? error.message
+            : "The website could not be saved.",
+      );
+    } finally {
+      setSaving(false);
     }
-    setModalOpen(false);
   };
 
   const deleteWebsite = (id: string) => {
@@ -460,7 +518,7 @@ export default function WebsitesPage() {
         selected={selectedIds.has(site.id)}
         bulkMode={bulkMode}
         onToggleSelect={() => toggleSelect(site.id)}
-        onEdit={() => openEdit(site)}
+        onEdit={() => void openEdit(site)}
         onDuplicate={() => void duplicateWebsite(site.id)}
         onDelete={() => deleteWebsite(site.id)}
         onCopy={copyText}
@@ -585,7 +643,7 @@ export default function WebsitesPage() {
           <button
             type="button"
             className="pf-icon-btn"
-            onClick={() => openEdit(site)}
+            onClick={() => void openEdit(site)}
             title="Edit"
             aria-label={`Edit ${site.name}`}
           >
@@ -1072,9 +1130,7 @@ export default function WebsitesPage() {
                 />
               </FormField>
             </div>
-            <p className="pf-note mt-2">
-              Credentials stay in this browser. They are never written to the shared portfolio.
-            </p>
+            <WebsiteVaultNotice />
           </section>
 
           <section>

@@ -18,6 +18,11 @@ const pass = name => { passed.push(name); console.log('PASS', name); };
 await mkdir(temporary, { recursive: true });
 await mkdir('test-results', { recursive: true });
 await writeFile(path.join(temporary, 'index.html'), '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"></head><body><div id="root"></div><script type="module" src="/entry.tsx"></script></body></html>');
+await writeFile(path.join(temporary, 'server-only-stub.ts'), `const unavailable = () => { throw new Error('No server request in the browser test shell.'); };
+export const getRequest = unavailable;
+export const getRequestHeader = unavailable;
+export const setResponseHeader = unavailable;
+`);
 await writeFile(path.join(temporary, 'entry.tsx'), `
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -69,7 +74,9 @@ try {
   // No dev HMR server, SSR registry, app bootstrap or live user data is involved.
   await build({ configFile: false, root: temporary, publicDir: false,
     plugins: [react(), tailwind()], cacheDir: path.join(temporary, 'vite-cache'),
-    resolve: { alias: { '@': path.join(root, 'src') } },
+    // Server-only request APIs: the real client build strips them from server functions;
+    // this plain static shell replaces them with a stub that is never called.
+    resolve: { alias: { '@': path.join(root, 'src'), '@tanstack/react-start/server': path.join(temporary, 'server-only-stub.ts') } },
     build: { outDir: output, emptyOutDir: true, minify: false, sourcemap: true } });
   const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.map': 'application/json' };
   server = createServer(async (request, response) => {

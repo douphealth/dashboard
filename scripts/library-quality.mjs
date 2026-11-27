@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { chromium, webkit } from 'playwright';
+import { annotateFailure, ensureVaultUnlocked } from './quality-vault.mjs';
 const base = process.env.QUALITY_BASE_URL || 'http://127.0.0.1:4173';
 assert(['127.0.0.1', 'localhost'].includes(new URL(base).hostname), 'Isolated local server required');
 const results = [];
@@ -13,7 +14,7 @@ for (const [engine, type] of [['chromium', chromium], ['webkit', webkit]]) {
   page.setDefaultTimeout(20000);
   const check = async (name, run) => {
     try { const detail = await run(); results.push({ engine, name, status: 'pass', detail }); }
-    catch (error) { results.push({ engine, name, status: 'fail', error: error.message }); }
+    catch (error) { results.push({ engine, name, status: 'fail', error: error.message }); annotateFailure(`${engine}: ${name}`, error); }
     console.log('LIBRARY_RESULT', JSON.stringify(results.at(-1)));
   };
   async function go(id) {
@@ -36,19 +37,41 @@ for (const [engine, type] of [['chromium', chromium], ['webkit', webkit]]) {
         const first = await useDataStore.getState().bulkAddItems('credentials', parsed.items);
         const second = await useDataStore.getState().bulkAddItems('credentials', parsed.items);
         const saved = await db.credentials.filter(row => row.label === name).toArray();
-        return { count: saved.length, validId: !!saved[0]?.id, encrypted: saved[0]?.password.startsWith('mcenc:v2:'), decrypts: await decryptOrNull(saved[0]?.password || '') === 'synthetic-test-only', first: { created: first.created, updated: first.updated }, second: { created: second.created, updated: second.updated }, enriched: saved[0]?.notes === 'Enrichment' };
+        return { count: saved.length, validId: !!saved[0]?.id, encrypted: /^mcenc:v3:/.test(saved[0]?.password || ''), noPlaintext: !JSON.stringify(saved).includes('synthetic-test-only'), decrypts: await decryptOrNull(saved[0]?.password || '') === 'synthetic-test-only', first: { created: first.created, updated: first.updated }, second: { created: second.created, updated: second.updated }, enriched: saved[0]?.notes === 'Enrichment' };
       });
-      assert.deepEqual(result, { count: 1, validId: true, encrypted: true, decrypts: true, first: { created: 1, updated: 0 }, second: { created: 0, updated: 0 }, enriched: true });
+      assert.deepEqual(result, { count: 1, validId: true, encrypted: true, noPlaintext: true, decrypts: true, first: { created: 1, updated: 0 }, second: { created: 0, updated: 0 }, enriched: true });
     });
-    await check('Conflicting credentials block the entire batch without secret disclosure', async () => {
+    await check('Repeated labels keep each password once, re-imports add nothing, and unmapped secrets are refused', async () => {
       const result = await page.evaluate(async () => {
         const { useDataStore } = await import('/src/stores/dataStore.ts'); const { db } = await import('/src/lib/db.ts');
-        const label = `QA conflict ${crypto.randomUUID()}`;
+        const { decryptOrNull } = await import('/src/lib/encryption.ts');
+        const label = `QA variants ${crypto.randomUUID()}`;
+        const batch = [{ label, username: 'synthetic', password: 'synthetic-one' }, { label, username: 'synthetic', password: 'synthetic-two' }];
+        const counts = [];
+        for (let run = 0; run < 3; run++) { await useDataStore.getState().bulkAddItems('credentials', batch); counts.push(await db.credentials.filter(row => row.label === label).count()); }
+        await useDataStore.getState().bulkAddItems('credentials', [batch[1]]);
+        counts.push(await db.credentials.filter(row => row.label === label).count());
+        const rows = await db.credentials.filter(row => row.label === label).toArray();
+        const secrets = (await Promise.all(rows.map(row => decryptOrNull(row.password)))).sort();
+        const extra = `QA unmapped ${crypto.randomUUID()}`;
         let message = '';
-        try { await useDataStore.getState().bulkAddItems('credentials', [{ label, password: 'synthetic-one' }, { label, password: 'synthetic-two' }]); } catch (error) { message = error.message; }
-        return { count: await db.credentials.filter(row => row.label === label).count(), blocked: /different secret|conflicts/.test(message), leaks: /synthetic-one|synthetic-two/.test(message) };
+        try { await useDataStore.getState().bulkAddItems('credentials', [{ label: extra, password: 'synthetic-ok' }, { label: extra + ' 2', password: 'synthetic-pw', token: 'synthetic-unmapped-token' }]); } catch (error) { message = error.message; }
+        return { counts, secrets, encrypted: rows.every(row => /^mcenc:v3:/.test(row.password)), noPlaintext: !JSON.stringify(rows).includes('synthetic-one'),
+          extraBlocked: /unmapped field/.test(message) && /Nothing was saved/.test(message), extraWritten: await db.credentials.filter(row => row.label.startsWith(extra)).count(),
+          leaks: /synthetic-unmapped-token|synthetic-pw/.test(message) };
       });
-      assert.deepEqual(result, { count: 0, blocked: true, leaks: false });
+      assert.deepEqual(result, { counts: [2, 2, 2, 2], secrets: ['synthetic-one', 'synthetic-two'], encrypted: true, noPlaintext: true, extraBlocked: true, extraWritten: 0, leaks: false });
+    });
+    await check('A saved credential missing its URL, service and category still opens the Credentials page', async () => {
+      const label = `QA bare ${crypto.randomUUID()}`;
+      await page.evaluate(async label => (await import('/src/lib/db.ts')).db.credentials.put({ id: crypto.randomUUID(), label, password: '' }), label);
+      await page.evaluate(async () => (await import('/src/stores/navigationStore.ts')).useNavigationStore.getState().setActiveSection('credentials'));
+      const vault = await ensureVaultUnlocked(page);
+      const main = page.locator('#main-content');
+      await main.getByPlaceholder(/^Search service/).fill(label);
+      await main.getByText(label, { exact: true }).first().waitFor();
+      assert.equal(await main.getByText(/Something went wrong|This section hit a problem/).count(), 0);
+      return { vault };
     });
     await check('Failed bulk writes roll back all rows; concurrent imports stay unique', async () => {
       const result = await page.evaluate(async () => {
@@ -134,7 +157,7 @@ for (const [engine, type] of [['chromium', chromium], ['webkit', webkit]]) {
         await page.screenshot({ path: `quality-artifacts/${engine}-prompts-${width}.png`, fullPage: true });
       }
     });
-  } catch (error) { results.push({ engine, name: 'Library harness', status: 'fail', error: error.message }); }
+  } catch (error) { results.push({ engine, name: 'Library harness', status: 'fail', error: error.message }); annotateFailure(`${engine}: Library harness`, error); }
   finally { await context.close(); await browser.close(); }
 }
 await writeFile('quality-artifacts/library-results.json', JSON.stringify({ scope: 'Isolated Chromium/WebKit with synthetic records and blocked external requests. No live provider or family-device test.', results }, null, 2));

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { ensureVaultUnlocked } from './quality-vault.mjs';
 // Synthetic records only, executed inside the existing isolated Chromium/WebKit harness.
 export async function runPremiumChecks(page, check, engine) {
   async function go(id) { await page.evaluate(async id => (await import('/src/stores/navigationStore.ts')).useNavigationStore.getState().setActiveSection(id), id); await page.waitForTimeout(200); }
@@ -17,11 +18,11 @@ export async function runPremiumChecks(page, check, engine) {
     return { entries: stored.length, exactContent: true };
   });
   await test('Wide 103-row credential import preserves all keys encrypted without plaintext notes', async () => {
-    await go('credentials'); await page.getByRole('button', { name: 'Bulk add', exact: true }).first().click(); const dialog = page.getByRole('dialog', { name: 'Paste many credentials at once' }), suffix = crypto.randomUUID();
+    await go('credentials'); await ensureVaultUnlocked(page); await page.getByRole('button', { name: 'Bulk add', exact: true }).first().click(); const dialog = page.getByRole('dialog', { name: 'Paste many credentials at once' }), suffix = crypto.randomUUID();
     const rows = Array.from({ length: 103 }, (_, i) => [`QA wide ${suffix} ${i}`, 'Synthetic', 'https://example.com', `fixture${i}@example.com`, 'synthetic-password', '', '6/2/2026', '', '', i % 3 ? `synthetic_key_${i}_0123456789abcdefgh` : 'Service API Key', i % 3 ? '' : `synthetic_key_${i}_0123456789abcdefgh`]);
     await dialog.getByRole('textbox', { name: 'Bulk credential input' }).fill(rows.map(row => row.join('\t')).join('\n')); await dialog.getByText('103 valid entries; 0 errors', { exact: true }).waitFor();
     await dialog.getByRole('checkbox', { name: /I checked the column mapping/ }).check(); await dialog.getByRole('button', { name: 'Save batch', exact: true }).click(); await dialog.waitFor({ state: 'hidden', timeout: 120000 });
-    const state = await page.evaluate(async suffix => { const { db } = await import('/src/lib/db.ts'); const { decryptOrNull } = await import('/src/lib/encryption.ts'); const rows = await db.credentials.filter(r => r.label.includes(suffix)).toArray(); let exact = 0; for (const row of rows) { const i = Number(row.label.split(' ').at(-1)); if (await decryptOrNull(row.apiKey) === `synthetic_key_${i}_0123456789abcdefgh`) exact++; } return { count: rows.length, exact, encrypted: rows.every(r => r.apiKey.startsWith('mcenc:v2:')), leaked: rows.some(r => String(r.notes).includes('synthetic_key_')) }; }, suffix);
+    const state = await page.evaluate(async suffix => { const { db } = await import('/src/lib/db.ts'); const { decryptOrNull } = await import('/src/lib/encryption.ts'); const rows = await db.credentials.filter(r => r.label.includes(suffix)).toArray(); let exact = 0; for (const row of rows) { const i = Number(row.label.split(' ').at(-1)); if (await decryptOrNull(row.apiKey) === `synthetic_key_${i}_0123456789abcdefgh`) exact++; } return { count: rows.length, exact, encrypted: rows.every(r => /^mcenc:v3:/.test(r.apiKey)), leaked: rows.some(r => String(r.notes).includes('synthetic_key_')) || JSON.stringify(rows).includes('_0123456789abcdefgh') }; }, suffix);
     assert.deepEqual(state, { count: 103, exact: 103, encrypted: true, leaked: false }); return state;
   });
   await test('Checklist tickbox, completed items and pending paste are retained on task save', async () => {
@@ -67,11 +68,27 @@ export async function runPremiumChecks(page, check, engine) {
       });
     });
     await go('github');
+    const workspace = page.getByRole('region', { name: 'GitHub repository operations' });
+    await workspace.waitFor();
+    // Let the provider status chips settle first: a late notice used to move the summary
+    // while it was being clicked, so the click landed on another control.
+    await page.waitForFunction(() => {
+      const region = document.querySelector('[aria-label="GitHub repository operations"]');
+      const status = region?.querySelector('[aria-label="Data source status"]');
+      if (!region || !status) return false;
+      const chips = [...status.querySelectorAll('.tabular-nums')].map(el => (el.textContent || '').trim());
+      return !/\b(loading|checking)…/i.test(status.textContent || '') && !chips.includes('…') &&
+        !/Checking Cloudflare connection/.test(region.textContent || '');
+    }, undefined, { timeout: 30000 });
     // The registry lives in a collapsible section; it must still render when opened.
-    await page.getByText(/^Apps & infrastructure registry/).click();
+    const registry = page.locator('details').filter({ has: page.locator('summary', { hasText: /^Apps & infrastructure registry/ }) }).first();
+    for (let attempt = 0; attempt < 3 && !(await registry.evaluate(el => el.open)); attempt++) {
+      await registry.locator('summary').first().click();
+      await page.waitForTimeout(150);
+    }
+    assert(await registry.evaluate(el => el.open), 'The registry section did not open');
     await page.getByRole('region', { name: 'Apps and infrastructure registry' })
       .getByRole('heading', { name: 'Apps & Infrastructure Registry' }).waitFor();
-    const workspace = page.getByRole('region', { name: 'GitHub repository operations' });
     await workspace.getByRole('searchbox', { name: 'Search repositories' }).fill(name);
     const repoLink = page.getByRole('link', { name: 'douphealth/' + name, exact: true });
     const row = workspace.locator('li').filter({ has: repoLink });

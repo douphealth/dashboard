@@ -2,6 +2,7 @@ import { getRequest, setResponseHeader } from "@tanstack/react-start/server";
 import { audienceCapabilities } from "./audienceProviders.server";
 import { CloudflareAccessError, requireCloudflareViewer } from "./cloudflareAccess.server";
 import { readCloudflareRuntimeEnv } from "./cloudflareRuntimeEnv.server";
+import { paidIntelligenceSettings } from "./paidIntelligence.server";
 
 type AudienceCapabilities = ReturnType<typeof audienceCapabilities>;
 export type AudienceConnection = {
@@ -70,7 +71,7 @@ export async function readIntelligenceConfiguration(request: Request | undefined
     error: null,
     audience,
     connections: audienceConnectionSetup(audience),
-    paidEnabled: process.env.MC_ALLOW_PAID_INTELLIGENCE === "true",
+    paidEnabled: (await paidIntelligenceSettings(accessEnvironment)).paid,
     inspectedAt,
   };
 }
