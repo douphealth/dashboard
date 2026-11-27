@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { getRequest } from "@tanstack/react-start/server";
-import { requireCloudflareViewer } from "@/lib/cloudflareAccess.server";
+import { CloudflareAccessError, requireCloudflareViewer } from "@/lib/cloudflareAccess.server";
 import { readCloudflareRuntimeEnv } from "@/lib/cloudflareRuntimeEnv.server";
 
 /**
@@ -23,13 +23,19 @@ async function credentials() {
   return { lovableKey, connectionKey, ready: Boolean(lovableKey && connectionKey) };
 }
 
-export const gcalGatewayStatus = createServerFn({ method: "GET" }).handler(async () => {
+/**
+ * `reason` marks an answer that holds only for who asked (the owner gate refused them) or for
+ * this moment (the server could not tell): the browser keeps it for the page, not for a day.
+ */
+export type GcalGatewayStatus = { available: boolean; reason?: "owner-required" | "unavailable" };
+
+export const gcalGatewayStatus = createServerFn({ method: "GET" }).handler(async (): Promise<GcalGatewayStatus> => {
   // Anyone else is told it is unavailable, and the app uses this device's own Google sign-in.
   try {
     const { ready } = await credentials();
     return { available: ready };
-  } catch {
-    return { available: false };
+  } catch (error) {
+    return { available: false, reason: error instanceof CloudflareAccessError ? "owner-required" : "unavailable" };
   }
 });
 

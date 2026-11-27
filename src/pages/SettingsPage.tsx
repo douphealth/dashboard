@@ -52,6 +52,7 @@ import PlanningSettings from "@/components/PlanningSettings";
 import ConnectionsPanel from "@/components/ConnectionsPanel";
 import DailyEmailSettings from "@/components/DailyEmailSettings";
 import DeploymentStatus from "@/components/DeploymentStatus";
+import { clearRequestedSettingsTab, requestedSettingsTab } from "@/lib/settingsTabRequest";
 
 import { toast } from "sonner";
 import { DataStatusPanel, EncryptedBackupPanel } from "@/components/DataSafetyPanels";
@@ -109,7 +110,12 @@ export default function SettingsPage() {
   const updateData = useUpdateData();
   const exportAllData = useExportAllData();
   const importAllData = useImportAllData();
-  const [activeTab, setActiveTab] = useState("profile");
+  // Another page may point at a tab (Today's morning-email warning opens Daily email).
+  const [activeTab, setActiveTab] = useState(
+    () => tabs.find((tab) => tab.id === requestedSettingsTab())?.id ?? "profile",
+  );
+  // Shown once: the next visit to Settings starts on Profile again.
+  useEffect(() => clearRequestedSettingsTab(), []);
   const [name, setName] = useState(userName);
   const [role, setRole] = useState(userRole);
   const [confirmDelete, setConfirmDelete] = useState("");
