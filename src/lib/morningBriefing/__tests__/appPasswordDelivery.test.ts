@@ -172,6 +172,28 @@ describe("the email says when its data is missing, unreadable or old", () => {
     expect(status.dataWarning).toBeNull();
   });
 
+  it("an old-data warning is a warning, not a sender failure, and stops once the copy is refreshed", async () => {
+    const e = env();
+    await e.kv!.put("records-snapshot:v2", await sealJson({ at: "2026-11-14T05:00:00.000Z", timeZone: TZ, records: vat, calendar: {} }, SECRET));
+    const { health } = await send(e);
+    expect(health.problem).toMatch(/built from data 2 days old/i);
+    expect(health.problemKind).toBe("data");
+    // A device refreshes the copy at 11:00 Athens; the sender keeps checking in.
+    await e.kv!.put("records-snapshot:v2", await sealJson({ at: "2026-11-16T09:00:00.000Z", timeZone: TZ, records: vat, calendar: {} }, SECRET));
+    const later = new Date("2026-11-16T09:02:00Z");
+    await runSenderTick(e, { now: later, connect: fakeGmail([]), build: "test" });
+    const refreshed = await senderHealth(e, later);
+    expect(refreshed.problem).toBeNull();
+    expect(refreshed.problemKind).toBeNull();
+    // What the last email was built from is still on record for Settings.
+    expect((await briefingStatus(e, later)).dataWarning).toMatchObject({ problem: "stale" });
+  });
+
+  it("a missing copy stays a data warning until one arrives", async () => {
+    const { health } = await send(env());
+    expect(health.problemKind).toBe("data");
+  });
+
   it("claims no free time or focus window without a calendar", () => {
     const records = Object.fromEntries([["tasks::a", { deleted: false, data: { id: "a", title: "Write intro", status: "todo", priority: "medium", dueDate: "2026-11-16", estimateMin: 60 } }]]);
     const b = buildMorningBriefing(sourceFromBackupRecords(records as never), { now: sevenOhFive, timeZone: TZ, calendar: null });

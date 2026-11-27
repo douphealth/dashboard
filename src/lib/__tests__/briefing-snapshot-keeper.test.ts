@@ -205,7 +205,7 @@ describe("the keeper runs from the shell on any page (BG-3, LOOP-4, OPS-3)", () 
     expect(await db.syncHealth.get("briefing-snapshot")).toMatchObject({ status: "ok" });
   });
 
-  it("uses Google after a completed push, and says so in health when the owner gate refuses", async () => {
+  it("uses Google after a completed push; without a passcode a refusal is 'not connected' and is not retried", async () => {
     stop = installBriefingSnapshotKeeper(cloud);
     await vi.advanceTimersByTimeAsync(SNAPSHOT_READINESS_DELAY_MS);
     await settle();
@@ -215,7 +215,13 @@ describe("the keeper runs from the shell on any page (BG-3, LOOP-4, OPS-3)", () 
     await vi.advanceTimersByTimeAsync(SNAPSHOT_AFTER_CHANGE_MS);
     await settle();
     expect(posts.at(-1)!.body.action).toBe("snapshot-local");
-    expect(await db.syncHealth.get("briefing-snapshot")).toMatchObject({ status: "error", error: expect.stringMatching(/Google sign-in or the owner passcode/) });
+    expect(await db.syncHealth.get("briefing-snapshot")).toMatchObject({ status: "not-configured", error: expect.stringMatching(/Google sign-in or the owner passcode/) });
+    // Further edits wait for Google (or a passcode) instead of being refused again every ten minutes.
+    const refused = posts.length;
+    await editTaskHere();
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_FALLBACK_MS);
+    await settle();
+    expect(posts).toHaveLength(refused);
     // Signed in again: the push completes and the server reads Drive (with the calendar).
     localStorage.setItem("mc_google_access_token_v1", JSON.stringify({ access_token: "tok", expires_at: Date.now() + 3_600_000, scope: "https://www.googleapis.com/auth/drive.appdata" }));
     answer = { ok: true };
@@ -240,6 +246,24 @@ describe("the keeper runs from the shell on any page (BG-3, LOOP-4, OPS-3)", () 
     await vi.advanceTimersByTimeAsync(SNAPSHOT_FALLBACK_MS);
     await settle();
     expect(posts).toHaveLength(0);
+  });
+
+  it("tries again once a passcode is entered after a refusal, and calls a refused passcode an error", async () => {
+    stop = installBriefingSnapshotKeeper(cloud);
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_READINESS_DELAY_MS);
+    await settle();
+    answer = { ok: false, code: "access-required", error: "Cloudflare Access authentication is required." };
+    await editTaskHere();
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_AFTER_CHANGE_MS);
+    await settle();
+    expect(posts).toHaveLength(1);
+    localStorage.setItem("mc-owner-passcode", "wrong-passcode");
+    await editTaskHere();
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_MIN_GAP_MS);
+    await settle();
+    expect(posts).toHaveLength(2);
+    expect(posts[1]!.headers["x-mc-owner-passcode"]).toBe("wrong-passcode");
+    expect(await db.syncHealth.get("briefing-snapshot")).toMatchObject({ status: "error", error: expect.stringMatching(/passcode on this device was refused/) });
   });
 
   it("flushes a pending change when the page is hidden", async () => {
@@ -291,5 +315,16 @@ describe("Today records the morning email's health (OPS-3)", () => {
     })));
     expect(await morningEmailProblem(Date.parse("2026-11-27T08:00:00Z"))).toMatch(/never checked in/);
     expect(await db.syncHealth.get("email-sender")).toMatchObject({ status: "error", label: "Morning email", error: "The email sender has never checked in." });
+  });
+
+  it("records old data behind the last email as stale (a warning), not as a failing sender", async () => {
+    localStorage.clear();
+    await db.syncHealth.clear();
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({
+      ok: true, active: true, senderHealthy: true, heartbeat: null, todayOutcome: "sent", lastSentAt: "2026-11-27T05:02:00.000Z", lastAttemptAt: null,
+      problem: "The last morning email was built from data 2 days old.", problemKind: "data",
+    })));
+    expect(await morningEmailProblem(Date.parse("2026-11-27T08:00:00Z"))).toMatch(/2 days old/);
+    expect(await db.syncHealth.get("email-sender")).toMatchObject({ status: "stale", error: "The last morning email was built from data 2 days old." });
   });
 });

@@ -862,10 +862,26 @@ export function dataWarningText(warning: DataWarning | null): string | null {
   return `The last morning email was built from data ${days} day${days === 1 ? "" : "s"} old. Open Mission Control (signed in to Google, or with the owner passcode) so the next one is current.`;
 }
 
+/**
+ * Whether the data problem behind the last email still holds: the copy is still missing or
+ * unreadable, has not been refreshed since that email, or is old again.
+ */
+export function dataWarningCurrent(warning: DataWarning | null | undefined, snapshotAt: string | null | undefined, snapshotProblem: SnapshotProblem | null | undefined, now = new Date()) {
+  if (!warning) return false;
+  if (snapshotProblem) return true;
+  const copied = Date.parse(snapshotAt || "");
+  if (!Number.isFinite(copied) || copied <= Date.parse(warning.at)) return true;
+  return now.getTime() - copied > STALE_DATA_HOURS * 3_600_000;
+}
+
 /** Sender health for Today (owner-gated route action): no Google token needed. */
 export async function senderHealth(env: BriefingEnv, now = new Date()) {
   const status = await briefingStatus(env, now);
   const active = status.connected && status.enabled;
+  // Only something the owner must act on; a paused or unset email is not a problem.
+  const senderProblem = active ? status.senderProblem || (status.todayOutcome === "failed" ? status.lastError : null) : null;
+  // Old or missing data behind the last email is a warning, and only until the copy is refreshed.
+  const dataProblem = active && dataWarningCurrent(status.dataWarning, status.snapshotAt, status.snapshotProblem, now) ? dataWarningText(status.dataWarning ?? null) : null;
   return {
     ok: true,
     active,
@@ -874,8 +890,8 @@ export async function senderHealth(env: BriefingEnv, now = new Date()) {
     todayOutcome: status.todayOutcome,
     lastSentAt: status.lastSentAt,
     lastAttemptAt: status.lastAttemptAt,
-    // Only something the owner must act on; a paused or unset email is not a problem.
-    problem: active ? status.senderProblem || (status.todayOutcome === "failed" ? status.lastError : null) || dataWarningText(status.dataWarning ?? null) : null,
+    problem: senderProblem || dataProblem,
+    problemKind: senderProblem ? ("sender" as const) : dataProblem ? ("data" as const) : null,
     dataWarning: status.dataWarning ?? null,
   };
 }

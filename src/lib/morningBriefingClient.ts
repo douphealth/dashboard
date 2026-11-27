@@ -53,6 +53,8 @@ export interface SenderHealth {
   lastSentAt: string | null;
   lastAttemptAt: string | null;
   problem: string | null;
+  /** "sender": no email is sent (a fault); "data": the last one was built from old or missing data (a warning). */
+  problemKind?: "sender" | "data" | null;
   /** The last email was built without, or from old, data. */
   dataWarning?: { problem: string; ageHours: number | null; at: string } | null;
 }
@@ -244,13 +246,25 @@ export function snapshotRoute(
   return cloud.getLastCloudSync() ? "device" : null;
 }
 
-async function reportSnapshot(ok: boolean, detail: string) {
+async function reportSnapshot(status: "ok" | "error" | "not-configured", detail: string) {
   try {
     const { reportSync } = await import("@/lib/reliability");
-    await reportSync("briefing-snapshot", ok
-      ? { status: "ok", label: "Email snapshot", detail }
-      : { status: "error", label: "Email snapshot", error: detail.slice(0, 200) });
+    await reportSync("briefing-snapshot", status === "ok"
+      ? { status, label: "Email snapshot", detail }
+      : { status, label: "Email snapshot", error: detail.slice(0, 200) });
   } catch { /* health reporting never breaks the caller */ }
+}
+
+const GATE_REFUSALS = new Set(["access-required", "access-not-configured"]);
+
+/** Why the owner gate refused this device, and whether that is a fault or just not set up here. */
+export function gateRefusal(code: string | undefined, hasPasscode: boolean): { status: "error" | "not-configured"; error: string } | null {
+  if (!code || !GATE_REFUSALS.has(code)) return null;
+  if (!hasPasscode)
+    return { status: "not-configured", error: "Refreshing the email's data copy needs a Google sign-in or the owner passcode on this device." };
+  return code === "access-not-configured"
+    ? { status: "error", error: "The site has no owner passcode (MC_OWNER_PASSCODE) or Cloudflare Access set up, so this device cannot refresh the email's data copy without Google." }
+    : { status: "error", error: "The owner passcode on this device was refused: enter the current one in Settings, or sign in to Google." };
 }
 
 async function postSnapshot(body: Record<string, unknown>, headers: Record<string, string>, keepalive: boolean) {
@@ -271,6 +285,8 @@ export function installBriefingSnapshotKeeper(cloud: KeeperCloud): () => void {
   if (typeof window === "undefined" || keeperInstalled) return () => {};
   keeperInstalled = true;
   let serverReady: boolean | null = null;
+  /** The passcode ("" for none) the owner gate last refused; that device route waits until it changes. */
+  let refusedWith: string | null = null;
   let changedKeys = new Set<string>();
   const seen = new Map<string, string>();
   let sawPending = false;
@@ -293,19 +309,31 @@ export function installBriefingSnapshotKeeper(cloud: KeeperCloud): () => void {
       result = await postSnapshot(
         { action: "snapshot-local", timeZone: browserTimeZone(), records: upload.records, health, lastPullAt },
         passcode ? { [OWNER_PASSCODE_HEADER]: passcode } : {}, keepalive);
-      if (!result.ok && (result.code === "access-required" || result.code === "access-not-configured"))
-        result.error = "Refreshing the email's data copy needs a Google sign-in or the owner passcode on this device.";
+      const refusal = result.ok ? null : gateRefusal(result.code, !!passcode);
+      if (refusal) {
+        // Asking again with the same (or no) passcode would only be refused again.
+        refusedWith = passcode || "";
+        await reportSnapshot(refusal.status, refusal.error);
+        return false;
+      }
     }
     if (result.ok) changedKeys = new Set([...changedKeys].filter((key) => !sentKeys.has(key)));
-    await reportSnapshot(result.ok, result.ok ? (route === "google" ? "Copied from Google Drive with 14 days of calendar" : "Copied from this device") : result.error);
+    await reportSnapshot(result.ok ? "ok" : "error", result.ok ? (route === "google" ? "Copied from Google Drive with 14 days of calendar" : "Copied from this device") : result.error);
     return result.ok;
+  };
+
+  const route = (): SnapshotRoute | null => {
+    if (!serverReady || navigator.onLine === false) return null;
+    const passcode = readOwnerPasscode() || "";
+    const chosen = snapshotRoute(cloud, hasBrowserGoogleSession(), !!passcode);
+    return chosen === "device" && refusedWith === passcode ? null : chosen;
   };
 
   const keeper = createSnapshotKeeper({
     now: () => Date.now(),
     setTimer: (fn, ms) => window.setTimeout(fn, ms),
     clearTimer: (handle) => window.clearTimeout(handle as number),
-    route: () => (serverReady && navigator.onLine !== false ? snapshotRoute(cloud, hasBrowserGoogleSession(), !!readOwnerPasscode()) : null),
+    route,
     send,
     readLastRun: () => { try { return Number(localStorage.getItem(SNAPSHOT_AT_KEY) || 0); } catch { return 0; } },
     writeLastRun: (ms) => { try { localStorage.setItem(SNAPSHOT_AT_KEY, String(ms)); } catch { /* per-tab only */ } },
@@ -413,7 +441,8 @@ export async function morningEmailProblem(now = Date.now()): Promise<string | nu
       await reportSync("email-sender", !health.active
         ? { status: "not-configured", label: "Morning email" }
         : health.problem
-          ? { status: "error", label: "Morning email", error: health.problem.slice(0, 200) }
+          // Old data behind a sent email is a warning on Today, not a failing sender.
+          ? { status: health.problemKind === "data" ? "stale" : "error", label: "Morning email", error: health.problem.slice(0, 200) }
           : { status: "ok", label: "Morning email", detail: health.lastSentAt ? `Last sent ${health.lastSentAt}` : undefined });
     } catch { /* health reporting never breaks the caller */ }
   }
