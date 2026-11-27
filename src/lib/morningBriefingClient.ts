@@ -135,6 +135,8 @@ export async function sendMorningBriefingNow(): Promise<{ sent: boolean; subject
 export const SNAPSHOT_AFTER_CHANGE_MS = 2 * 60_000;
 export const SNAPSHOT_MIN_GAP_MS = 10 * 60_000;
 export const SNAPSHOT_FALLBACK_MS = 30 * 60_000;
+/** The keeper asks whether the server keeps a copy only after the first screen has settled. */
+export const SNAPSHOT_READINESS_DELAY_MS = 15_000;
 /** Shared by every tab, so two tabs do not both refresh. */
 const SNAPSHOT_AT_KEY = "mc-briefing-snapshot-at";
 /** A copy sent while the page closes must fit the browser's keepalive limit. */
@@ -343,15 +345,18 @@ export function installBriefingSnapshotKeeper(cloud: KeeperCloud): () => void {
   window.addEventListener("pagehide", onPageHide);
   const interval = window.setInterval(() => { if (document.visibilityState === "visible") keeper.tick(); }, 5 * 60_000);
 
-  // Only the live site keeps a copy (it needs storage and DIGEST_CRON_SECRET): elsewhere, say so once.
-  void getServerReadiness()
-    .then(({ serverReady: ready }) => {
-      serverReady = ready;
-      if (!ready) return;
-      captureJournal();
-      keeper.tick();
-    })
-    .catch(() => { serverReady = false; });
+  // Only the live site keeps a copy (it needs storage and DIGEST_CRON_SECRET). Asked once,
+  // after the first screen has settled; until then nothing is sent.
+  const readiness = window.setTimeout(() => {
+    void getServerReadiness()
+      .then(({ serverReady: ready }) => {
+        serverReady = ready;
+        if (!ready) return;
+        captureJournal();
+        keeper.tick();
+      })
+      .catch(() => { serverReady = false; });
+  }, SNAPSHOT_READINESS_DELAY_MS);
 
   return () => {
     keeperInstalled = false;
@@ -362,6 +367,7 @@ export function installBriefingSnapshotKeeper(cloud: KeeperCloud): () => void {
     document.removeEventListener("visibilitychange", onHide);
     window.removeEventListener("pagehide", onPageHide);
     window.clearInterval(interval);
+    window.clearTimeout(readiness);
   };
 }
 

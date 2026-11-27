@@ -12,7 +12,7 @@ import { persistJournalChanges } from "@/lib/syncJournal";
 import "@/lib/morningBriefing/deviceSnapshot";
 import "@/lib/reliability";
 import {
-  SNAPSHOT_AFTER_CHANGE_MS, SNAPSHOT_FALLBACK_MS, SNAPSHOT_MIN_GAP_MS, createSnapshotKeeper, installBriefingSnapshotKeeper,
+  SNAPSHOT_AFTER_CHANGE_MS, SNAPSHOT_FALLBACK_MS, SNAPSHOT_MIN_GAP_MS, SNAPSHOT_READINESS_DELAY_MS, createSnapshotKeeper, installBriefingSnapshotKeeper,
   morningEmailProblem, snapshotRoute, type SnapshotRoute,
 } from "@/lib/morningBriefingClient";
 
@@ -184,6 +184,7 @@ describe("the keeper runs from the shell on any page (BG-3, LOOP-4, OPS-3)", () 
   it("sends this device's records two minutes after an edit when Google has expired, with the owner passcode", async () => {
     localStorage.setItem("mc-owner-passcode", "owner-passcode-1");
     stop = installBriefingSnapshotKeeper(cloud);
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_READINESS_DELAY_MS);
     await settle();
     await editTaskHere();
     expect(posts).toHaveLength(0);
@@ -202,6 +203,7 @@ describe("the keeper runs from the shell on any page (BG-3, LOOP-4, OPS-3)", () 
 
   it("uses Google after a completed push, and says so in health when the owner gate refuses", async () => {
     stop = installBriefingSnapshotKeeper(cloud);
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_READINESS_DELAY_MS);
     await settle();
     await editTaskHere();
     // Refused: no passcode, not behind Access.
@@ -226,6 +228,7 @@ describe("the keeper runs from the shell on any page (BG-3, LOOP-4, OPS-3)", () 
   it("flushes a pending change when the page is hidden", async () => {
     localStorage.setItem("mc-owner-passcode", "owner-passcode-1");
     stop = installBriefingSnapshotKeeper(cloud);
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_READINESS_DELAY_MS);
     await settle();
     await editTaskHere();
     Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
@@ -244,6 +247,7 @@ describe("the keeper runs from the shell on any page (BG-3, LOOP-4, OPS-3)", () 
       return new Response("{}");
     });
     stop = installBriefingSnapshotKeeper(cloud);
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_READINESS_DELAY_MS);
     await settle();
     await editTaskHere();
     await vi.advanceTimersByTimeAsync(SNAPSHOT_FALLBACK_MS);
