@@ -20,12 +20,11 @@ import {
   useWatchTerms,
 } from "@/hooks/useTableData";
 import { buildWorkQueue, splitQueue, type WorkItem } from "@/lib/workQueue";
-import { buildAttention } from "@/lib/whyNow";
 import { buildSitePulse } from "@/lib/sitePulse";
 import { pendingValidations } from "@/lib/validations";
 import { selectIntelligence } from "@/lib/intelligence";
-import { addDaysLocal, buildBriefing, fmtLocal } from "@/lib/overdue";
-import { actOnDecision, deferDecision } from "@/lib/decisions";
+import { addDaysLocal } from "@/lib/overdue";
+import { actOnDecision, deferDecision, findingsToDecide } from "@/lib/decisions";
 import { buildTimeline, type Timeline } from "@/lib/timeline";
 import { db, type Task, type Reminder, type Payment } from "@/lib/db";
 import { nextReminderOccurrence, parseReminderInput } from "@/lib/reminderSchedule";
@@ -34,7 +33,6 @@ import { computeCapacity, fixedEventsFor, isPlannedToday, suggestOutcomes } from
 import { usePlanStore, inArea } from "@/stores/planStore";
 import { useGoogleCalendar } from "@/hooks/useGoogleCalendar";
 import { isGCalConnected } from "@/lib/googleCalendar";
-import { isCurrentSEOIssue } from "@/lib/seoEvidence";
 import { useMinuteClock } from "@/hooks/useMinuteClock";
 import { selectedDailyOutcomes, outcomeProgress } from "@/lib/dailyOutcomes";
 
@@ -64,19 +62,8 @@ export function useDailyOps() {
     () => splitQueue(buildWorkQueue({ tasks, reminders, payments, decisions, today })),
     [tasks, reminders, payments, decisions, today],
   );
-  const attention = useMemo(
-    () =>
-      buildAttention({
-        work: queues.all,
-        decisions,
-        payments,
-        health,
-        seoIssues: seoIssues.filter((issue) => isCurrentSEOIssue(issue)),
-        validations,
-        today,
-      }),
-    [queues.all, decisions, payments, health, seoIssues, validations, today],
-  );
+  // Home's "Findings to decide" card; the timeline itself stays execution-only.
+  const findingsCount = useMemo(() => findingsToDecide(decisions, today), [decisions, today]);
   const sitePulse = useMemo(
     () => buildSitePulse({ websites, seoProfiles, seoIssues, seoSnapshots, health }),
     [websites, seoProfiles, seoIssues, seoSnapshots, health],
@@ -89,7 +76,6 @@ export function useDailyOps() {
     () => selectIntelligence({ stream, websites, tasks, feedSources, watchTerms }),
     [stream, websites, tasks, feedSources, watchTerms],
   );
-  const briefing = useMemo(() => buildBriefing(tasks, today), [tasks, today]);
   const isEmpty =
     tasks.length === 0 &&
     reminders.length === 0 &&
@@ -172,10 +158,6 @@ export function useDailyOps() {
       ),
     [queues.today, today, capacity.availableMin, capacity.plannedMin, chosenOutcomes.length],
   );
-  const waiting = useMemo(
-    () => tasks.filter((t) => t.status === "blocked" && !t.archived && !t.deletedAt).length,
-    [tasks],
-  );
   const inboxTasks = useMemo(
     () =>
       tasks.filter(
@@ -189,44 +171,6 @@ export function useDailyOps() {
       ),
     [tasks],
   );
-  const openDecisions = useMemo(
-    () => decisions.filter((d) => d.status === "open").length,
-    [decisions],
-  );
-  const agenda = useMemo(() => {
-    const rows: { id: string; time: string; title: string; kind: string; section: string }[] = [];
-    for (const t of tasks) {
-      if (t.status === "done" || t.archived || t.deletedAt) continue;
-      if ((t.scheduledAt || t.dueDate) !== today || !t.startTime) continue;
-      rows.push({
-        id: `t:${t.id}`,
-        time: t.startTime,
-        title: t.title,
-        kind: "Task",
-        section: "tasks",
-      });
-    }
-    for (const r of reminders) {
-      if (r.status !== "pending" || !r.remindAt) continue;
-      const date = new Date(r.remindAt);
-      if (!Number.isFinite(date.getTime()) || fmtLocal(date) !== today) continue;
-      const time = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-      rows.push({ id: `r:${r.id}`, time, title: r.title, kind: "Reminder", section: "reminders" });
-    }
-    for (const p of payments) {
-      if (!["pending", "overdue"].includes(p.status) || (p.dueDate || "").slice(0, 10) !== today)
-        continue;
-      rows.push({
-        id: `p:${p.id}`,
-        time: "—",
-        title: p.title,
-        kind: "Payment due",
-        section: "payments",
-      });
-    }
-    return rows.sort((a, b) => a.time.localeCompare(b.time)).slice(0, 6);
-  }, [tasks, reminders, payments, today]);
-
   // An action failure must leave records and the rest of the dashboard usable.
   async function act(item: WorkItem, operation: () => Promise<void>) {
     if (inFlight.current.has(item.id)) return;
@@ -333,16 +277,12 @@ export function useDailyOps() {
     upNext,
     timeline,
     isEmpty,
-    attention,
+    findingsToDecide: findingsCount,
     sitePulse,
     validationPulse,
     intelligence,
-    briefing,
-    agenda,
-    waiting,
     inbox: inboxTasks.length,
     inboxTasks,
-    openDecisions,
     complete,
     schedule,
     commit,

@@ -183,6 +183,8 @@ export interface SEOAction {
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
+  /** When the linked task was first created (unindexed). A task the owner later deletes is never recreated. */
+  taskCreatedAt?: string;
 }
 
 export type SEOChangeObject =
@@ -761,7 +763,9 @@ export interface Reminder {
 // decision record. A decision always ends: acted, ignored (with a reason), or
 // explicitly deferred. Nothing is allowed to rot silently.
 
-export type DecisionStatus = "open" | "acted" | "ignored" | "later";
+// "cleared": the source no longer reports the problem (set automatically by the
+// signal sweep). Older app versions simply do not list it.
+export type DecisionStatus = "open" | "acted" | "ignored" | "later" | "cleared";
 export type DecisionSource =
   | "seo"
   | "mention"
@@ -798,6 +802,16 @@ export interface Decision {
   createdAt: string;
   updatedAt: string;
   resolvedAt?: string;
+  /** Local day (YYYY-MM-DD) the evidence was last observed. Unindexed; written at most daily. */
+  lastSeenOn?: string;
+  /** Set when this row was a cross-device copy of another finding (kept, never deleted). */
+  mergedInto?: string;
+  /**
+   * Device-local provider findings (Cloudflare, WordPress, Search): time of the
+   * newest reading that reported or cleared this. Unindexed. An older reading on
+   * any device never clears or reopens it, so two devices never undo each other.
+   */
+  evidenceAt?: string;
 }
 
 // ─── Audit history ───────────────────────────────────────────────────────────

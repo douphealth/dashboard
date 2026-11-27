@@ -5,6 +5,9 @@ import { useServerFn } from "@tanstack/react-start";
 import { getSearchPerformance } from "@/lib/growthData.functions";
 import { mergeDaily, pctChange, quickWins, sumTotals, type Engine, type SearchPerformance, type SiteSearch } from "@/lib/searchPerformance";
 import { readOwnerPasscode } from "@/lib/ownerPasscode";
+import { writeSnapshot } from "@/lib/snapshotCache";
+
+const SEARCH_SNAPSHOT_KEY = "private:search-performance-v1";
 import OwnerUnlock from "@/components/OwnerUnlock";
 import RankCheckPanel from "./RankCheckPanel";
 import { Delta, Kpi, Segmented, Spark, chartTooltip, nf, pf } from "./GrowthUI";
@@ -26,7 +29,12 @@ export default function SearchPerformanceDashboard() {
   const run = useCallback(async () => {
     if (!readOwnerPasscode()) { setUnlocked(false); return; }
     setUnlocked(true); setBusy(true); setErr(null);
-    try { setData(await load({ data: { days } })); } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
+    try {
+      const next = await load({ data: { days } });
+      setData(next);
+      // Device-only copy for the automatic findings review (wiped on Lock, never synced).
+      if (next.days === 28) void writeSnapshot(SEARCH_SNAPSHOT_KEY, next);
+    } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
   }, [days, load]);
   useEffect(() => { void run(); }, [run]);
 

@@ -1,10 +1,10 @@
 // ─── Decision Center ─────────────────────────────────────────────────────────
 // Findings from every module are converted into decisions. A decision always
-// ends: Act (creates a linked task), Ignore (with a reason), or Later (dated).
+// ends: Act (creates a linked task), Ignore (with a reason), Later (dated), or
+// Cleared (the source stopped reporting it, set by the automatic signal sweep).
 
 import {
   db,
-  genId,
   type Decision,
   type DecisionSource,
   type SEOIssue,
@@ -16,36 +16,460 @@ import {
   type Website,
 } from "@/lib/db";
 import { logAudit } from "@/lib/audit";
-import { todayISO, addDaysLocal } from "@/lib/overdue";
+import { todayISO, addDaysLocal, fmtLocal } from "@/lib/overdue";
 import { isRotten } from "@/lib/triage";
-import { isRecentIso } from "@/lib/intelligenceQuality";
 import { dueState } from "@/lib/financeLedger";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 import { fingerprint, isSuppressed, isRegression, cooldownFrom } from "@/lib/fingerprint";
 import { externalMentionFilter } from "@/lib/mentionVisibility";
 import { deduplicateStreamItems } from "@/lib/intelligencePresentation";
 import { groupWatchTerms, watchIdentityKey } from "@/lib/watchTerms";
+import { stableBootstrapId } from "@/lib/bootstrapIdentity";
+import { buildIntelligenceCapture, captureTaskIdFor } from "@/lib/intelligenceCapture";
+import { seoActionTaskForIssue } from "@/lib/seoActionTasks";
+import { attributedArticle, canonicalWebUrl, isRecentIso } from "@/lib/intelligenceQuality";
 
 function nowISO() {
   return new Date().toISOString();
 }
 
-async function persist(d: Decision) {
+/**
+ * Save a finding and queue it for cloud sync. Background refreshes pass the
+ * fields they changed, so a sighting never overwrites a decision the owner
+ * made on another device in the meantime.
+ */
+async function persist(d: Decision, fields?: readonly string[]) {
   await db.decisions.put(d);
   try {
-    markCloudRecordDirty("decisions", d.id);
+    markCloudRecordDirty("decisions", d.id, "put", fields);
     queueCloudPush();
   } catch {
     /* offline-safe */
   }
 }
 
+// ─── Identity, scopes and observations ───────────────────────────────────────
+
+/** Days a completed fix gets before the evidence still being seen counts as "did not work". */
+export function reviewDaysFor(groupKey: string): number {
+  const scope = scopeOf(groupKey);
+  if (scope === "seo" || scope === "search" || scope === "search-drop" || scope === "mention")
+    return 14;
+  if (scope === "cf-deploy" || scope === "cf-stuck" || scope === "wp" || scope === "wp-plugins")
+    return 2;
+  return 7;
+}
+
+/** The source family a finding belongs to: the part of its groupKey before the first "|". */
+export function scopeOf(groupKey: string): string {
+  const cut = groupKey.indexOf("|");
+  return cut < 0 ? "" : groupKey.slice(0, cut);
+}
+
+const SCOPE_LABEL: Record<string, string> = {
+  seo: "SEO",
+  mention: "Mentions",
+  "task-rot": "Tasks",
+  sync: "Sync health",
+  "payment-overdue": "Finance",
+  "cf-deploy": "Cloudflare",
+  "cf-stuck": "Cloudflare",
+  wp: "WordPress",
+  "wp-plugins": "WordPress",
+  search: "Search Console and Bing",
+  "search-drop": "Search Console and Bing",
+  "audience-drop": "Audience",
+};
+
+export function scopeLabel(groupKey: string): string {
+  return SCOPE_LABEL[scopeOf(groupKey)] ?? "The source";
+}
+
+/** A page-2 search opportunity: acting on it is never a "fix" that can fail. */
+export function isOpportunity(groupKey: string): boolean {
+  return /^search\|[^|]+\|quick-win$/.test(groupKey);
+}
+
+const ms = (iso: string | undefined) => Date.parse(iso || "");
+const isoOf = (iso: string) => new Date(ms(iso)).toISOString();
+
+/** One observed problem, ready to become (or refresh) a finding. */
+export interface FindingObservation {
+  groupKey: string;
+  /** Other keys the same problem was saved under before (e.g. another stored copy of one article). */
+  aliasKeys?: string[];
+  title: string;
+  context: string;
+  source: DecisionSource;
+  severity: Decision["severity"];
+  websiteId?: string;
+  sourceRef?: string;
+  recommendation?: string;
+  cooldownDays?: number;
+  /** false: still reported (so never cleared) but too old or minor to raise a new finding. */
+  create?: boolean;
+  /** Still reported, but an open finding for it should close with this note. */
+  retireNote?: string;
+  /**
+   * Device-local provider readings only: when the reading behind this
+   * observation was taken. An older reading than the one that last settled the
+   * finding (on any device) never reopens it.
+   */
+  observedAt?: string;
+}
+
+export interface ObservedFindings {
+  observations: FindingObservation[];
+  /** Scopes read completely and untruncated: unobserved findings there may be cleared. */
+  completeScopes: Set<string>;
+  /** groupKey → note: positive evidence (e.g. this device's health is ok) that clears a finding. */
+  positiveClears: Map<string, string>;
+}
+
+const VERIFIED = new Set(["exact-domain", "exact-handle", "anchored-name", "exact-brand"]);
+
+/** Cloudflare Access refused the call: no provider was contacted, so it is not a source failure. */
+export function isAccessRefusal(health: Pick<SyncHealth, "error" | "detail">): boolean {
+  return /Cloudflare Access/i.test(`${health.error ?? ""} ${health.detail ?? ""}`);
+}
+
+/**
+ * Pure observation pass over saved records. Nothing is truncated: the full
+ * observed set is what lets reconcile clear findings safely.
+ */
+export function observeFindings(input: {
+  seoIssues?: SEOIssue[];
+  mentions?: StreamItem[];
+  tasks?: Task[];
+  health?: SyncHealth[];
+  payments?: Payment[];
+  websites?: Website[];
+  watchTerms?: WatchTerm[];
+  /** This device, for device-local sync health. */
+  deviceId?: string;
+  now?: Date;
+}): ObservedFindings {
+  const now = input.now ?? new Date();
+  const today = fmtLocal(now);
+  const observations: FindingObservation[] = [];
+  const completeScopes = new Set<string>();
+  const positiveClears = new Map<string, string>();
+
+  if (input.seoIssues) {
+    completeScopes.add("seo");
+    for (const issue of input.seoIssues) {
+      // In-progress issues are still reported; they just do not need a second prompt.
+      if (issue.status !== "open" && issue.status !== "in-progress") continue;
+      observations.push({
+        groupKey: `seo|${issue.websiteId}|${issue.category}|${issue.title.toLowerCase().slice(0, 60)}`,
+        title: issue.title,
+        context: `SEO ${issue.category} issue observed ${(issue.observedAt || "date not recorded").slice(0, 19)}${issue.url ? ` on ${issue.url}` : ""}.`,
+        source: "seo",
+        severity: issue.severity,
+        websiteId: issue.websiteId,
+        sourceRef: issue.id,
+        recommendation: `Fix ${issue.category} issue: ${issue.title}`,
+        create: issue.status === "open",
+      });
+    }
+  }
+
+  if (input.mentions) {
+    completeScopes.add("mention");
+    // Same rule as the Mentions page: own-site pages and muted publishers are not
+    // external coverage, and copies of one article (e.g. a Google News link and the
+    // publisher URL) are one finding.
+    const external = externalMentionFilter({
+      websites: input.websites ?? [],
+      watchTerms: input.watchTerms,
+    });
+    const watchIdentities = new Map(
+      groupWatchTerms(input.watchTerms ?? []).flatMap((watch) =>
+        watch.memberIds.map((id) => [id, watchIdentityKey(watch)] as const),
+      ),
+    );
+    const siteOfWatch = new Map(
+      (input.watchTerms ?? []).filter((w) => w.websiteId).map((w) => [w.id, w.websiteId!]),
+    );
+    // Every active external mention is still "reported" by Mentions (unverified
+    // ones sit behind a toggle); only verified, recent ones raise a finding.
+    const listed = input.mentions.filter(
+      (m) => m.kind === "mention" && m.status === "active" && external(m),
+    );
+    const byId = new Map(listed.map((m) => [m.id, m]));
+    for (const m of deduplicateStreamItems(listed, watchIdentities)) {
+      const copyKeys = m.memberIds.map((id) => `mention|${byId.get(id)?.url ?? id}`);
+      const groupKey = `mention|${m.url ?? m.id}`;
+      const verified = m.memberIds.some((id) => VERIFIED.has(byId.get(id)?.verification || ""));
+      const recent = isRecentIso(
+        m.dateBasis === "published" ? m.publishedAt : m.discoveredAt,
+        30,
+        now.getTime(),
+      );
+      const title = m.title.slice(0, 80);
+      observations.push({
+        groupKey,
+        aliasKeys: copyKeys.filter((key) => key !== groupKey),
+        title: `Respond to mention: ${title}`,
+        context: `${m.source ?? "Web"} — ${m.url ?? ""}`,
+        source: "mention",
+        severity: "medium",
+        websiteId: siteOfWatch.get(m.sourceId || ""),
+        sourceRef: m.id,
+        recommendation: `Reply, amplify or request a link: ${title}`,
+        create: verified && recent,
+        retireNote: recent ? undefined : "Expired: mention older than 30 days",
+      });
+    }
+  }
+
+  if (input.tasks) {
+    // Overdue tasks are listed on Review and in the email's Overdue list, so they
+    // no longer raise findings. Earlier ones stay open only while still overdue.
+    completeScopes.add("task-rot");
+    for (const t of input.tasks.filter((x) => isRotten(x, today))) {
+      observations.push({
+        groupKey: `task-rot|${t.id}`,
+        title: `Review overdue task: ${t.title.slice(0, 80)}`,
+        context: `The recorded deadline was ${t.dueDate}. Confirm whether to recommit, rewrite, or archive this task.`,
+        source: "task",
+        severity: t.priority,
+        sourceRef: t.id,
+        create: false,
+      });
+    }
+  }
+
+  if (input.health) {
+    // Sync health is per device: a finding names this device, and only a positive
+    // reading on the same device clears it, so devices never undo each other.
+    const device = input.deviceId || "this-device";
+    for (const h of input.health) {
+      if (h.status === "ok") {
+        const note = `Cleared automatically: ${h.label} synced successfully on this device (checked ${today}).`;
+        positiveClears.set(`sync|${device}|${h.id}`, note);
+        positiveClears.set(`sync|${h.id}`, note);
+        continue;
+      }
+      if (h.status !== "error" || isAccessRefusal(h)) continue;
+      observations.push({
+        groupKey: `sync|${device}|${h.id}`,
+        title: `${h.label} is failing to sync`,
+        context: `${(h.error ?? "The last sync attempt failed.").slice(0, 400)}\n\nReported by one of your devices (${device.slice(0, 8)}).`,
+        source: "sync",
+        severity: "high",
+        sourceRef: h.id,
+        recommendation: `Reconnect ${h.label} or stop relying on its data`,
+      });
+    }
+  }
+
+  if (input.payments) {
+    completeScopes.add("payment-overdue");
+    for (const payment of input.payments) {
+      if (dueState(payment, today) !== "overdue") continue;
+      observations.push({
+        groupKey: `payment-overdue|${payment.id}`,
+        title: `Review overdue payment: ${payment.title.slice(0, 80)}`,
+        context: `Your recorded ${payment.type} was due ${payment.dueDate || "on an unspecified date"}. This is a ledger observation, not a bank-confirmed payment failure.`,
+        source: "payment",
+        severity: "medium",
+        sourceRef: payment.id,
+        recommendation: `Verify payment status and update the record for “${payment.title}”.`,
+      });
+    }
+  }
+
+  return { observations, completeScopes, positiveClears };
+}
+
+// ─── Upsert ──────────────────────────────────────────────────────────────────
+
+export type UpsertOutcome =
+  "created" | "changed" | "reopened" | "touched" | "unchanged" | "skipped";
+
+/** The row that owns a groupKey: never a merged copy; the oldest when legacy copies exist. */
+async function canonicalFor(keys: string[]): Promise<Decision | undefined> {
+  const rows: Decision[] = [];
+  for (const key of [...new Set(keys)]) {
+    rows.push(...(await db.decisions.where("groupKey").equals(key).toArray()));
+  }
+  return rows
+    .filter((row) => !row.mergedInto)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))[0];
+}
+
+/** Why a resolved finding should open again, if it should. */
+async function regressionOf(
+  existing: Decision,
+  incoming: Decision["severity"] | undefined,
+  now: Date,
+  observedAt?: string,
+): Promise<"fix-failed" | "regression" | null> {
+  if (existing.status === "acted" && existing.linkedTaskId && !isOpportunity(existing.groupKey)) {
+    const task = await db.tasks.get(existing.linkedTaskId);
+    if (task && !task.deletedAt && !task.archived) {
+      // The follow-up is still being worked on: seeing the problem again is expected.
+      if (task.status !== "done") return null;
+      // A reviewed mention is done: the article staying online is not a failed fix.
+      if (scopeOf(existing.groupKey) === "mention") return null;
+      const doneAt = Date.parse(task.completedAt || "");
+      const waitMs = reviewDaysFor(existing.groupKey) * 86_400_000;
+      if (Number.isFinite(doneAt) && now.getTime() - doneAt < waitMs) return null;
+      // A reading taken before the fix was finished says nothing about the fix.
+      if (observedAt && Number.isFinite(doneAt) && ms(observedAt) <= doneAt) return null;
+      return "fix-failed";
+    }
+  }
+  return isRegression(existing, incoming, now) ? "regression" : null;
+}
+
+async function applyFinding(
+  input: FindingObservation & { options?: string[]; fingerprintParts?: unknown[] },
+  opts: { allowCreate?: boolean; now?: Date } = {},
+): Promise<{ id: string | null; outcome: UpsertOutcome }> {
+  const now = opts.now ?? new Date();
+  const today = fmtLocal(now);
+  const stamp = now.toISOString();
+  const groupKey = input.groupKey;
+  const existing = await canonicalFor([groupKey, ...(input.aliasKeys ?? [])]);
+
+  if (existing) {
+    // Device-local readings are ordered by when they were taken: one that is not
+    // newer than the reading that last settled this finding is old news.
+    const observedAt =
+      input.observedAt && Number.isFinite(ms(input.observedAt))
+        ? isoOf(input.observedAt)
+        : undefined;
+    const stale =
+      !!observedAt && !!existing.evidenceAt && ms(observedAt) <= ms(existing.evidenceAt);
+    // Already cleared by a newer reading (possibly on another device): leave it.
+    if (stale && existing.status === "cleared") return { id: existing.id, outcome: "unchanged" };
+
+    // A sighting is counted once per local day; that alone never bumps updatedAt.
+    const seen: Partial<Decision> = {
+      ...(existing.lastSeenOn === today
+        ? {}
+        : { lastSeenOn: today, occurrences: (existing.occurrences || 0) + 1 }),
+      ...(observedAt && !stale ? { evidenceAt: observedAt } : {}),
+    };
+    const seenFields = Object.keys(seen);
+    const touched = seenFields.length > 0;
+
+    // Still listed but too old to act on (an expired mention): count it, never reopen it.
+    if (existing.status !== "open" && input.retireNote) {
+      if (!touched) return { id: existing.id, outcome: "unchanged" };
+      await persist({ ...existing, ...seen }, seenFields);
+      return { id: existing.id, outcome: "touched" };
+    }
+
+    if (existing.status !== "open") {
+      const deferredDue =
+        existing.status === "later" && !isSuppressed(existing, now) && !!existing.deferUntil;
+      const why =
+        deferredDue || stale ? null : await regressionOf(existing, input.severity, now, observedAt);
+      if (!deferredDue && !why) {
+        if (!touched) return { id: existing.id, outcome: "unchanged" };
+        await persist({ ...existing, ...seen }, seenFields);
+        return { id: existing.id, outcome: "touched" };
+      }
+      const reopened: Decision = {
+        ...existing,
+        ...seen,
+        status: "open",
+        regressions: (existing.regressions ?? 0) + (why ? 1 : 0),
+        context: input.context || existing.context,
+        recommendation: input.recommendation ?? existing.recommendation,
+        severity: input.severity ?? existing.severity,
+        websiteId: existing.websiteId ?? input.websiteId,
+        cooldownUntil: undefined,
+        deferUntil: undefined,
+        resolvedAt: undefined,
+        resolutionNote:
+          why === "fix-failed"
+            ? `Fix did not work: ${scopeLabel(groupKey)} still reports this after the follow-up task was completed.`
+            : undefined,
+        updatedAt: stamp,
+      };
+      await persist(reopened);
+      if (why) {
+        await logAudit({
+          action: "decision",
+          collection: "decisions",
+          recordId: reopened.id,
+          label: `${why === "fix-failed" ? "Fix did not work" : "Regression"}: ${reopened.title}`,
+          detail: `Seen again after being resolved (${reopened.occurrences}x)`,
+        });
+      }
+      return { id: reopened.id, outcome: "reopened" };
+    }
+
+    const material =
+      (input.severity ?? existing.severity) !== existing.severity ||
+      (input.context || existing.context) !== existing.context ||
+      (input.recommendation ?? existing.recommendation) !== existing.recommendation ||
+      (!existing.websiteId && !!input.websiteId);
+    if (!material && !touched) return { id: existing.id, outcome: "unchanged" };
+    await persist(
+      {
+        ...existing,
+        ...seen,
+        context: input.context || existing.context,
+        recommendation: input.recommendation ?? existing.recommendation,
+        severity: input.severity ?? existing.severity,
+        websiteId: existing.websiteId ?? input.websiteId,
+        ...(material ? { updatedAt: stamp } : {}),
+      },
+      material
+        ? [...seenFields, "context", "recommendation", "severity", "websiteId", "updatedAt"]
+        : seenFields,
+    );
+    return { id: existing.id, outcome: material ? "changed" : "touched" };
+  }
+
+  if (opts.allowCreate === false || input.create === false) return { id: null, outcome: "skipped" };
+
+  const d: Decision = {
+    // Same problem, same id on every device, so two devices never keep two copies.
+    id: await stableBootstrapId("decision-v1", groupKey),
+    title: input.title,
+    context: input.context,
+    source: input.source,
+    sourceRef: input.sourceRef,
+    websiteId: input.websiteId,
+    severity: input.severity ?? "medium",
+    recommendation: input.recommendation,
+    options: input.options,
+    status: "open",
+    groupKey,
+    occurrences: 1,
+    regressions: 0,
+    cooldownDays: input.cooldownDays,
+    lastSeenOn: today,
+    ...(input.observedAt && Number.isFinite(ms(input.observedAt))
+      ? { evidenceAt: isoOf(input.observedAt) }
+      : {}),
+    createdAt: stamp,
+    updatedAt: stamp,
+  };
+  await persist(d);
+  await logAudit({
+    action: "decision",
+    collection: "decisions",
+    recordId: d.id,
+    label: `New decision: ${d.title}`,
+  });
+  return { id: d.id, outcome: "created" };
+}
+
 /**
  * Create or merge a finding into a decision.
  *
  * Identity is the fingerprint (`groupKey`), so the same underlying problem
- * seen by ten scans stays exactly one decision. Resolved decisions stay quiet
- * during their cooldown and only reopen as an explicit regression.
+ * seen by ten scans stays exactly one decision with one id on every device.
+ * A rescan that sees nothing new writes nothing; a sighting is counted at
+ * most once a day. Resolved decisions stay quiet during their cooldown and
+ * only reopen as an explicit regression.
  */
 export async function upsertDecision(input: {
   title: string;
@@ -65,113 +489,284 @@ export async function upsertDecision(input: {
   const groupKey =
     input.groupKey ??
     fingerprint(input.source, input.fingerprintParts ?? [input.title, input.websiteId]);
-  const existing = await db.decisions.where("groupKey").equals(groupKey).first();
-
-  if (existing) {
-    // Suppressed: still counted, never re-surfaced.
-    if (isSuppressed(existing) && !isRegression(existing, input.severity)) {
-      await persist({ ...existing, occurrences: existing.occurrences + 1, updatedAt: nowISO() });
-      return existing.id;
-    }
-
-    const resolved = existing.status === "acted" || existing.status === "ignored";
-    const regression = resolved && isRegression(existing, input.severity);
-    if (resolved && !regression) {
-      await persist({ ...existing, occurrences: existing.occurrences + 1, updatedAt: nowISO() });
-      return existing.id;
-    }
-
-    const merged: Decision = {
-      ...existing,
-      status: "open",
-      occurrences: existing.occurrences + 1,
-      regressions: (existing.regressions ?? 0) + (regression ? 1 : 0),
-      context: input.context || existing.context,
-      recommendation: input.recommendation ?? existing.recommendation,
-      severity: input.severity ?? existing.severity,
-      cooldownUntil: undefined,
-      deferUntil: undefined,
-      resolvedAt: undefined,
-      updatedAt: nowISO(),
-    };
-    await persist(merged);
-    if (regression) {
-      await logAudit({
-        action: "decision",
-        collection: "decisions",
-        recordId: merged.id,
-        label: `Regression: ${merged.title}`,
-        detail: `Seen again after being resolved (${merged.occurrences}x)`,
-      });
-    }
-    return merged.id;
-  }
-
-  const d: Decision = {
-    id: genId(),
-    title: input.title,
-    context: input.context,
-    source: input.source,
-    sourceRef: input.sourceRef,
-    websiteId: input.websiteId,
-    severity: input.severity ?? "medium",
-    recommendation: input.recommendation,
-    options: input.options,
-    status: "open",
+  const result = await applyFinding({
+    ...input,
     groupKey,
-    occurrences: 1,
-    regressions: 0,
-    cooldownDays: input.cooldownDays,
-    createdAt: nowISO(),
-    updatedAt: nowISO(),
-  };
-  await persist(d);
-  await logAudit({
-    action: "decision",
-    collection: "decisions",
-    recordId: d.id,
-    label: `New decision: ${d.title}`,
+    severity: input.severity ?? "medium",
   });
-  return d.id;
+  return result.id!;
 }
 
-/** Act: turns the decision into a real, dated, linked task. */
+const SEVERITY_ORDER: Record<Decision["severity"], number> = {
+  critical: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+};
+
+/**
+ * Apply observations. New findings are created most-severe first, at most
+ * `maxNew` per pass; the rest wait for the next pass. Existing ones are always refreshed.
+ */
+export async function applyObservations(
+  observations: FindingObservation[],
+  opts: { maxNew?: number; now?: Date } = {},
+): Promise<{ created: number; changed: number; reopened: number; deferred: number }> {
+  const ordered = [...observations].sort(
+    (a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity],
+  );
+  const counts = { created: 0, changed: 0, reopened: 0, deferred: 0 };
+  for (const observation of ordered) {
+    const room = opts.maxNew === undefined || counts.created < opts.maxNew;
+    const { outcome } = await applyFinding(observation, { allowCreate: room, now: opts.now });
+    if (outcome === "created") counts.created++;
+    else if (outcome === "changed") counts.changed++;
+    else if (outcome === "reopened") counts.reopened++;
+    else if (outcome === "skipped" && !room && observation.create !== false) counts.deferred++;
+  }
+  return counts;
+}
+
+// ─── Reconcile ───────────────────────────────────────────────────────────────
+
+/** The time of the device-local reading that covered this groupKey, if any. */
+function readingFor(groupKey: string, readings: ReadonlyMap<string, string>): string | undefined {
+  let at: string | undefined;
+  for (const [entry, time] of readings) {
+    const covers = groupKey === entry || (entry.endsWith("|") && groupKey.startsWith(entry));
+    if (covers && Number.isFinite(ms(time)) && (!at || ms(time) > ms(at))) at = time;
+  }
+  return at;
+}
+
+/** A reading may clear a finding only if it is newer than every sighting of it, on any device. */
+function readingIsNewer(readAt: string, d: Decision): boolean {
+  if (d.evidenceAt) return ms(readAt) > ms(d.evidenceAt);
+  // Rows saved before reading times were recorded: compare whole days only.
+  const lastSeen = d.lastSeenOn || fmtLocal(new Date(d.createdAt));
+  return fmtLocal(new Date(ms(readAt))) > lastSeen;
+}
+
+/**
+ * Close findings whose source no longer reports them. Only scopes that were
+ * read completely may clear (never on partial or failed data), and positive
+ * evidence clears device-local findings. Ignored findings keep the owner's call;
+ * nothing is deleted.
+ */
+export async function reconcileDecisions(input: {
+  observations: FindingObservation[];
+  /** Shared (synced) sources read completely, e.g. "seo". */
+  completeScopes: ReadonlySet<string>;
+  /**
+   * Device-local readings: exact groupKey, or a prefix ending in "|" (one site's
+   * fresh WordPress check: "wp|site-a|"), mapped to when the reading was taken.
+   * Only findings last seen before that time clear.
+   */
+  completePrefixes?: ReadonlyMap<string, string>;
+  positiveClears?: ReadonlyMap<string, string>;
+  now?: Date;
+}): Promise<number> {
+  const readings = input.completePrefixes ?? new Map<string, string>();
+  const now = input.now ?? new Date();
+  const today = fmtLocal(now);
+  const observed = new Set<string>();
+  const retire = new Map<string, string>();
+  for (const o of input.observations) {
+    for (const key of [o.groupKey, ...(o.aliasKeys ?? [])]) {
+      observed.add(key);
+      if (o.retireNote) retire.set(key, o.retireNote);
+    }
+  }
+  let cleared = 0;
+  for (const d of await db.decisions.toArray()) {
+    if (d.mergedInto || !["open", "later", "acted"].includes(d.status)) continue;
+    let note: string | undefined;
+    let evidenceAt: string | undefined;
+    if (input.positiveClears?.has(d.groupKey)) note = input.positiveClears.get(d.groupKey);
+    else if (observed.has(d.groupKey)) {
+      if (d.status !== "acted") note = retire.get(d.groupKey);
+    } else if (input.completeScopes.has(scopeOf(d.groupKey))) {
+      note = `Cleared automatically: ${scopeLabel(d.groupKey)} no longer reports this (checked ${today}).`;
+    } else {
+      const readAt = readingFor(d.groupKey, readings);
+      if (readAt && readingIsNewer(readAt, d)) {
+        evidenceAt = isoOf(readAt);
+        note = `Cleared automatically: ${scopeLabel(d.groupKey)} no longer reports this (checked ${fmtLocal(new Date(ms(readAt)))}).`;
+      }
+    }
+    if (!note) continue;
+    await persist({
+      ...d,
+      status: "cleared",
+      resolutionNote: note,
+      resolvedAt: now.toISOString(),
+      deferUntil: undefined,
+      cooldownUntil: undefined,
+      ...(evidenceAt ? { evidenceAt } : {}),
+      updatedAt: now.toISOString(),
+    });
+    await logAudit({
+      action: "decision",
+      collection: "decisions",
+      recordId: d.id,
+      label: `Cleared: ${d.title}`,
+      detail: note,
+    });
+    cleared++;
+  }
+  return cleared;
+}
+
+/**
+ * Legacy findings had random ids, so two devices could each save one for the
+ * same problem. Keep the oldest as the finding, give it the newest decision,
+ * and mark the others as merged copies (kept, never deleted).
+ */
+export async function mergeDuplicateDecisions(now: Date = new Date()): Promise<number> {
+  const groups = new Map<string, Decision[]>();
+  for (const d of await db.decisions.toArray()) {
+    if (d.mergedInto || !d.groupKey) continue;
+    groups.set(d.groupKey, [...(groups.get(d.groupKey) ?? []), d]);
+  }
+  let merged = 0;
+  const stamp = now.toISOString();
+  for (const rows of groups.values()) {
+    if (rows.length < 2) continue;
+    const [keep, ...copies] = [...rows].sort(
+      (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
+    );
+    const newest = [...rows].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    const lifecycle =
+      newest.id !== keep.id && newest.updatedAt > keep.updatedAt
+        ? {
+            status: newest.status,
+            linkedTaskId: newest.linkedTaskId ?? keep.linkedTaskId,
+            resolvedAt: newest.resolvedAt,
+            resolutionNote: newest.resolutionNote,
+            cooldownUntil: newest.cooldownUntil,
+            deferUntil: newest.deferUntil,
+            updatedAt: stamp,
+          }
+        : {};
+    await persist({
+      ...keep,
+      ...lifecycle,
+      occurrences: Math.max(...rows.map((r) => r.occurrences || 0)),
+    });
+    for (const copy of copies) {
+      await persist({
+        ...copy,
+        status: "cleared",
+        mergedInto: keep.id,
+        resolutionNote: `Merged duplicate of ${keep.id}`,
+        resolvedAt: copy.resolvedAt ?? stamp,
+        updatedAt: stamp,
+      });
+      merged++;
+    }
+  }
+  return merged;
+}
+
+/**
+ * An existing task that already is this finding's follow-up, so acting never
+ * creates a second task for the same thing:
+ * - an overdue-task finding: the task itself
+ * - an SEO issue with a planned SEO action: that action's task
+ * - a mention: the Mentions "Capture" task for that article (created if missing)
+ */
+async function existingFollowUp(
+  finding: Decision,
+  due: string,
+): Promise<{ id: string; create?: Task } | null> {
+  if (finding.source === "task" && finding.sourceRef) return { id: finding.sourceRef };
+  if (finding.source === "seo" && finding.sourceRef) {
+    // An SEO action planned for this issue already has its task.
+    const id = await seoActionTaskForIssue(finding.websiteId, finding.sourceRef);
+    return id ? { id } : null;
+  }
+  if (finding.source === "mention" && finding.sourceRef) {
+    const item = await db.streamItems.get(finding.sourceRef);
+    if (!item || item.kind !== "mention") return null;
+    const watches = await db.watchTerms.toArray();
+    const identities = new Map(watches.map((watch) => [watch.id, watchIdentityKey(watch)]));
+    const id = await captureTaskIdFor(item, identities);
+    const websiteId =
+      finding.websiteId || watches.find((watch) => watch.id === item.sourceId)?.websiteId || "";
+    for (const candidate of [id, `intel-capture-${item.id}`]) {
+      const existing = await db.tasks.get(candidate);
+      if (existing && !existing.deletedAt) return { id: candidate };
+    }
+    const capture = buildIntelligenceCapture(attributedArticle(item), nowISO(), websiteId);
+    return {
+      id,
+      create: {
+        ...capture,
+        id,
+        priority: finding.severity,
+        scheduledAt: due,
+        reviewAt: due,
+        inbox: false,
+        touchedAt: todayISO(),
+      },
+    };
+  }
+  return null;
+}
+
+/** Act: turns the decision into a real, dated, linked task (or links the one that exists). */
 export async function actOnDecision(
   decision: Decision,
   opts?: { dueInDays?: number },
 ): Promise<string> {
   const due = addDaysLocal(todayISO(), opts?.dueInDays ?? 1);
+  const reuse =
+    decision.source === "task" || decision.source === "mention" || decision.source === "seo"
+      ? await existingFollowUp(decision, due)
+      : null;
   const result = await db.transaction("rw", db.decisions, db.tasks, async () => {
     const current = await db.decisions.get(decision.id);
     if (!current) throw new Error("This finding no longer exists. Refresh the findings list.");
     const linked = current.linkedTaskId ? await db.tasks.get(current.linkedTaskId) : undefined;
     if (linked && !linked.deletedAt && current.status === "acted")
-      return { id: linked.id, changed: false };
+      return { id: linked.id, changed: false, created: false };
     if (current.status !== "open")
       throw new Error("This finding has already changed. Review its current status before acting.");
-    const taskId =
-      linked && !linked.deletedAt && !linked.archived && linked.status !== "done"
-        ? linked.id
-        : linked
-          ? `finding-task-${current.id}-${fingerprint("followup", [linked.id, linked.completedAt || linked.createdAt])}`
-          : `finding-task-${current.id}-${current.regressions || 0}`;
-    if (!linked || taskId !== linked.id) {
-      const task: Task = {
-        id: taskId,
-        title: current.recommendation?.slice(0, 140) || current.title,
-        priority: current.severity,
-        status: "todo",
-        dueDate: "",
-        scheduledAt: due,
-        reviewAt: due,
-        category: current.source,
-        description: `${current.context}\n\nFrom Findings (${current.source}). Planned for ${due}; confirm any real deadline separately.`,
-        linkedProject: current.websiteId ?? "",
-        subtasks: [],
-        createdAt: nowISO(),
-        touchedAt: todayISO(),
-      };
-      await db.tasks.put(task);
+    const reusable = reuse && !linked ? await db.tasks.get(reuse.id) : undefined;
+    let created = false;
+    let taskId: string;
+    if (reuse && !linked && (reusable ? !reusable.deletedAt : reuse.create)) {
+      taskId = reuse.id;
+      if (!reusable && reuse.create) {
+        await db.tasks.put(reuse.create);
+        created = true;
+      }
+    } else {
+      taskId =
+        linked && !linked.deletedAt && !linked.archived && linked.status !== "done"
+          ? linked.id
+          : linked
+            ? `finding-task-${current.id}-${fingerprint("followup", [linked.id, linked.completedAt || linked.createdAt])}`
+            : `finding-task-${current.id}-${current.regressions || 0}`;
+      if (!linked || taskId !== linked.id) {
+        const task: Task = {
+          id: taskId,
+          title: current.recommendation?.slice(0, 140) || current.title,
+          priority: current.severity,
+          status: "todo",
+          dueDate: "",
+          scheduledAt: due,
+          reviewAt: due,
+          category: current.source,
+          description: `${current.context}\n\nFrom Findings (${current.source}). Planned for ${due}; confirm any real deadline separately.`,
+          linkedProject: current.websiteId ?? "",
+          subtasks: [],
+          createdAt: nowISO(),
+          touchedAt: todayISO(),
+        };
+        await db.tasks.put(task);
+        created = true;
+      }
     }
     await db.decisions.put({
       ...current,
@@ -181,10 +776,10 @@ export async function actOnDecision(
       cooldownUntil: cooldownFrom(current.cooldownDays ?? 7),
       updatedAt: nowISO(),
     });
-    return { id: taskId, changed: true };
+    return { id: taskId, changed: true, created };
   });
   if (result.changed) {
-    markCloudRecordDirty("tasks", result.id);
+    if (result.created) markCloudRecordDirty("tasks", result.id);
     markCloudRecordDirty("decisions", decision.id);
     queueCloudPush();
     await logAudit({
@@ -192,10 +787,71 @@ export async function actOnDecision(
       collection: "decisions",
       recordId: decision.id,
       label: `Acted: ${decision.title}`,
-      detail: `Task linked and planned for ${due}`,
+      detail: result.created ? `Task linked and planned for ${due}` : "Linked to the existing task",
     });
   }
   return result.id;
+}
+
+/**
+ * The Mentions "Capture" action made the follow-up task for an article: mark
+ * that article's open finding (saved under any stored copy's URL) as acted.
+ */
+export async function linkMentionFindingsToTask(urls: string[], taskId: string): Promise<number> {
+  let linked = 0;
+  const stamp = nowISO();
+  for (const key of [...new Set(urls.map((url) => `mention|${url}`))]) {
+    for (const d of await db.decisions.where("groupKey").equals(key).toArray()) {
+      if (d.mergedInto || (d.status !== "open" && d.status !== "later")) continue;
+      await persist({
+        ...d,
+        status: "acted",
+        linkedTaskId: taskId,
+        resolvedAt: stamp,
+        deferUntil: undefined,
+        cooldownUntil: cooldownFrom(d.cooldownDays ?? 7),
+        updatedAt: stamp,
+      });
+      linked++;
+    }
+  }
+  return linked;
+}
+
+/**
+ * Home's "Create finding" on an intelligence card: the same identity the
+ * automatic review uses, so one mention or story is one finding.
+ */
+export function intelFindingInput(
+  item: StreamItem,
+  website?: { id: string; name: string },
+  watchWebsiteId?: string,
+): FindingObservation {
+  if (item.kind === "mention") {
+    const title = item.title.slice(0, 80);
+    return {
+      groupKey: `mention|${item.url ?? item.id}`,
+      title: `Respond to mention: ${title}`,
+      context: `${item.source ?? "Web"} — ${item.url ?? ""}`,
+      source: "mention",
+      severity: "medium",
+      websiteId: watchWebsiteId || website?.id,
+      sourceRef: item.id,
+      recommendation: `Reply, amplify or request a link: ${title}`,
+    };
+  }
+  return {
+    groupKey: `story|${canonicalWebUrl(item.url)}`,
+    title: item.title.slice(0, 140),
+    context: `${website ? `Matches ${website.name}. ` : ""}Source: ${item.source ?? "Web"} — ${item.url}`,
+    source: "site",
+    severity: "medium",
+    websiteId: website?.id,
+    sourceRef: item.id,
+    recommendation: website
+      ? `Decide whether ${website.name} should cover or respond to this story`
+      : "Decide whether this story needs a response",
+  };
 }
 
 export async function ignoreDecision(decision: Decision, reason: string): Promise<void> {
@@ -217,6 +873,32 @@ export async function ignoreDecision(decision: Decision, reason: string): Promis
     recordId: decision.id,
     label: `Ignored: ${decision.title}`,
     detail: reason,
+  });
+}
+
+/**
+ * Reopen a resolved finding (the Findings page's Reopen). A merged copy is
+ * not a finding of its own: its problem lives on the row it was merged into.
+ */
+export async function reopenDecision(decision: Decision): Promise<void> {
+  const current = await db.decisions.get(decision.id);
+  if (!current) throw new Error("This finding no longer exists. Refresh the findings list.");
+  if (current.mergedInto)
+    throw new Error("This is a merged copy of another finding. Reopen that finding instead.");
+  if (current.status === "open") return;
+  await persist({
+    ...current,
+    status: "open",
+    deferUntil: undefined,
+    cooldownUntil: undefined,
+    resolvedAt: undefined,
+    updatedAt: nowISO(),
+  });
+  await logAudit({
+    action: "decision",
+    collection: "decisions",
+    recordId: current.id,
+    label: `Reopened: ${current.title}`,
   });
 }
 
@@ -248,6 +930,7 @@ export async function reopenDueDecisions(): Promise<number> {
 
 // ─── Finding → decision generators ───────────────────────────────────────────
 
+/** Turn saved records into findings (no creation cap; the sweep applies one). */
 export async function generateDecisions(input: {
   seoIssues?: SEOIssue[];
   mentions?: StreamItem[];
@@ -257,118 +940,19 @@ export async function generateDecisions(input: {
   /** Portfolio sites and watch rules, so mentions hidden on Mentions are skipped here too. */
   websites?: Website[];
   watchTerms?: WatchTerm[];
+  deviceId?: string;
 }): Promise<number> {
-  let created = 0;
-  const before = await db.decisions.count();
+  const { observations } = observeFindings(input);
+  return (await applyObservations(observations)).created;
+}
 
-  for (const issue of input.seoIssues ?? []) {
-    if (issue.status !== "open") continue;
-    await upsertDecision({
-      title: issue.title,
-      context: `SEO ${issue.category} issue observed ${(issue.observedAt || "date not recorded").slice(0, 19)}${issue.url ? ` on ${issue.url}` : ""}.`,
-      source: "seo",
-      severity: issue.severity,
-      websiteId: issue.websiteId,
-      sourceRef: issue.id,
-      groupKey: `seo|${issue.websiteId}|${issue.category}|${issue.title.toLowerCase().slice(0, 60)}`,
-      recommendation: `Fix ${issue.category} issue: ${issue.title}`,
-      options: ["Fix now", "Schedule for this week", "Accept as-is"],
-    });
-  }
-
-  // Same rule as the Mentions page: own-site pages and muted publishers are not
-  // external coverage, and copies of one article (e.g. a Google News link and the
-  // publisher URL) are one finding.
-  const external = externalMentionFilter({
-    websites: input.websites ?? [],
-    watchTerms: input.watchTerms,
-  });
-  const watchIdentities = new Map(
-    groupWatchTerms(input.watchTerms ?? []).flatMap((watch) =>
-      watch.memberIds.map((id) => [id, watchIdentityKey(watch)] as const),
-    ),
-  );
-  const candidates = (input.mentions ?? []).filter(
-    (m) =>
-      m.kind === "mention" &&
-      m.status === "active" &&
-      ["exact-domain", "exact-handle", "anchored-name", "exact-brand"].includes(
-        m.verification || "",
-      ) &&
-      isRecentIso(m.dateBasis === "published" ? m.publishedAt : m.discoveredAt, 30) &&
-      external(m),
-  );
-  const byId = new Map(candidates.map((m) => [m.id, m]));
-  const actionableMentions = deduplicateStreamItems(candidates, watchIdentities)
-    .sort((a, b) => b.discoveredAt.localeCompare(a.discoveredAt))
-    .slice(0, 40);
-  for (const m of actionableMentions) {
-    // A finding saved earlier for any stored copy keeps its identity.
-    const copyKeys = m.memberIds.map((id) => {
-      const copy = byId.get(id);
-      return `mention|${copy?.url ?? id}`;
-    });
-    let groupKey = `mention|${m.url ?? m.id}`;
-    for (const key of [groupKey, ...copyKeys]) {
-      if (await db.decisions.where("groupKey").equals(key).first()) {
-        groupKey = key;
-        break;
-      }
-    }
-    await upsertDecision({
-      title: `Respond to mention: ${m.title.slice(0, 80)}`,
-      context: `${m.source ?? "Web"} — ${m.url ?? ""}`,
-      source: "mention",
-      severity: "medium",
-      sourceRef: m.id,
-      groupKey,
-      recommendation: "Review the mention and decide whether to reply, amplify, or ignore.",
-      options: ["Reply", "Amplify", "Ignore"],
-    });
-  }
-
-  for (const t of (input.tasks ?? []).filter((x) => isRotten(x))) {
-    await upsertDecision({
-      title: `Review overdue task: ${t.title.slice(0, 80)}`,
-      context: `The recorded deadline was ${t.dueDate}. Confirm whether to recommit, rewrite, or archive this task.`,
-      source: "task",
-      severity: t.priority,
-      sourceRef: t.id,
-      groupKey: `task-rot|${t.id}`,
-      recommendation: `Re-plan or drop "${t.title}"`,
-      options: ["Re-schedule", "Break into smaller task", "Drop it"],
-    });
-  }
-
-  for (const h of input.health ?? []) {
-    if (h.status !== "error") continue;
-    await upsertDecision({
-      title: `${h.label} is failing to sync`,
-      context: h.error ?? "The last sync attempt failed.",
-      source: "sync",
-      severity: "high",
-      sourceRef: h.id,
-      groupKey: `sync|${h.id}`,
-      recommendation: `Reconnect ${h.label} or stop relying on its data`,
-      options: ["Reconnect", "Retry", "Disable source"],
-    });
-  }
-
-  for (const payment of input.payments ?? []) {
-    if (dueState(payment, todayISO()) !== "overdue") continue;
-    await upsertDecision({
-      title: `Review overdue payment: ${payment.title.slice(0, 80)}`,
-      context: `Your recorded ${payment.type} was due ${payment.dueDate || "on an unspecified date"}. This is a ledger observation, not a bank-confirmed payment failure.`,
-      source: "payment",
-      severity: "medium",
-      sourceRef: payment.id,
-      groupKey: `payment-overdue|${payment.id}`,
-      recommendation: `Verify payment status and update the record for “${payment.title}”.`,
-    });
-  }
-
-  created = (await db.decisions.count()) - before;
-  return created;
+/** Findings waiting for the owner's call: open ones and deferred ones now due. */
+export function findingsToDecide(decisions: readonly Decision[], today: string): number {
+  return decisions.filter(
+    (d) =>
+      !d.mergedInto &&
+      (d.status === "open" || (d.status === "later" && (d.deferUntil ?? today) <= today)),
+  ).length;
 }
 
 export const SEVERITY_STYLE: Record<Decision["severity"], string> = {

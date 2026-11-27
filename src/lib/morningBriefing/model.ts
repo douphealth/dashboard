@@ -24,6 +24,7 @@ import type { AudienceReading } from "../db";
 import { buildNicheProfiles, compileTopics, effectiveStoryTime, HIGH_PRIORITY, mentionIdentityRelevance, scoreStory } from "../intelligenceScore";
 import { externalMentionFilter } from "../mentionVisibility";
 import { isSecretKey } from "../secrets";
+import { failedCheckListed } from "../failedChecks";
 
 type Rec = Record<string, unknown>;
 
@@ -455,8 +456,17 @@ export function buildMorningBriefing(
     .sort((a, b) => b.streak - a.streak)
     .slice(0, 8);
 
-  const decisions = source.decisions
-    .filter((d) => str(d.title) && (d.status === "open" || (d.status === "later" && isoDay(d.deferUntil) && isoDay(d.deferUntil) <= today)))
+  // One line per finding identity (two devices could each save one before ids were
+  // stable; the newest copy wins). Overdue-task findings repeat the Overdue list.
+  const newestByIdentity = new Map<string, Rec>();
+  for (const d of source.decisions) {
+    if (!str(d.title) || d.source === "task" || str(d.mergedInto)) continue;
+    if (!(d.status === "open" || (d.status === "later" && isoDay(d.deferUntil) && isoDay(d.deferUntil) <= today))) continue;
+    const identity = str(d.groupKey) || str(d.id);
+    const held = newestByIdentity.get(identity);
+    if (!held || str(d.updatedAt) > str(held.updatedAt)) newestByIdentity.set(identity, d);
+  }
+  const decisions = [...newestByIdentity.values()]
     .sort((a, b) => (SEVERITY_RANK[str(a.severity)] ?? 9) - (SEVERITY_RANK[str(b.severity)] ?? 9))
     .slice(0, 4)
     .map((d) => ({ title: str(d.title).slice(0, 140), severity: str(d.severity) || "medium", recommendation: str(d.recommendation).slice(0, 220) || undefined }));
@@ -470,7 +480,7 @@ export function buildMorningBriefing(
     ["critical", "high"].includes(str(i.severity)) && !["resolved", "fixed", "ignored", "closed", "done", "wont-fix"].includes(str(i.status)));
   if (seriousSeo.length) watch.push({ label: `${seriousSeo.length} serious SEO issue${seriousSeo.length === 1 ? "" : "s"} open`,
     detail: seriousSeo.slice(0, 2).map((i) => str(i.title)).join(" · ").slice(0, 200), tone: "amber" });
-  const validationsDue = source.validations.filter((v) => v.status === "failed" ||
+  const validationsDue = source.validations.filter((v) => failedCheckListed(v, source.validations, today) ||
     (isoDay(v.reviewAt) && isoDay(v.reviewAt) <= today && !["passed", "failed"].includes(str(v.status))));
   if (validationsDue.length) watch.push({ label: `${validationsDue.length} change${validationsDue.length === 1 ? "" : "s"} to verify`,
     detail: validationsDue.slice(0, 2).map((v) => str(v.title)).join(" · ").slice(0, 200), tone: "blue" });

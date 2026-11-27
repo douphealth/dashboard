@@ -141,7 +141,7 @@ export default function DashboardHome() {
   const commitmentsDone = ops.commitments.filter(
     (c) => c.raw && (c.raw as { status?: string }).status === "done",
   ).length;
-  const attentionCount = ops.timeline.counts.flags;
+  const findingsCount = ops.findingsToDecide;
   const timedCount = ops.timeline.counts.timed;
   const queuedCount = ops.timeline.counts.untimed;
 
@@ -286,11 +286,11 @@ export default function DashboardHome() {
 
         {!ops.isEmpty && (
           <div className="mc-kpi-grid mc36-kpi-strip" role="navigation" aria-label="Today at a glance">
-            {attentionCount > 0 && (
-              <button type="button" onClick={() => setActiveSection("tasks")} className="mc-kpi-card" data-tone="bad">
+            {findingsCount > 0 && (
+              <button type="button" onClick={() => setActiveSection("decisions")} className="mc-kpi-card" data-tone="bad">
                 <span className="mc-kpi-icon"><AlertTriangle size={15} /></span>
-                <span className="mc-kpi-value">{attentionCount}</span>
-                <span className="mc-kpi-copy"><strong>Needs attention</strong><small>Open tasks that need a decision</small></span>
+                <span className="mc-kpi-value">{findingsCount}</span>
+                <span className="mc-kpi-copy"><strong>Findings to decide</strong><small>Problems found in your sites and sources</small></span>
                 <ArrowUpRight size={13} className="mc-kpi-arrow" />
               </button>
             )}
