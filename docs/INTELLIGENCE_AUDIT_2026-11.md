@@ -105,7 +105,7 @@ This records what the 26 November 2026 audit found, what was fixed, what only th
 - After you change a profile URL, the cut-off between the old and new account uses this device's clock. A clock running fast can hide the new account's first reading until the next refresh.
 - A failed Social performance refresh clears the figures shown before it, rather than keeping them labelled as stale.
 - The stricter niche rule can miss a few real matches written in reverse order (for example "shoes for running" for the niche "running shoes").
-- Without a Google sign-in, a device can still refresh the email's tasks and collected data (owner passcode or Cloudflare Access), but not its calendar: the email keeps the 14 days last read with Google, then says "Calendar not refreshed since …". Reading calendars through their private iCal address, which would need no sign-in, was not built.
+- Without a Google sign-in, a device that has finished a cloud sync can still refresh the email's tasks and collected data (owner passcode or Cloudflare Access), but not its calendar; a browser that never finished one sends nothing: the email keeps the 14 days last read with Google, then says "Calendar not refreshed since …". Reading calendars through their private iCal address, which would need no sign-in, was not built.
 - Fresher web-search coverage for Mentions (DataForSEO Content Analysis and a time-window parameter) waits until those request shapes are confirmed in DataForSEO's documentation.
 
 ## Rollback
