@@ -26,6 +26,7 @@ import { deduplicateStreamItems } from "@/lib/intelligencePresentation";
 import { groupWatchTerms, watchIdentityKey } from "@/lib/watchTerms";
 import { stableBootstrapId } from "@/lib/bootstrapIdentity";
 import { buildIntelligenceCapture, captureTaskIdFor } from "@/lib/intelligenceCapture";
+import { seoActionTaskForIssue } from "@/lib/seoActionTasks";
 import { attributedArticle, canonicalWebUrl, isRecentIso } from "@/lib/intelligenceQuality";
 
 function nowISO() {
@@ -261,7 +262,8 @@ export function observeFindings(input: {
 
 // ─── Upsert ──────────────────────────────────────────────────────────────────
 
-export type UpsertOutcome = "created" | "changed" | "reopened" | "touched" | "unchanged" | "skipped";
+export type UpsertOutcome =
+  "created" | "changed" | "reopened" | "touched" | "unchanged" | "skipped";
 
 /** The row that owns a groupKey: never a merged copy; the oldest when legacy copies exist. */
 async function canonicalFor(keys: string[]): Promise<Decision | undefined> {
@@ -578,6 +580,7 @@ export async function mergeDuplicateDecisions(now: Date = new Date()): Promise<n
  * An existing task that already is this finding's follow-up, so acting never
  * creates a second task for the same thing:
  * - an overdue-task finding: the task itself
+ * - an SEO issue with a planned SEO action: that action's task
  * - a mention: the Mentions "Capture" task for that article (created if missing)
  */
 async function existingFollowUp(
@@ -585,6 +588,11 @@ async function existingFollowUp(
   due: string,
 ): Promise<{ id: string; create?: Task } | null> {
   if (finding.source === "task" && finding.sourceRef) return { id: finding.sourceRef };
+  if (finding.source === "seo" && finding.sourceRef) {
+    // An SEO action planned for this issue already has its task.
+    const id = await seoActionTaskForIssue(finding.websiteId, finding.sourceRef);
+    return id ? { id } : null;
+  }
   if (finding.source === "mention" && finding.sourceRef) {
     const item = await db.streamItems.get(finding.sourceRef);
     if (!item || item.kind !== "mention") return null;
@@ -621,7 +629,7 @@ export async function actOnDecision(
 ): Promise<string> {
   const due = addDaysLocal(todayISO(), opts?.dueInDays ?? 1);
   const reuse =
-    decision.source === "task" || decision.source === "mention"
+    decision.source === "task" || decision.source === "mention" || decision.source === "seo"
       ? await existingFollowUp(decision, due)
       : null;
   const result = await db.transaction("rw", db.decisions, db.tasks, async () => {

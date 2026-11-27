@@ -138,7 +138,9 @@ describe("findings engine", () => {
     const rows = await db.decisions.toArray();
     const b = rows.find((d) => d.sourceRef === "b");
     expect(b?.status).toBe("cleared");
-    expect(b?.resolutionNote).toMatch(/^Cleared automatically: SEO no longer reports this \(checked 2026-11-03\)/);
+    expect(b?.resolutionNote).toMatch(
+      /^Cleared automatically: SEO no longer reports this \(checked 2026-11-03\)/,
+    );
     expect(rows.find((d) => d.sourceRef === "a")?.status).toBe("open");
     // Incomplete scope: nothing is cleared.
     await generateDecisions({ seoIssues: [issue("a"), issue("c")] });
@@ -166,7 +168,10 @@ describe("findings engine", () => {
     await generateDecisions({ mentions: [mention(1)] });
     vi.setSystemTime(new Date("2026-12-10T14:00:00Z"));
     const seen = observeFindings({ mentions: [mention(1)] });
-    await reconcileDecisions({ observations: seen.observations, completeScopes: seen.completeScopes });
+    await reconcileDecisions({
+      observations: seen.observations,
+      completeScopes: seen.completeScopes,
+    });
     const [row] = await db.decisions.toArray();
     expect(row.status).toBe("cleared");
     expect(row.resolutionNote).toBe("Expired: mention older than 30 days");

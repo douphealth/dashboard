@@ -21,6 +21,7 @@ import {
 } from "@/lib/decisions";
 import { deviceId } from "@/lib/deviceStatus";
 import { settleFindingValidations } from "@/lib/validations";
+import { reconcileSeoActionTasks } from "@/lib/seoActionTasks";
 import type { CloudStatus } from "@/lib/cloudSync";
 
 export const SWEEP_ROW_ID = "signal-sweep";
@@ -44,6 +45,8 @@ export interface SweepResult {
   validationsOpened: number;
   validationsPassed: number;
   validationsFailed: number;
+  seoTasksBackfilled: number;
+  seoStatusesMirrored: number;
 }
 
 const EMPTY: Omit<SweepResult, "ran"> = {
@@ -57,6 +60,8 @@ const EMPTY: Omit<SweepResult, "ran"> = {
   validationsOpened: 0,
   validationsPassed: 0,
   validationsFailed: 0,
+  seoTasksBackfilled: 0,
+  seoStatusesMirrored: 0,
 };
 
 /** Last completed sweep on this device (ISO), or null. */
@@ -73,8 +78,11 @@ async function sweepOnce(opts: { force?: boolean; now?: Date }): Promise<SweepRe
   }
   const reopened = await reopenDueDecisions();
   const merged = await mergeDuplicateDecisions(now);
-  const [seoIssues, mentions, allTasks, health, payments, websites, watchTerms] =
-    await Promise.all([
+  // SEO actions reach Today and the email as tasks; settle status first so a
+  // completed action task is seen as done below.
+  const seoTasks = await reconcileSeoActionTasks(now);
+  const [seoIssues, mentions, allTasks, health, payments, websites, watchTerms] = await Promise.all(
+    [
       db.seoIssues.toArray(),
       db.streamItems.where("kind").equals("mention").toArray(),
       db.tasks.toArray(),
@@ -82,7 +90,8 @@ async function sweepOnce(opts: { force?: boolean; now?: Date }): Promise<SweepRe
       db.payments.toArray(),
       db.websites.toArray(),
       db.watchTerms.toArray(),
-    ]);
+    ],
+  );
   const tasks: Task[] = allTasks.filter((task) => !task.deletedAt);
   const base = observeFindings({
     seoIssues,
@@ -124,6 +133,8 @@ async function sweepOnce(opts: { force?: boolean; now?: Date }): Promise<SweepRe
     validationsOpened: checks.created,
     validationsPassed: checks.passed,
     validationsFailed: checks.failed,
+    seoTasksBackfilled: seoTasks.backfilled,
+    seoStatusesMirrored: seoTasks.mirrored,
   };
 }
 

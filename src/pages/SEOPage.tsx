@@ -56,6 +56,7 @@ import type {
   SEOSnapshot,
   Website,
 } from "@/lib/db";
+import { ensureSeoActionTask, setSeoActionStatus } from "@/lib/seoActionTasks";
 import { useNavigationStore } from "@/stores/navigationStore";
 import {
   evidenceAgeDays,
@@ -764,7 +765,7 @@ export default function SEOPage() {
       return;
     }
     const now = new Date().toISOString();
-    await addItem("seoActions", {
+    const actionId = await addItem("seoActions", {
       websiteId: actionForm.websiteId,
       title: actionForm.title.trim(),
       priority: actionForm.priority,
@@ -778,17 +779,15 @@ export default function SEOPage() {
       createdAt: now,
       updatedAt: now,
     });
+    // The action also becomes a task, so it shows on Today and in the morning email.
+    await ensureSeoActionTask(actionId);
     setActionOpen(false);
-    toast.success("Action added to the evidence-backed queue.");
+    toast.success("Action added to the queue and to your tasks.");
   };
 
   const setActionStatus = async (action: SEOAction, status: SEOActionStatus) => {
-    const now = new Date().toISOString();
-    await updateItem<SEOAction>("seoActions", action.id, {
-      status,
-      updatedAt: now,
-      completedAt: status === "done" ? now : undefined,
-    });
+    // The linked task changes in the same step, so Today never shows a finished action.
+    await setSeoActionStatus(action.id, status);
     toast.success(`Action marked ${statusLabel(status).toLowerCase()}.`);
   };
 
@@ -802,7 +801,7 @@ export default function SEOPage() {
 
   const createActionFromIssue = async (issue: SEOIssue) => {
     const now = new Date().toISOString();
-    await addItem("seoActions", {
+    const actionId = await addItem("seoActions", {
       websiteId: issue.websiteId,
       title: issue.title,
       priority: issue.severity,
@@ -821,7 +820,8 @@ export default function SEOPage() {
       createdAt: now,
       updatedAt: now,
     });
-    toast.success("Issue copied to the prioritized action queue.");
+    await ensureSeoActionTask(actionId);
+    toast.success("Issue copied to the action queue and your tasks.");
   };
 
   const importEvidence = async () => {

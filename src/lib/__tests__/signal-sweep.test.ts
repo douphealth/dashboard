@@ -169,7 +169,13 @@ describe("sweep scheduling", () => {
       ...overrides,
     };
     const scheduler = startSignalSweepScheduler(deps);
-    return { runs, scheduler, fireTimer: () => timer?.(), visible: () => visible?.(), cloud: (s: "synced" | "syncing") => cloud?.(s) };
+    return {
+      runs,
+      scheduler,
+      fireTimer: () => timer?.(),
+      visible: () => visible?.(),
+      cloud: (s: "synced" | "syncing") => cloud?.(s),
+    };
   }
 
   it("waits for the first paint, then sweeps on visibility, cloud pulls and after collection", () => {

@@ -24,7 +24,9 @@ export function buildIntelligenceCapture(
       item.verificationReason ? `Match evidence: ${item.verificationReason}` : undefined,
       item.summary,
       "Captured from intelligence for review. Publisher claims have not been independently fact-checked.",
-    ].filter(Boolean).join("\n\n"),
+    ]
+      .filter(Boolean)
+      .join("\n\n"),
     linkedProject: websiteId,
     subtasks: [],
     createdAt: capturedAt,
@@ -37,8 +39,12 @@ export function buildIntelligenceCapture(
 /** Capture identity: kind, canonical URL and (for mentions) the watch rule's identity. */
 export function captureIdentityOf(watchIdentities: ReadonlyMap<string, string>, item: StreamItem) {
   return JSON.stringify([
-    item.kind, canonicalWebUrl(item.url), item.kind === "mention"
-      ? watchIdentities.get(item.sourceId || "") || item.sourceId || normalizeIntelText(item.matchedTerm || "")
+    item.kind,
+    canonicalWebUrl(item.url),
+    item.kind === "mention"
+      ? watchIdentities.get(item.sourceId || "") ||
+        item.sourceId ||
+        normalizeIntelText(item.matchedTerm || "")
       : "",
   ]);
 }
