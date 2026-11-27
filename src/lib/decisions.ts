@@ -26,7 +26,7 @@ import { deduplicateStreamItems } from "@/lib/intelligencePresentation";
 import { groupWatchTerms, watchIdentityKey } from "@/lib/watchTerms";
 import { stableBootstrapId } from "@/lib/bootstrapIdentity";
 import { buildIntelligenceCapture, captureTaskIdFor } from "@/lib/intelligenceCapture";
-import { seoActionTaskForIssue } from "@/lib/seoActionTasks";
+import { projectForWebsite, seoActionTaskForIssue } from "@/lib/seoActionTasks";
 import { attributedArticle, canonicalWebUrl, isRecentIso } from "@/lib/intelligenceQuality";
 import { SITE_CHECKS, siteCheckTitle } from "@/lib/backgroundJobs/siteHealth";
 import type { SiteCheckName } from "@/lib/backgroundJobs/results";
@@ -853,6 +853,7 @@ async function existingFollowUp(
       create: {
         ...capture,
         id,
+        linkedProject: await projectForWebsite(websiteId),
         priority: finding.severity,
         scheduledAt: due,
         reviewAt: due,
@@ -874,7 +875,7 @@ export async function actOnDecision(
     decision.source === "task" || decision.source === "mention" || decision.source === "seo"
       ? await existingFollowUp(decision, due)
       : null;
-  const result = await db.transaction("rw", db.decisions, db.tasks, async () => {
+  const result = await db.transaction("rw", db.decisions, db.tasks, db.websites, async () => {
     const current = await db.decisions.get(decision.id);
     if (!current) throw new Error("This finding no longer exists. Refresh the findings list.");
     const linked = current.linkedTaskId ? await db.tasks.get(current.linkedTaskId) : undefined;
@@ -909,7 +910,7 @@ export async function actOnDecision(
           reviewAt: due,
           category: current.source,
           description: `${current.context}\n\nFrom Findings (${current.source}). Planned for ${due}; confirm any real deadline separately.`,
-          linkedProject: current.websiteId ?? "",
+          linkedProject: await projectForWebsite(current.websiteId),
           subtasks: [],
           createdAt: nowISO(),
           touchedAt: todayISO(),

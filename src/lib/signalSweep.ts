@@ -25,7 +25,7 @@ import {
 } from "@/lib/decisions";
 import { deviceId } from "@/lib/deviceStatus";
 import { settleFindingValidations } from "@/lib/validations";
-import { reconcileSeoActionTasks } from "@/lib/seoActionTasks";
+import { fileTasksUnderSiteAddresses, reconcileSeoActionTasks } from "@/lib/seoActionTasks";
 import type { CloudReadiness, CloudStatus } from "@/lib/cloudSync";
 import type { CloudflareControlSnapshot } from "@/lib/cloudflareControlState";
 import type { CloudflareDeploymentRow } from "@/lib/cloudflareInventory.server";
@@ -742,6 +742,8 @@ async function sweepOnce(opts: { force?: boolean; now?: Date }): Promise<SweepRe
     db.audienceReadings.toArray(),
   ]);
   const tasks: Task[] = allTasks.filter((task) => !task.deletedAt);
+  // Tasks the app filed under a website's id name its address instead (one field each).
+  await fileTasksUnderSiteAddresses(allTasks, websites);
   const base = observeFindings({
     seoIssues,
     mentions,

@@ -9,12 +9,53 @@
 // so a task the owner deletes for good is never recreated. Only live actions
 // (ready, in progress, blocked) get one; backlog parks it.
 
-import { db, type SEOAction, type SEOActionStatus, type Task } from "@/lib/db";
+import { db, type SEOAction, type SEOActionStatus, type Task, type Website } from "@/lib/db";
 import { addDaysLocal, fmtLocal } from "@/lib/overdue";
 import { logAudit } from "@/lib/audit";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
+import { domainOf } from "@/lib/portfolioInsights";
 
 export const seoActionTaskId = (actionId: string) => `seo-action-task-${actionId}`;
+
+/**
+ * The project a site's tasks are filed under: its address (as the portfolio's own tasks
+ * use), so task rows name the site and its card counts them. `fallback` when the site is unknown.
+ */
+export function siteProject(
+  site: Pick<Website, "id" | "url" | "name"> | undefined,
+  fallback = "",
+): string {
+  if (!site) return fallback;
+  return domainOf(site.url || "") || site.name || site.id;
+}
+
+/** The project label for a website id, read from the saved sites. */
+export async function projectForWebsite(websiteId: string | undefined): Promise<string> {
+  if (!websiteId) return "";
+  return siteProject(await db.websites.get(websiteId), websiteId);
+}
+
+/**
+ * Tasks the app filed under a website's internal id (SEO actions, acted findings and
+ * Mentions captures saved before tasks named the site's address) move to the site's
+ * address. Only that field changes, so nothing the owner edited is touched.
+ */
+export async function fileTasksUnderSiteAddresses(
+  tasks: readonly Pick<Task, "id" | "linkedProject">[],
+  websites: readonly Website[],
+): Promise<number> {
+  const sites = new Map(websites.map((site) => [site.id, site]));
+  let moved = 0;
+  for (const task of tasks) {
+    const site = task.linkedProject ? sites.get(task.linkedProject) : undefined;
+    const project = siteProject(site);
+    if (!site || !project || project === task.linkedProject) continue;
+    if (!(await db.tasks.update(task.id, { linkedProject: project }))) continue;
+    dirty("tasks", task.id, ["linkedProject"]);
+    moved++;
+  }
+  return moved;
+}
 
 const LIVE: ReadonlySet<SEOActionStatus> = new Set(["ready", "in-progress", "blocked"]);
 /** Statuses whose task is parked (archived) rather than on Today. */
@@ -26,7 +67,11 @@ function taskStatusOf(status: SEOActionStatus): Task["status"] {
 }
 
 /** The linked task for an action. A deadline is copied only when the action has one. */
-export function buildSeoActionTask(action: SEOAction, now: Date = new Date()): Task {
+export function buildSeoActionTask(
+  action: SEOAction,
+  now: Date = new Date(),
+  project: string = action.websiteId,
+): Task {
   const today = fmtLocal(now);
   const planned = addDaysLocal(today, 1);
   return {
@@ -44,7 +89,7 @@ export function buildSeoActionTask(action: SEOAction, now: Date = new Date()): T
       `Validation: ${action.validation}`,
       "From the SEO action queue. Status changes here and on the SEO page stay in step.",
     ].join("\n\n"),
-    linkedProject: action.websiteId,
+    linkedProject: project,
     subtasks: [],
     createdAt: now.toISOString(),
     updatedAt: now.toISOString(),
@@ -74,7 +119,7 @@ export async function ensureSeoActionTask(
   now: Date = new Date(),
 ): Promise<string | null> {
   const id = seoActionTaskId(actionId);
-  const outcome = await db.transaction("rw", db.seoActions, db.tasks, async () => {
+  const outcome = await db.transaction("rw", db.seoActions, db.tasks, db.websites, async () => {
     const action = await db.seoActions.get(actionId);
     if (!action) return { created: false, marked: false };
     const task = await db.tasks.get(id);
@@ -85,7 +130,7 @@ export async function ensureSeoActionTask(
       return { created: false, marked: true };
     }
     if (action.taskCreatedAt || !LIVE.has(action.status)) return { created: false, marked: false };
-    await db.tasks.put(buildSeoActionTask(action, now));
+    await db.tasks.put(buildSeoActionTask(action, now, await projectForWebsite(action.websiteId)));
     await db.seoActions.put({ ...action, taskCreatedAt: now.toISOString() });
     return { created: true, marked: true };
   });
@@ -100,7 +145,7 @@ export async function setSeoActionStatus(actionId: string, status: SEOActionStat
   const now = new Date();
   const stamp = now.toISOString();
   const taskId = seoActionTaskId(actionId);
-  const before = await db.transaction("rw", db.seoActions, db.tasks, async () => {
+  const before = await db.transaction("rw", db.seoActions, db.tasks, db.websites, async () => {
     const action = await db.seoActions.get(actionId);
     if (!action) throw new Error("This SEO action no longer exists.");
     const task = await db.tasks.get(taskId);
@@ -134,7 +179,7 @@ export async function setSeoActionStatus(actionId: string, status: SEOActionStat
         touchedAt: fmtLocal(now),
       });
     } else if (createTask) {
-      await db.tasks.put(buildSeoActionTask(next, now));
+      await db.tasks.put(buildSeoActionTask(next, now, await projectForWebsite(next.websiteId)));
     }
     return { before: action, taskWritten: (!!task && !task.deletedAt) || createTask };
   });
