@@ -59,8 +59,9 @@ export const Route = createFileRoute("/api/public/morning-briefing")({
             try {
               await requireCloudflareViewer(request, await readCloudflareRuntimeEnv());
             } catch (e) {
+              // Refused without detail; answered 200 so a locked device or a preview logs no error.
               const notConfigured = e instanceof CloudflareAccessError && e.code === "not_configured";
-              return json({ ok: false, code: notConfigured ? "access-not-configured" : "access-required", error: e instanceof Error ? e.message : "Access check failed." }, notConfigured ? 503 : 401);
+              return json({ ok: false, code: notConfigured ? "access-not-configured" : "access-required", error: e instanceof Error ? e.message : "Access check failed." });
             }
             return json(await m.senderHealth(env));
           }

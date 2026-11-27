@@ -41,5 +41,9 @@ describe("morning email health on Today", () => {
     localStorage.clear();
     stubFetch({ ok: false, error: "Cloudflare Access authentication is required." }, 401);
     expect(await morningEmailProblem(t0 + 4 * 3_600_000)).toBeNull();
+    localStorage.clear();
+    // The route answers a refusal with 200 and ok:false, so a locked device logs no error.
+    stubFetch({ ok: false, code: "access-not-configured", error: "Cloudflare Access is not configured for this deployment." });
+    expect(await morningEmailProblem(t0 + 6 * 3_600_000)).toBeNull();
   });
 });
