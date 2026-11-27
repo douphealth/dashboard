@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { composeFromSnapshot, deliverViaAppPassword, openJson, saveAppPassword, sealJson, type BriefingSnapshot } from "@/lib/morningBriefing.server";
 import { buildCollectConfig } from "../config";
-import { runDueJobs, type JobDeps } from "../jobs.server";
+import { EMAIL_RUN_BUDGET, TICK_BUDGET, runDueJobs, type JobDeps } from "../jobs.server";
 import { collectedForApp } from "../pull.server";
 import { COLLECT_CONFIG_KEY, JOBS_STATE_KEY, PAID_LEDGER_KEY, collectedKey, type CollectedBundle, type CollectedMentions } from "../results";
 import { SITE_SECRET, briefingEnv, fakeGmail, memoryKv } from "../../morningBriefing/__tests__/kvTestKit";
@@ -239,5 +239,24 @@ describe("the Worker's quarter-hour runs (BG-2)", () => {
     // Minute 2 is the email run: it leaves the sender heartbeat (and then collects whatever is due).
     await run({ MC_BRIEFING_KV: kv, DIGEST_CRON_SECRET: SITE_SECRET }, new Date("2026-11-20T04:02:00Z"));
     expect(JSON.parse(kv.map.get("sender-heartbeat:v1")!)).toMatchObject({ reason: "not-set-up" });
+  });
+
+  it("collects less on the email's run, leaving room for the email's own storage calls", async () => {
+    const kv = memoryKv();
+    const feedOnly = Object.fromEntries(Object.entries(records(20)).filter(([k]) => k.startsWith("feedSources::")));
+    await kv.put(COLLECT_CONFIG_KEY, await sealJson(buildCollectConfig(feedOnly, NOW), SITE_SECRET));
+    const hosts = new Set<string>();
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      hosts.add(new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url).host);
+      return new Response(rss, { status: 200, headers: { "Content-Type": "application/rss+xml" } });
+    });
+    expect(EMAIL_RUN_BUDGET).toBeLessThanOrEqual(TICK_BUDGET - 10);
+    // Minute 2: the email is checked (not set up here), then a smaller collection budget.
+    await run({ MC_BRIEFING_KV: kv, DIGEST_CRON_SECRET: SITE_SECRET }, new Date("2026-11-20T04:02:00Z"));
+    expect(hosts.size).toBe(Math.floor(EMAIL_RUN_BUDGET / 4));
+    // A collection-only quarter hour spends the full budget.
+    hosts.clear();
+    await run({ MC_BRIEFING_KV: kv, DIGEST_CRON_SECRET: SITE_SECRET }, new Date("2026-11-20T04:17:00Z"));
+    expect(hosts.size).toBe(Math.floor(TICK_BUDGET / 4));
   });
 });

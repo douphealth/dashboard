@@ -11,7 +11,7 @@
 // It also collects while the app is closed (src/lib/backgroundJobs): feeds,
 // mentions, audience, site health and Bing search, a few at a time every quarter
 // hour, always after the email. The app and the email both use the results.
-import { runDueJobs } from "../../../src/lib/backgroundJobs/jobs.server";
+import { EMAIL_RUN_BUDGET, TICK_BUDGET, runDueJobs } from "../../../src/lib/backgroundJobs/jobs.server";
 import { runSenderTick, type BriefingEnv, type KVLike } from "../../../src/lib/morningBriefing.server";
 
 interface Env {
@@ -70,9 +70,11 @@ export default {
       // The email keeps its hourly rhythm (minute 2); the other quarter hours only collect.
       const email = now.getUTCMinutes() < 15 ? await tick(env, now) : null;
       // An email that was actually sent (or failed) used this run's budget: collect next time.
+      // When it was only checked, its storage calls still leave less room for collection.
       const collect = !email || (email.ok && !email.sent);
+      const budget = email ? EMAIL_RUN_BUDGET : TICK_BUDGET;
       const jobs = collect
-        ? await runDueJobs(toBriefingEnv(env), { now }).catch((e: unknown) => ({ ran: [], skipped: null, error: e instanceof Error ? e.message : String(e) }))
+        ? await runDueJobs(toBriefingEnv(env), { now, budget }).catch((e: unknown) => ({ ran: [], skipped: null, error: e instanceof Error ? e.message : String(e) }))
         : null;
       if (jobs && (jobs.ran.length || "error" in jobs)) console.log("background-jobs", JSON.stringify(jobs));
       // Reject on a real failure so the cron run is marked failed, not quietly "success".

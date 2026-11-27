@@ -30,6 +30,12 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 /** Subrequests one scheduled run may spend on collection (the Free plan allows 50 in all). */
 export const TICK_BUDGET = 40;
+/**
+ * The budget on the email's run (minute 2), when the email was checked but not sent: its own
+ * storage reads and writes (settings, state, copy, heartbeat) leave less room, whether or not
+ * Cloudflare counts them as subrequests.
+ */
+export const EMAIL_RUN_BUDGET = 30;
 
 type RawFeedItem = { title: string; url: string; summary?: string; publishedAt?: string; source?: string; sourceUrl?: string };
 type CoverageResult = Awaited<ReturnType<typeof import("@/lib/intelligenceCollectors.server").collectMentionCoverage>>["results"][number];
