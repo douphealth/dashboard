@@ -99,14 +99,48 @@ export function clearGCalConfig(): void {
 // server. When that is available every calendar read and write goes through
 // it, and the user never signs in or pastes anything.
 let appAccountReady: boolean | null = null;
+// The answer rarely changes, so it is kept for a day on this device instead of costing a
+// server call on every app open. Pressing Connect always asks again.
+const APP_ACCOUNT_STATUS_KEY = "mc-gcal-app-account-v1";
+const APP_ACCOUNT_STATUS_TTL_MS = 24 * 60 * 60_000;
 
-export async function refreshAppCalendarAccount(): Promise<boolean> {
-  if (appAccountReady !== null) return appAccountReady;
+function readCachedAppAccount(): boolean | null {
+  try {
+    const cached = JSON.parse(localStorage.getItem(APP_ACCOUNT_STATUS_KEY) || "null");
+    if (!cached || typeof cached.available !== "boolean" || typeof cached.at !== "number") return null;
+    const age = Date.now() - cached.at;
+    return age >= 0 && age < APP_ACCOUNT_STATUS_TTL_MS ? cached.available : null;
+  } catch {
+    return null;
+  }
+}
+
+function forgetAppAccount() {
+  appAccountReady = null;
+  try {
+    localStorage.removeItem(APP_ACCOUNT_STATUS_KEY);
+  } catch {
+    /* next check asks the server */
+  }
+}
+
+export async function refreshAppCalendarAccount(options: { force?: boolean } = {}): Promise<boolean> {
+  if (!options.force) {
+    if (appAccountReady !== null) return appAccountReady;
+    const cached = readCachedAppAccount();
+    if (cached !== null) return (appAccountReady = cached);
+  }
   try {
     const { gcalGatewayStatus } = await import("@/lib/googleCalendarGateway.functions");
     const { available } = await gcalGatewayStatus();
     appAccountReady = available;
+    try {
+      localStorage.setItem(APP_ACCOUNT_STATUS_KEY, JSON.stringify({ available, at: Date.now() }));
+    } catch {
+      /* kept for this page only */
+    }
   } catch {
+    // Unreachable is not "not configured": keep it for this page only, ask again next open.
     appAccountReady = false;
   }
   return appAccountReady;
@@ -211,6 +245,8 @@ async function gcalApiOnce<T>(path: string, init: RequestInit = {}): Promise<T> 
     });
     if (status === 204 || !body) return undefined as T;
     if (status < 200 || status >= 300) {
+      // Revoked or removed connector credentials: stop trusting the day-long cached status.
+      if (status === 401 || status === 403) forgetAppAccount();
       throw new Error(`Google Calendar ${status}: ${body.slice(0, 600)}`);
     }
     return JSON.parse(body) as T;
@@ -400,8 +436,8 @@ export async function deleteGCalEvent(eventId: string, calendarId = "primary"): 
 }
 
 export async function connectGCal(): Promise<{ email?: string; redirected?: boolean }> {
-  // Preferred path: the Google account already authorized for this app.
-  if (await refreshAppCalendarAccount()) {
+  // Preferred path: the Google account already authorized for this app (asked afresh on Connect).
+  if (await refreshAppCalendarAccount({ force: true })) {
     const calendars = await listCalendars();
     const primary = calendars.find((cal) => cal.primary && /@/.test(cal.id));
     if (primary) setGCalConfig({ connectedEmail: primary.id });

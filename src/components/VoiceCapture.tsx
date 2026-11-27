@@ -285,11 +285,8 @@ export default function VoiceCapture() {
     }
   }, []);
 
-  // Initial health check. Every recording re-checks this again so Auto never
-  // gets stuck in a stale browser-fallback state for an entire session.
-  useEffect(() => {
-    void probeVoiceEngine();
-  }, [probeVoiceEngine]);
+  // The engine is checked when capture opens (and again by every recording), not on
+  // every app open: this component is always mounted, and the check is a server call.
 
   useEffect(() => {
     if (serverBackoffUntil <= Date.now()) return;
@@ -802,7 +799,9 @@ export default function VoiceCapture() {
         setTypeAuto(false);
       }
       setOpen(true);
+      // Recording starts synchronously inside the tap (camera/mic need it) and checks the engine itself.
       if (supported && phase === "idle") void startRecording();
+      else void probeVoiceEngine();
     };
     const h = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "v") {
@@ -816,7 +815,7 @@ export default function VoiceCapture() {
       document.removeEventListener("keydown", h);
       window.removeEventListener(VOICE_CAPTURE_OPEN_EVENT, openVoice);
     };
-  }, [supported, phase, startRecording]);
+  }, [supported, phase, startRecording, probeVoiceEngine]);
 
   // Cleanup on unmount
   useEffect(() => {

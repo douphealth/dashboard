@@ -685,7 +685,12 @@ export function reconnectCloud(): Promise<void> {
 function installGestureReconnect() {
   if (reconnectInstalled || typeof window === 'undefined') return;
   reconnectInstalled = true;
-  void prepareGoogleSignIn().catch(() => undefined);
+  // The tap-to-reconnect popup needs Google's sign-in script loaded before the tap, but only
+  // on a device that was connected before. A never-connected device loads it from the
+  // Connect controls instead of on every open.
+  let remembered = false;
+  try { remembered = !!localStorage.getItem(USER_EMAIL_KEY); } catch { /* treat as not connected */ }
+  if (remembered) void prepareGoogleSignIn().catch(() => undefined);
   const onGesture = () => {
     if (reconnecting || Date.now() < reconnectPausedUntil || !navigator.onLine) return;
     if (!cloudNeedsReconnect() || !getGoogleClientId()) return;
