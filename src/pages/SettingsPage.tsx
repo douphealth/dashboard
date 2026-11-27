@@ -51,6 +51,7 @@ import AccessibilityPanel from "@/components/AccessibilityPanel";
 import PlanningSettings from "@/components/PlanningSettings";
 import ConnectionsPanel from "@/components/ConnectionsPanel";
 import DailyEmailSettings from "@/components/DailyEmailSettings";
+import DeploymentStatus from "@/components/DeploymentStatus";
 
 import { toast } from "sonner";
 import { DataStatusPanel, EncryptedBackupPanel } from "@/components/DataSafetyPanels";
@@ -766,6 +767,7 @@ export default function SettingsPage() {
                       </div>
                     ))}
                   </div>
+                  <DeploymentStatus />
                   <div className="pt-2 border-t border-border/50 flex items-center justify-between text-xs text-muted-foreground">
                     <span>Built with ❤️ for infinite flexibility</span>
                     <span className="badge-muted">Open Source</span>
