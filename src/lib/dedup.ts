@@ -179,13 +179,20 @@ export function planDeduplicatedImport(
   incoming: any[],
   makeId: () => string = genId,
 ) {
-  const byKey = new Map<string, any>();
+  // Every row per identity: one credential label/account may hold several passwords.
+  const byKey = new Map<string, any[]>();
   const creates = new Map<string, any>();
   const updates = new Map<string, any>();
   const ids: string[] = [];
+  const remember = (key: string, row: any) => {
+    const list = byKey.get(key) ?? [];
+    const at = list.findIndex(candidate => candidate.id === row.id);
+    if (at === -1) list.push(row); else list[at] = row;
+    byKey.set(key, list);
+  };
   for (const row of stored) {
     const key = identityKey(tableName, row);
-    if (key && !byKey.has(key)) byKey.set(key, row);
+    if (key) { const list = byKey.get(key) ?? []; list.push(row); byKey.set(key, list); }
   }
   for (const [index, raw] of incoming.entries()) {
     let item = raw;
@@ -201,15 +208,20 @@ export function planDeduplicatedImport(
         const { merged } = mergeRecords(target, clean);
         for (const field of ["password", "apiKey"]) if (clean[field]) merged[field] = clean[field];
         if (creates.has(healId)) creates.set(healId, merged); else updates.set(healId, merged);
+        const healedKey = identityKey(tableName, target);
+        if (healedKey) remember(healedKey, merged);
         ids.push(healId);
         continue;
       }
       item = clean;
     }
     const key = hasMeaningfulFingerprint(tableName, item) ? identityKey(tableName, item) : null;
-    const found = key ? byKey.get(key) : undefined;
-    // Same label/account with a different secret is kept as its own entry.
-    const existing = found && tableName === "credentials" && credentialSecretsConflict(found, item) ? undefined : found;
+    const candidates = key ? byKey.get(key) ?? [] : [];
+    // Same label/account with a different secret is kept as its own entry, so a
+    // credential joins the first stored variant whose secrets agree with it.
+    const existing = tableName === "credentials"
+      ? candidates.find(candidate => !credentialSecretsConflict(candidate, item))
+      : candidates[0];
     if (existing) {
       if (typeof existing.id !== "string" || !existing.id.trim()) {
         throw new Error("A stored record has an invalid ID. Nothing was saved; restore a verified backup.");
@@ -217,7 +229,7 @@ export function planDeduplicatedImport(
       const { merged, changed } = mergeRecords(existing, item);
       ids.push(existing.id);
       if (changed) {
-        byKey.set(key!, merged);
+        remember(key!, merged);
         if (creates.has(existing.id)) creates.set(existing.id, merged);
         else updates.set(existing.id, merged);
       }
@@ -227,7 +239,7 @@ export function planDeduplicatedImport(
       if (!row.id || typeof row.id !== "string") throw new Error("Could not allocate a record ID.");
       creates.set(row.id, row);
       ids.push(row.id);
-      if (key) byKey.set(key, row);
+      if (key) remember(key, row);
     }
   }
   return { creates: [...creates.values()], updates: [...updates.values()],

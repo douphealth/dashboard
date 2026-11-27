@@ -23,7 +23,7 @@ import type {
 import { markCloudRecordDirty, markCloudRecordsDirty, queueCloudPush } from "@/lib/cloudSync";
 
 import { planDeduplicatedImport, type BulkImportResult } from "@/lib/dedup";
-import { prepareCredentialImport } from "@/lib/credentialImport";
+import { prepareCredentialImport, unmappedSecretFields } from "@/lib/credentialImport";
 import { markDirty as markVersionsDirty } from "@/lib/versions";
 import { logAudit } from "@/lib/audit";
 import { stripSecretsForExport } from "@/lib/secrets";
@@ -477,6 +477,13 @@ export const useDataStore = create<DataState>((set, _get) => ({
       );
       if (bad !== -1) {
         problems.push(`"${key}" row #${bad + 1} is missing a valid id`);
+        continue;
+      }
+      // The vault encrypts only password and apiKey; a secret under any other key would be restored and synced in plaintext.
+      const leaking = key === "credentials" ? rows.findIndex((r: any) => unmappedSecretFields(r).length > 0) : -1;
+      if (leaking !== -1) {
+        const fields = unmappedSecretFields(rows[leaking]).map((field) => `"${field}"`).join(", ");
+        problems.push(`"credentials" row #${leaking + 1} has a secret in an unmapped field (${fields})`);
         continue;
       }
       staged.push([key, table, rows]);

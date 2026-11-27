@@ -57,6 +57,8 @@ import {
   type CredentialDraft,
   type CredentialBatchParseResult,
 } from "@/lib/credentialBulk";
+import { normalizeCredentialRecord } from "@/lib/credentialImport";
+import { compareCredentials, credentialMatchesSearch, loginUrl } from "@/lib/credentialView";
 
 const CATEGORIES = [
   "General",
@@ -110,11 +112,6 @@ async function copyText(value: string, label: string) {
   }
 }
 
-function loginUrl(url: string) {
-  const value = url.trim();
-  if (!value) return "";
-  return /^https?:\/\//i.test(value) ? value : `https://${value}`;
-}
 
 function MaskedField({
   value,
@@ -169,7 +166,9 @@ function BulkAddModal({ open, onClose, onImport }: {
 }
 
 export default function CredentialsPage() {
-  const credentials = useCredentials();
+  const storedCredentials = useCredentials();
+  // A synced or restored row may lack fields; fill them for display only (stored rows stay as they are).
+  const credentials = useMemo(() => storedCredentials.map(normalizeCredentialRecord), [storedCredentials]);
   const addItem = useAddItem();
   const updateItem = useUpdateItem();
   const deleteItem = useDeleteItem();
@@ -210,30 +209,14 @@ export default function CredentialsPage() {
   );
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
     const result = credentials.filter((credential) => {
-      const matchSearch =
-        !q ||
-        credential.label.toLowerCase().includes(q) ||
-        credential.service.toLowerCase().includes(q) ||
-        credential.category.toLowerCase().includes(q) ||
-        credential.username.toLowerCase().includes(q) ||
-        credential.url.toLowerCase().includes(q) ||
-        (credential.notes || "").toLowerCase().includes(q) ||
-        (credential.tags || []).some((tag) => tag.toLowerCase().includes(q));
+      const matchSearch = credentialMatchesSearch(credential, search);
       const matchCategory =
         filterCategory === "all" || credential.category === filterCategory;
       return matchSearch && matchCategory && (!onlyUnreadable || unreadableIds.has(credential.id));
     });
 
-    return [...result].sort((a, b) => {
-      if (sortMode === "newest") return (b.createdAt || "").localeCompare(a.createdAt || "");
-      if (sortMode === "service")
-        return (a.service || a.label).localeCompare(b.service || b.label);
-      if (sortMode === "category")
-        return a.category.localeCompare(b.category) || a.label.localeCompare(b.label);
-      return a.label.localeCompare(b.label);
-    });
+    return [...result].sort((a, b) => compareCredentials(a, b, sortMode));
   }, [credentials, filterCategory, search, sortMode, onlyUnreadable, unreadableIds]);
 
   const secretCount = useMemo(
