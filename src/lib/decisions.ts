@@ -28,6 +28,8 @@ import { stableBootstrapId } from "@/lib/bootstrapIdentity";
 import { buildIntelligenceCapture, captureTaskIdFor } from "@/lib/intelligenceCapture";
 import { seoActionTaskForIssue } from "@/lib/seoActionTasks";
 import { attributedArticle, canonicalWebUrl, isRecentIso } from "@/lib/intelligenceQuality";
+import { SITE_CHECKS, siteCheckTitle } from "@/lib/backgroundJobs/siteHealth";
+import type { SiteCheckName } from "@/lib/backgroundJobs/results";
 
 function nowISO() {
   return new Date().toISOString();
@@ -156,15 +158,53 @@ const EMAIL_HEALTH: Record<string, { title: string; recommendation: (error: stri
   },
 };
 
+/** The SEO issue category the email Worker files each unattended site check under. */
+export const siteCheckCategory = (check: SiteCheckName) => (check === "homepage" ? "other" : "indexing");
+/** The sweep's WordPress rule for each unattended site check (signalSweep.wordpressObservations). */
+const WP_RULE: Record<SiteCheckName, string> = { homepage: "unreachable", noindex: "noindex", robots: "robots" };
+
+/** The finding key of an SEO issue. */
+export function seoIssueKey(issue: Pick<SEOIssue, "websiteId" | "category" | "title">): string {
+  return `seo|${issue.websiteId}|${issue.category}|${issue.title.toLowerCase().slice(0, 60)}`;
+}
+
+/** Both keys one public site check is reported under: the Worker's SEO issue and the WordPress rule. */
+export function siteCheckKeys(websiteId: string, check: SiteCheckName): string[] {
+  return [
+    seoIssueKey({ websiteId, category: siteCheckCategory(check), title: siteCheckTitle(check) }),
+    `wp|${websiteId}|${WP_RULE[check]}`,
+  ];
+}
+
+/** The site and check a site-check key reports, or null. */
+function siteCheckOf(groupKey: string): { websiteId: string; check: SiteCheckName } | null {
+  const wp = /^wp\|([^|]+)\|([^|]+)$/.exec(groupKey);
+  const seo = /^seo\|([^|]+)\|/.exec(groupKey);
+  const websiteId = wp?.[1] ?? seo?.[1];
+  if (!websiteId) return null;
+  const check = SITE_CHECKS.find((name) => siteCheckKeys(websiteId, name).includes(groupKey));
+  return check ? { websiteId, check } : null;
+}
+
 /**
- * The problem a finding is about: its groupKey, except for problems once saved under
- * another key. The email sender's health was briefly saved per device
- * (sync|<device>|email-sender); every such copy is the one finding sync|email-sender.
+ * The problem a finding is about: its groupKey, except for problems reported or once saved
+ * under more than one key, which are one finding:
+ * - one public site check, as the Worker's SEO issue and as the WordPress check
+ *   (seo|<site>|indexing|homepage is set to noindex and wp|<site>|noindex): site|<site>|<check>;
+ * - the email sender's health, briefly saved per device (sync|<device>|email-sender): sync|email-sender.
  */
 export function findingIdentity(groupKey: string): string {
   const perDevice = /^sync\|[^|]+\|([^|]+)$/.exec(groupKey);
   if (perDevice && SHARED_HEALTH.has(perDevice[1])) return `sync|${perDevice[1]}`;
+  const site = siteCheckOf(groupKey);
+  if (site) return `site|${site.websiteId}|${site.check}`;
   return groupKey;
+}
+
+/** The other key a site check is reported under, so either source finds the one finding. */
+export function siteCheckAliases(groupKey: string): string[] {
+  const site = siteCheckOf(groupKey);
+  return site ? siteCheckKeys(site.websiteId, site.check).filter((key) => key !== groupKey) : [];
 }
 
 const validIso = (iso: string | undefined) => !!iso && Number.isFinite(Date.parse(iso));
@@ -204,8 +244,11 @@ export function observeFindings(input: {
     for (const issue of input.seoIssues) {
       // In-progress issues are still reported; they just do not need a second prompt.
       if (issue.status !== "open" && issue.status !== "in-progress") continue;
+      const groupKey = seoIssueKey(issue);
+      const aliasKeys = siteCheckAliases(groupKey);
       observations.push({
-        groupKey: `seo|${issue.websiteId}|${issue.category}|${issue.title.toLowerCase().slice(0, 60)}`,
+        groupKey,
+        ...(aliasKeys.length ? { aliasKeys } : {}),
         title: issue.title,
         context: `SEO ${issue.category} issue observed ${(issue.observedAt || "date not recorded").slice(0, 19)}${issue.url ? ` on ${issue.url}` : ""}.`,
         source: "seo",
@@ -595,6 +638,36 @@ export async function applyObservations(
   return counts;
 }
 
+/**
+ * One observation per problem (see findingIdentity): when two sources report one site check,
+ * the more severe (or the dated device reading) speaks for both, and every key either was
+ * reported under stays observed, so one pass never writes the finding twice or clears it.
+ */
+export function mergeObservations(observations: readonly FindingObservation[]): FindingObservation[] {
+  const groups = new Map<string, FindingObservation[]>();
+  for (const o of observations) {
+    const identity = findingIdentity(o.groupKey);
+    groups.set(identity, [...(groups.get(identity) ?? []), o]);
+  }
+  return [...groups.values()].map((group) => {
+    if (group.length === 1) return group[0];
+    const [primary] = [...group].sort(
+      (a, b) =>
+        SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] ||
+        Number(!!b.observedAt) - Number(!!a.observedAt) ||
+        a.groupKey.localeCompare(b.groupKey),
+    );
+    const keys = new Set(group.flatMap((o) => [o.groupKey, ...(o.aliasKeys ?? [])]));
+    keys.delete(primary.groupKey);
+    return {
+      ...primary,
+      aliasKeys: [...keys],
+      create: group.some((o) => o.create !== false) ? undefined : false,
+      retireNote: group.every((o) => o.retireNote) ? primary.retireNote : undefined,
+    };
+  });
+}
+
 // ─── Reconcile ───────────────────────────────────────────────────────────────
 
 /** The time of the device-local reading that covered this groupKey, if any. */
@@ -709,8 +782,12 @@ export async function mergeDuplicateDecisions(now: Date = new Date()): Promise<n
       (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
     );
     const newest = [...rows].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    // A copy another device created after the owner's decision, without knowing it (still
+    // open), never undoes that decision.
+    const unawareCopy =
+      newest.status === "open" && keep.status !== "open" && newest.createdAt > keep.updatedAt;
     const lifecycle =
-      newest.id !== keep.id && newest.updatedAt > keep.updatedAt
+      !unawareCopy && newest.id !== keep.id && newest.updatedAt > keep.updatedAt
         ? {
             status: newest.status,
             linkedTaskId: newest.linkedTaskId ?? keep.linkedTaskId,

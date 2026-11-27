@@ -536,8 +536,17 @@ export function buildMorningBriefing(
     if (w.status === "down") watch.push({ label: `${str(w.name)} is down`, detail: safeUrl(w.url) || undefined, tone: "red", section: "websites" });
     else if (w.status === "maintenance") watch.push({ label: `${str(w.name)} in maintenance`, tone: "amber", section: "websites" });
   }
+  // A site check the Worker already reports as a red line above is not counted again here.
+  const alertText = (opts.alerts ?? []).map((line) => `${line.label} · ${line.detail ?? ""}`.toLowerCase());
+  const siteNames = new Map(source.websites.map((w) => [str(w.id), str(w.name)]));
+  const shownAsAlert = (i: Rec) => {
+    const name = siteNames.get(str(i.websiteId));
+    const line = name ? `${name}: ${str(i.title)}`.toLowerCase() : "";
+    return !!line && alertText.some((text) => text.includes(line));
+  };
   const seriousSeo = source.seoIssues.filter((i) =>
-    ["critical", "high"].includes(str(i.severity)) && !["resolved", "fixed", "ignored", "closed", "done", "wont-fix"].includes(str(i.status)));
+    ["critical", "high"].includes(str(i.severity)) && !["resolved", "fixed", "ignored", "closed", "done", "wont-fix"].includes(str(i.status)) &&
+    !shownAsAlert(i));
   if (seriousSeo.length) watch.push({ label: `${seriousSeo.length} serious SEO issue${seriousSeo.length === 1 ? "" : "s"} open`,
     detail: seriousSeo.slice(0, 2).map((i) => str(i.title)).join(" · ").slice(0, 200), tone: "amber", section: "seo" });
   const validationsDue = source.validations.filter((v) => failedCheckListed(v, source.validations, today) ||

@@ -11,6 +11,7 @@
  */
 import { db, type AudienceReading, type SEOIssue } from "@/lib/db";
 import { markCloudRecordCreated, markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
+import { siteCheckCategory } from "@/lib/decisions";
 import { stableBootstrapId } from "@/lib/bootstrapIdentity";
 import { audienceReadingId, localScore, persistCollectedItems, pruneIntelligenceHistory } from "@/lib/controlCenter";
 import { groupFeedSources } from "@/lib/intelligencePresentation";
@@ -154,7 +155,8 @@ async function applySiteHealth(bundle: CollectedBundle) {
         next = existing
           ? { ...existing, status: existing.status === "resolved" ? "open" : existing.status, evidence, lastValidatedAt: site.checkedAt, updatedAt: now }
           : {
-            id, websiteId: site.websiteId, title: siteCheckTitle(name), category: name === "homepage" ? "other" : "indexing", severity: "critical",
+            // Category and title make the finding key the sweep's WordPress check shares (decisions.siteCheckKeys).
+            id, websiteId: site.websiteId, title: siteCheckTitle(name), category: siteCheckCategory(name), severity: "critical",
             status: "open", url: site.url, observedAt: check.firstFailedAt ?? site.checkedAt, source: "crawl", evidence,
             validation: "Resolved automatically when a later unattended check of the site passes.",
             lastValidatedAt: site.checkedAt, createdAt: now, updatedAt: now,

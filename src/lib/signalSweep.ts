@@ -16,7 +16,9 @@ import { db, type AudienceAccount, type AudienceReading, type Task, type Website
 import {
   applyObservations,
   mergeDuplicateDecisions,
+  mergeObservations,
   observeFindings,
+  siteCheckAliases,
   reconcileDecisions,
   reopenDueDecisions,
   type FindingObservation,
@@ -265,9 +267,13 @@ export function wordpressObservations(input: {
         title: string,
         recommendation: string,
         source: FindingObservation["source"] = "seo",
-      ) =>
+      ) => {
+        const groupKey = `wp|${site.id}|${rule}`;
+        // The email Worker's site check reports the same problem as an SEO issue: one finding.
+        const aliasKeys = siteCheckAliases(groupKey);
         out.observations.push({
-          groupKey: `wp|${site.id}|${rule}`,
+          groupKey,
+          ...(aliasKeys.length ? { aliasKeys } : {}),
           title: `${title}: ${site.name}`,
           context: `Public check of ${probe.finalUrl || probe.url} on ${checked}.`,
           source,
@@ -277,6 +283,7 @@ export function wordpressObservations(input: {
           recommendation,
           observedAt: probe.checkedAt,
         });
+      };
       const read = (rule: string) =>
         out.completePrefixes.set(`wp|${site.id}|${rule}`, probe.checkedAt);
       if (confirmedOutage(input.fleet[site.id]?.probe, sweepProbe, now.getTime() - WP_FRESH_MS)) {
@@ -752,11 +759,11 @@ async function sweepOnce(opts: { force?: boolean; now?: Date }): Promise<SweepRe
     readings: audienceReadings,
     now,
   });
-  const observations: FindingObservation[] = [
+  const observations: FindingObservation[] = mergeObservations([
     ...base.observations,
     ...providers.observations,
     ...audience.observations,
-  ];
+  ]);
   const applied = await applyObservations(observations, {
     maxNew: MAX_NEW_FINDINGS_PER_SWEEP,
     now,
