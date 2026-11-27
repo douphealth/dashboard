@@ -56,12 +56,18 @@ export const useSEOChanges = () =>
   useLiveQuery(() => db.seoChanges.toArray(), []) ?? (EMPTY as SEOChange[]);
 export const useSEOVisibilityChecks = () =>
   useLiveQuery(() => db.seoVisibilityChecks.toArray(), []) ?? (EMPTY as SEOVisibilityCheck[]);
+// Whole-table reads filter in JS after one plain getAll. A Dexie `.filter()` walks the
+// table with a cursor per subscriber; a bare `toArray()` is a single getAll that Dexie's
+// liveQuery cache shares between every mounted consumer (Sidebar, TopBar, sync bar, Today)
+// and updates optimistically after local writes.
 /** Live tasks, excluding soft-deleted ones (see `useTrashedTasks`). */
 export const useTasks = () =>
-  useLiveQuery(() => db.tasks.filter((t) => !t.deletedAt).toArray(), []) ?? (EMPTY as Task[]);
+  useLiveQuery(async () => (await db.tasks.toArray()).filter((t) => !t.deletedAt), []) ??
+  (EMPTY as Task[]);
 /** Tasks in the Trash — restorable for 30 days. */
 export const useTrashedTasks = () =>
-  useLiveQuery(() => db.tasks.filter((t) => !!t.deletedAt).toArray(), []) ?? (EMPTY as Task[]);
+  useLiveQuery(async () => (await db.tasks.toArray()).filter((t) => !!t.deletedAt), []) ??
+  (EMPTY as Task[]);
 export const useRepos = () => useLiveQuery(() => db.repos.toArray(), []) ?? (EMPTY as GitHubRepo[]);
 /** One row per app: copies saved on several devices are collapsed for display (nothing is deleted). */
 export const useBuildProjects = () =>
@@ -69,8 +75,19 @@ export const useBuildProjects = () =>
 export const useBuildProjectGroups = () =>
   useLiveQuery(async () => groupBuildProjects(await db.buildProjects.toArray()), []) ?? (EMPTY as BuildProjectGroup[]);
 export const useLinks = () => useLiveQuery(() => db.links.toArray(), []) ?? (EMPTY as LinkItem[]);
-export const useNotes = () => useLiveQuery(() => db.notes.filter(note => note.kind !== "ai-prompt" && note.kind !== "family-schedule").toArray(), []) ?? (EMPTY as Note[]);
-export const useAIPrompts = () => useLiveQuery(() => db.notes.filter(note => note.kind === "ai-prompt").toArray(), []) ?? (EMPTY as Note[]);
+export const useNotes = () =>
+  useLiveQuery(
+    async () =>
+      (await db.notes.toArray()).filter(
+        (note) => note.kind !== "ai-prompt" && note.kind !== "family-schedule",
+      ),
+    [],
+  ) ?? (EMPTY as Note[]);
+export const useAIPrompts = () =>
+  useLiveQuery(
+    async () => (await db.notes.toArray()).filter((note) => note.kind === "ai-prompt"),
+    [],
+  ) ?? (EMPTY as Note[]);
 export const usePayments = () =>
   useLiveQuery(() => db.payments.toArray(), []) ?? (EMPTY as Payment[]);
 export const useIdeas = () => useLiveQuery(() => db.ideas.toArray(), []) ?? (EMPTY as Idea[]);
