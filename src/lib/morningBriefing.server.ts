@@ -17,6 +17,7 @@ import {
   zonedParts, type BriefingCalendarEvent, type MorningBriefing,
 } from "@/lib/morningBriefing/model";
 import { trendTopUpCandidates } from "@/lib/briefingTrendsTopUp.server";
+import { briefingSnapshotRecords } from "@/lib/morningBriefing/model";
 import { MorningBriefingEmail } from "@/lib/email-templates/morning-briefing";
 import { cloudflareSmtpConnect, normalizeAppPassword, smtpSend, SmtpError, type SmtpConnect } from "@/lib/morningBriefing/smtp";
 
@@ -514,7 +515,7 @@ export async function storeSnapshot(env: BriefingEnv, accessToken: string, timeZ
   ]);
   const calendar: Record<string, BriefingCalendarEvent[]> = {};
   days.forEach((events, d) => { if (events) calendar[addDaysISO(zonedParts(now, tz).date, d)] = events as BriefingCalendarEvent[]; });
-  const snap: BriefingSnapshot = { at: now.toISOString(), timeZone: tz, records: records as RemoteRecords, calendar };
+  const snap: BriefingSnapshot = { at: now.toISOString(), timeZone: tz, records: briefingSnapshotRecords(records as RemoteRecords), calendar };
   await kv.put(SNAPSHOT_KEY, await sealJson(snap, env.cronSecret));
   return { ok: true, recordCount: Object.keys(records as RemoteRecords).length, calendarDays: Object.keys(calendar).length };
 }

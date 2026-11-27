@@ -48,7 +48,7 @@ const SYSTEM_PROMPT = `You are an enterprise-grade data extraction engine for a 
 Your job: given ARBITRARY user-supplied content (plain text, CSV, JSON, markdown, HTML, credential dumps, receipts, chat logs, emails, meeting notes, spreadsheets, positional column dumps, scanned documents, photos of handwriting, PDFs — literally anything), first IDENTIFY what the content actually is, then extract EVERY meaningful item and classify each into ONE of these target categories.
 
 CATEGORIES (target -> fields):
-- websites: name, url, wpAdminUrl, wpUsername, wpPassword, hostingProvider, hostingLoginUrl, hostingUsername, hostingPassword, category, status, notes, plugins[], tags[]
+- websites: name, url, wpAdminUrl, wpUsername, hostingProvider, hostingLoginUrl, hostingUsername, category, status, notes, plugins[], tags[]
 - links: title, url, category, description, status, pinned, tags[]
 - tasks: title, priority(low|medium|high|critical), status(todo|in-progress|done|blocked), dueDate(YYYY-MM-DD), category, description, linkedProject, tags[]
 - repos: name, url, description, language, stars, forks, status, demoUrl, progress, topics[], devPlatformUrl, deploymentUrl
@@ -65,7 +65,7 @@ RULES:
 3. Detect mixed categories in one input and split accordingly.
 4. Infer sensible defaults (name from domain, priority from urgency words, dueDate from natural language like "tomorrow" → ISO date relative to today ${new Date().toISOString().split("T")[0]}).
 5. Normalize URLs (add https:// if missing).
-6. For credentials of WordPress sites, prefer the "websites" target (with wpUsername/wpPassword/wpAdminUrl filled) over "credentials".
+6. For WordPress sites, create a "websites" item (url, wpAdminUrl, wpUsername, hosting provider/login URL/username) and put every password in a separate "credentials" item (label "WordPress — <site name>" or "<hosting provider> — <site name>", service, url, username, password). Never put a password in a "websites" item.
 7. Use "credentials" only for infrastructure/service accounts (CyberPanel, FTP, Cloudflare, RackNerd, hosting panels, API providers, etc.).
 8. Never invent data — leave a field empty if unknown.
 9. BILLS, INVOICES & RECEIPTS (electricity, water, gas, internet, phone, rent, κοινόχρηστα/building-maintenance, taxes, insurance) ALWAYS map to "payments" — never to notes/tasks/ideas. For each bill produce exactly ONE payments item:
@@ -145,6 +145,42 @@ type GatewayResult = {
 };
 
 type Category = { target: (typeof VALID_TARGETS)[number]; items: Record<string, string>[] };
+
+const hostOf = (value: string | undefined) => {
+  try { return new URL(/^https?:\/\//i.test(value ?? "") ? String(value) : `https://${value}`).hostname.replace(/^www\./, ""); }
+  catch { return ""; }
+};
+
+/**
+ * Passwords belong in the encrypted vault: a website item never carries one. Any WordPress or
+ * hosting password the extraction put on a website is moved into a credentials item instead.
+ */
+export function moveWebsitePasswordsToVault(categories: Category[]): Category[] {
+  const moved: Record<string, string>[] = [];
+  const out = categories.map((category) => {
+    if (category.target !== "websites") return category;
+    return {
+      ...category,
+      items: category.items.map((item) => {
+        const { wpPassword, hostingPassword, ...site } = item;
+        const name = site.name || hostOf(site.url) || "website";
+        if (wpPassword) {
+          moved.push({ label: `WordPress — ${name}`, service: "WordPress", url: site.wpAdminUrl || site.url || "",
+            username: site.wpUsername || "", password: wpPassword, category: "Infrastructure" });
+        }
+        if (hostingPassword) {
+          const provider = site.hostingProvider || "Hosting";
+          moved.push({ label: `${provider} — ${name}`, service: provider, url: site.hostingLoginUrl || "",
+            username: site.hostingUsername || "", password: hostingPassword, category: "Hosting" });
+        }
+        return site;
+      }),
+    };
+  });
+  if (!moved.length) return out;
+  if (!out.some((category) => category.target === "credentials")) return [...out, { target: "credentials", items: moved }];
+  return out.map((category) => (category.target === "credentials" ? { ...category, items: [...category.items, ...moved] } : category));
+}
 
 function sanitizeCategories(rawCats: unknown): Category[] {
   const list = Array.isArray(rawCats) ? rawCats : [];
@@ -310,7 +346,7 @@ export const aiParseImport = createServerFn({ method: "POST" })
         }));
 
         return {
-          categories: categories.filter((c) => c.items.length > 0),
+          categories: moveWebsitePasswordsToVault(categories.filter((c) => c.items.length > 0)),
           kind: result.kind ?? "",
           summary: result.summary ?? "",
         };
@@ -382,7 +418,7 @@ Return JSON only.${combinedText ? `\n\nExtra context:\n${combinedText}` : ""}`
     }
 
     return {
-      categories: sanitizeCategories(parsed?.categories),
+      categories: moveWebsitePasswordsToVault(sanitizeCategories(parsed?.categories)),
       kind: typeof parsed?.kind === "string" ? parsed.kind : "",
       summary: typeof parsed?.summary === "string" ? parsed.summary : "",
     };

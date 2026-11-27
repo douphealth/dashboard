@@ -12,6 +12,7 @@ import { capturedChangeIsCurrent, mergeRemoteRecords, parseBackup, resolvePendin
 import { applyAndConfirm, createCommittedMutationBuffer } from '@/lib/syncTransactionSafety';
 import { readDurableJournal, persistJournalChanges, acknowledgeJournalChanges, newerJournalChange } from '@/lib/syncJournal';
 import { addTombstone } from '@/lib/googleSyncState';
+import { redactSecrets } from '@/lib/secrets';
 
 export type CloudStatus = 'signed-out' | 'connecting' | 'syncing' | 'synced' | 'offline' | 'error';
 export type RecordSyncState = 'saved' | 'pending' | 'failed' | 'local-only';
@@ -375,7 +376,8 @@ async function syncCycle(): Promise<SyncResult> {
         const removedElsewhere = resolved.outcome === 'remote-delete';
         const conflict = { id: conflictId, at: new Date().toISOString(), action: 'sync', collection, recordId: id,
           label: removedElsewhere ? 'Deleted on another device; this device\'s last copy kept here' : 'Remote version preserved before applying pending local edit',
-          before: removedElsewhere ? originalCandidate.data : remoteRecord?.data ?? null };
+          // The history log is synced too, so its copy never carries live passwords or keys.
+          before: redactSecrets(removedElsewhere ? originalCandidate.data : remoteRecord?.data ?? null) };
         await db.auditLog.put(conflict as any);
         merged[key('auditLog', conflictId)] = { data: conflict, deleted: false, updatedAt: change.changedAt, revision: conflictId };
       }
@@ -437,6 +439,7 @@ async function syncCycle(): Promise<SyncResult> {
     clearRetry(); retryAttempt = 0; localSeedChecked = true;
     setStatus(Object.keys(current).length ? 'syncing' : 'synced');
     if (Object.keys(current).length) queueCloudPush(250);
+    if (restored) protectWebsiteSecrets();
     // The morning email reads the private Drive backup directly on the server.
     return { ok: true, restored, remoteRows: Object.keys(merged).length, repairedQueueEntries: repairedQueueEntries.size };
   } catch (error) {
@@ -604,10 +607,16 @@ function installGestureReconnect() {
   window.addEventListener('touchend', onGesture, true);
   window.addEventListener('keydown', onGesture, true);
 }
+/** Website passwords that arrive as typed (older builds, other devices) are encrypted once this tab's vault is unlocked. */
+function protectWebsiteSecrets() {
+  if (typeof window === 'undefined') return;
+  void import('@/lib/recordSecrets').then(m => m.encryptWebsiteSecretsInPlace()).catch(() => undefined);
+}
 export async function startCloudSync(_force = false): Promise<{ signedIn: boolean; restored: number }> {
   installMutationJournal(); installRefreshListeners(); installGestureReconnect();
   await flushJournal();
   const result = await synchronize();
+  protectWebsiteSecrets();
   return { signedIn: hasSession() && result.ok, restored: result.restored };
 }
 if (typeof window !== 'undefined') {

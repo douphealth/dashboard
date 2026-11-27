@@ -24,6 +24,7 @@ import { markCloudRecordDirty, markCloudRecordsDirty, queueCloudPush } from "@/l
 
 import { planDeduplicatedImport, type BulkImportResult } from "@/lib/dedup";
 import { prepareCredentialImport, unmappedSecretFields } from "@/lib/credentialImport";
+import { SECRET_FIELDS, sealSecretPatch, sealSecretsForImport } from "@/lib/recordSecrets";
 import { markDirty as markVersionsDirty } from "@/lib/versions";
 import { logAudit } from "@/lib/audit";
 import { stripSecretsForExport } from "@/lib/secrets";
@@ -170,14 +171,17 @@ export const useDataStore = create<DataState>((set, _get) => ({
     const tableRef = getTable(table);
     if (!tableRef) throw new Error(`Unknown table: ${table}`);
     // Tasks track when they were last actively touched — powers the review loop
-    const patch: Record<string, any> =
+    const touched: Record<string, any> =
       table === "tasks" && !(changes as any).touchedAt
         ? { ...changes, touchedAt: new Date().toISOString().split("T")[0] }
         : (changes as any);
-    const previous = AUDIT_SKIP.has(table) ? null : await tableRef.get(id);
+    const touchesSecret = (SECRET_FIELDS[table] ?? []).some((field) => field in touched);
+    const previous = AUDIT_SKIP.has(table) && !touchesSecret ? null : await tableRef.get(id);
+    // Web Crypto finishes before the write; website and vault passwords are stored encrypted.
+    const patch = touchesSecret ? await sealSecretPatch(table, touched, previous) : touched;
     const updated = await tableRef.update(id, patch);
     if (!updated) throw new Error("This record no longer exists. Your edits were not saved; keep the draft and refresh the task list.");
-    if (previous)
+    if (previous && !AUDIT_SKIP.has(table))
       logAudit({
         action: "update",
         collection: table,
@@ -243,7 +247,10 @@ export const useDataStore = create<DataState>((set, _get) => ({
     if (!Array.isArray(items) || items.length > 5000) throw new Error("Import at most 5,000 records at a time.");
     // Web Crypto must finish BEFORE opening IndexedDB's write transaction.
     const incoming = table === "credentials"
-      ? await prepareCredentialImport(items as any[], await tableRef.toArray()) : items;
+      ? await prepareCredentialImport(items as any[], await tableRef.toArray())
+      : SECRET_FIELDS[table]
+        ? await sealSecretsForImport(table, items as any[], await tableRef.toArray())
+        : items;
     notifySaveStatus("saving");
     try {
       const plan = await db.transaction("rw", tableRef, async () => {

@@ -31,6 +31,10 @@ export function setVaultSessionKey(value: string | null, alternates: string[] = 
   } catch { /* storage unavailable */ }
 }
 export function vaultSessionActive() { return !!sessionKey; }
+/** A passphrase vault exists on this device (it may still be locked in this tab). */
+export function vaultProtectionConfigured() {
+  try { return typeof localStorage !== "undefined" && !!localStorage.getItem("mc-private-vault-envelope-v1"); } catch { return false; }
+}
 export function vaultSessionKeys(): string[] { return sessionKey ? [sessionKey, ...sessionAlternates] : []; }
 async function fastKey(value: string) {
   let key = keyCache.get(value);

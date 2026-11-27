@@ -31,7 +31,8 @@ import {
   STATUS_CONFIG,
   categoryVisual,
 } from "@/components/websites/portfolioConfig";
-import { Chip, MiniStat, Meter, SecretRow } from "@/components/websites/portfolioParts";
+import { Chip, EncryptedSecretRow, MiniStat, Meter, SecretRow } from "@/components/websites/portfolioParts";
+import { plaintextWebsiteSecrets } from "@/lib/recordSecrets";
 
 export interface PortfolioWebsiteCardProps {
   site: Website;
@@ -110,6 +111,9 @@ export default function PortfolioWebsiteCard({
   );
   const importance =
     typeof site.importance === "number" ? Math.max(0, Math.min(100, site.importance)) : null;
+  // Honest about where passwords live: they sync with your account, encrypted or not.
+  const unencrypted = plaintextWebsiteSecrets(site).length > 0;
+  const hasPassword = Boolean(site.wpPassword || site.hostingPassword);
 
   return (
     <article
@@ -352,8 +356,18 @@ export default function PortfolioWebsiteCard({
             {hasAccess && (
               <div>
                 <div className="pf-section-h mb-2 text-[9px]">
-                  Stored access · this browser only
+                  {!hasPassword
+                    ? "Stored access"
+                    : unencrypted
+                      ? "Stored access · password not encrypted yet"
+                      : "Stored access · passwords encrypted"}
                 </div>
+                {unencrypted && (
+                  <p className="pf-note mb-2">
+                    Saved as typed and synced with your account. Protect or unlock your private vault
+                    (Credentials) to encrypt it.
+                  </p>
+                )}
                 <div className="grid gap-1.5">
                   {site.wpUsername && (
                     <SecretRow
@@ -363,12 +377,7 @@ export default function PortfolioWebsiteCard({
                     />
                   )}
                   {site.wpPassword && (
-                    <SecretRow
-                      label="WP password"
-                      value={site.wpPassword}
-                      secret
-                      onCopy={() => onCopy(site.wpPassword)}
-                    />
+                    <EncryptedSecretRow label="WP password" value={site.wpPassword} onCopy={onCopy} />
                   )}
                   {site.hostingUsername && (
                     <SecretRow
@@ -378,12 +387,7 @@ export default function PortfolioWebsiteCard({
                     />
                   )}
                   {site.hostingPassword && (
-                    <SecretRow
-                      label="Host password"
-                      value={site.hostingPassword}
-                      secret
-                      onCopy={() => onCopy(site.hostingPassword)}
-                    />
+                    <EncryptedSecretRow label="Host password" value={site.hostingPassword} onCopy={onCopy} />
                   )}
                 </div>
               </div>

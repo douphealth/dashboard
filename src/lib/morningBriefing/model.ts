@@ -23,6 +23,7 @@ import { comparableAudienceReadings, readingsForCurrentIdentity, roundingUnit } 
 import type { AudienceReading } from "../db";
 import { buildNicheProfiles, compileTopics, effectiveStoryTime, HIGH_PRIORITY, mentionIdentityRelevance, scoreStory } from "../intelligenceScore";
 import { externalMentionFilter } from "../mentionVisibility";
+import { isSecretKey } from "../secrets";
 
 type Rec = Record<string, unknown>;
 
@@ -229,6 +230,22 @@ export function sourceFromBackupRecords(
     if (TABLES.includes(table)) source[table]?.push(record.data);
   }
   return source;
+}
+
+/**
+ * The server-side snapshot keeps only what the email reads: live rows of the briefing tables,
+ * without any secret-named field (website passwords, the credentials table). The Worker never
+ * needs them, so they never reach the KV copy.
+ */
+export function briefingSnapshotRecords<R extends { data: Rec | null; deleted: boolean }>(records: Record<string, R>): Record<string, R> {
+  const out: Record<string, R> = {};
+  for (const [key, record] of Object.entries(records)) {
+    if (!record || record.deleted || !record.data) continue;
+    if (!TABLES.includes(key.slice(0, key.indexOf("::")) as keyof BriefingSource)) continue;
+    const data = Object.fromEntries(Object.entries(record.data).filter(([field]) => !isSecretKey(field))) as Rec;
+    out[key] = { ...record, data };
+  }
+  return out;
 }
 
 // ─── Model ───────────────────────────────────────────────────────────────────
