@@ -10,7 +10,6 @@ import WorkspaceSectionNav from "@/components/WorkspaceSectionNav";
 import WorkspaceNavigationEffects from "@/components/WorkspaceNavigationEffects";
 import NavigationAccountSync from "@/components/NavigationAccountSync";
 import DeletedResourcesAccountSync from "@/components/DeletedResourcesAccountSync";
-import { DeviceStatusRecorder } from "@/components/DataSafetyPanels";
 import { BackgroundIntelligence } from "@/hooks/useBackgroundIntelligence";
 
 import { DashboardProvider, useDashboardOptional } from "@/contexts/DashboardContext";
@@ -22,82 +21,68 @@ import React, { Suspense, useEffect } from "react";
 import { useA11yStore } from "@/stores/a11yStore";
 import { lazyWithRetry as lazy } from "@/lib/lazyWithRetry";
 import RouteErrorBoundary from "@/components/RouteErrorBoundary";
-import GoogleTasksPage from "@/pages/GoogleTasksPage";
 import SnapCapture from "@/components/SnapCapture";
-import PrivateVaultGate from "@/components/PrivateVaultGate";
-import VaultBackupControls from "@/components/VaultBackupControls";
 
 const VoiceCapture = lazy(() => import("@/components/VoiceCapture"));
+// Only the credentials and family-vault sections need the vault gate and its backup
+// controls, and the device-status recorder renders nothing, so none of them is part of the
+// app shell every open must download first.
+const importPrivateVaultGate = () => import("@/components/PrivateVaultGate");
+const PrivateVaultGate = lazy(importPrivateVaultGate);
+const VaultBackupControls = lazy(() => import("@/components/VaultBackupControls"));
+const DeviceStatusRecorder = lazy(() =>
+  import("@/components/DataSafetyPanels").then((module) => ({
+    default: module.DeviceStatusRecorder,
+  })),
+);
+const PRIVATE_SECTIONS = new Set(["credentials", "family-vault"]);
 
-const DashboardHome = lazy(() => import("@/pages/DashboardHome"));
-const TasksPage = lazy(() => import("@/pages/TasksPage"));
-const WebsitesPage = lazy(() => import("@/pages/WebsitesPage"));
-const WordPressManagementPage = lazy(() => import("@/pages/WordPressManagementPage"));
-const GitHubPage = lazy(() => import("@/pages/GitHubPage"));
-const BuildsPage = lazy(() => import("@/pages/BuildsPage"));
-const AppsFunnelsPage = lazy(() => import("@/pages/AppsFunnelsPage"));
-const AIPromptsPage = lazy(() => import("@/pages/AIPromptsPage"));
-const LinksPage = lazy(() => import("@/pages/LinksPage"));
-const NotesPage = lazy(() => import("@/pages/NotesPage"));
-const FocusPage = lazy(() => import("@/pages/FocusPage"));
-const FamilySchedulePage = lazy(() => import("@/pages/FamilySchedulePage"));
-const CalendarPage = lazy(() => import("@/pages/CalendarPage"));
-const ProjectsPage = lazy(() => import("@/pages/ProjectsPage"));
-const SettingsPage = lazy(() => import("@/pages/SettingsPage"));
-const PaymentsPage = lazy(() => import("@/pages/PaymentsPage"));
-const IdeasPage = lazy(() => import("@/pages/IdeasPage"));
-const CredentialsPage = lazy(() => import("@/pages/CredentialsPage"));
-const FamilyVaultPage = lazy(() => import("@/pages/FamilyVaultPage"));
-const SEOPage = lazy(() => import("@/pages/SEOPage"));
-const CloudflarePage = lazy(() => import("@/pages/CloudflarePage"));
-const VercelPage = lazy(() => import("@/pages/VercelPage"));
-const HabitsPage = lazy(() => import("@/pages/HabitsPage"));
-const ReviewPage = lazy(() => import("@/pages/ReviewPage"));
-const NowTodayPage = lazy(() => import("@/pages/NowTodayPage"));
-const DecisionsPage = lazy(() => import("@/pages/DecisionsPage"));
-const ControlCenterPage = lazy(() => import("@/pages/ControlCenterPage"));
-const IndustryPage = lazy(() => import("@/pages/IndustryPage"));
-const MentionsPage = lazy(() => import("@/pages/MentionsPage"));
-const AudiencePage = lazy(() => import("@/pages/AudiencePage"));
-const RemindersPage = lazy(() => import("@/pages/RemindersPage"));
-const CustomModulePage = lazy(() => import("@/pages/CustomModulePage"));
-const DemoPage = lazy(() => import("@/pages/DemoPage"));
+type SectionModule = { default: React.ComponentType<any> };
 
-const sectionMap: Record<string, React.ComponentType<any> | React.LazyExoticComponent<any>> = {
-  dashboard: DashboardHome,
-  now: NowTodayPage,
-  decisions: DecisionsPage,
-  tasks: TasksPage,
-  "google-tasks": GoogleTasksPage,
-  websites: WebsitesPage,
-  "wp-manage": WordPressManagementPage,
-  github: GitHubPage,
-  builds: BuildsPage,
-  "apps-funnels": AppsFunnelsPage,
-  links: LinksPage,
-  "ai-prompts": AIPromptsPage,
-  notes: NotesPage,
-  focus: FocusPage,
-  calendar: CalendarPage,
-  "family-schedule": FamilySchedulePage,
-  projects: ProjectsPage,
-  settings: SettingsPage,
-  payments: PaymentsPage,
-  ideas: IdeasPage,
-  credentials: CredentialsPage,
-  "family-vault": FamilyVaultPage,
-  seo: SEOPage,
-  cloudflare: CloudflarePage,
-  vercel: VercelPage,
-  habits: HabitsPage,
-  review: ReviewPage,
-  "control-center": ControlCenterPage,
-  industry: IndustryPage,
-  mentions: MentionsPage,
-  audience: AudiencePage,
-  reminders: RemindersPage,
-  demo: DemoPage,
+// One importer per section: the lazy components use them, and the active section's chunk
+// is requested at module load (below) so it downloads while local storage opens instead
+// of after the loading splash.
+const sectionImporters: Record<string, () => Promise<SectionModule>> = {
+  dashboard: () => import("@/pages/DashboardHome"),
+  now: () => import("@/pages/NowTodayPage"),
+  decisions: () => import("@/pages/DecisionsPage"),
+  tasks: () => import("@/pages/TasksPage"),
+  "google-tasks": () => import("@/pages/GoogleTasksPage"),
+  websites: () => import("@/pages/WebsitesPage"),
+  "wp-manage": () => import("@/pages/WordPressManagementPage"),
+  github: () => import("@/pages/GitHubPage"),
+  builds: () => import("@/pages/BuildsPage"),
+  "apps-funnels": () => import("@/pages/AppsFunnelsPage"),
+  links: () => import("@/pages/LinksPage"),
+  "ai-prompts": () => import("@/pages/AIPromptsPage"),
+  notes: () => import("@/pages/NotesPage"),
+  focus: () => import("@/pages/FocusPage"),
+  calendar: () => import("@/pages/CalendarPage"),
+  "family-schedule": () => import("@/pages/FamilySchedulePage"),
+  projects: () => import("@/pages/ProjectsPage"),
+  settings: () => import("@/pages/SettingsPage"),
+  payments: () => import("@/pages/PaymentsPage"),
+  ideas: () => import("@/pages/IdeasPage"),
+  credentials: () => import("@/pages/CredentialsPage"),
+  "family-vault": () => import("@/pages/FamilyVaultPage"),
+  seo: () => import("@/pages/SEOPage"),
+  cloudflare: () => import("@/pages/CloudflarePage"),
+  vercel: () => import("@/pages/VercelPage"),
+  habits: () => import("@/pages/HabitsPage"),
+  review: () => import("@/pages/ReviewPage"),
+  "control-center": () => import("@/pages/ControlCenterPage"),
+  industry: () => import("@/pages/IndustryPage"),
+  mentions: () => import("@/pages/MentionsPage"),
+  audience: () => import("@/pages/AudiencePage"),
+  reminders: () => import("@/pages/RemindersPage"),
+  demo: () => import("@/pages/DemoPage"),
 };
+const importCustomModulePage = () => import("@/pages/CustomModulePage");
+const CustomModulePage = lazy(importCustomModulePage);
+
+const sectionMap: Record<string, React.LazyExoticComponent<React.ComponentType<any>>> =
+  Object.fromEntries(Object.entries(sectionImporters).map(([id, load]) => [id, lazy(load)]));
+const DashboardHome = sectionMap.dashboard;
 
 // A bookmarked #section=… link selects its section before the first render
 // (client only). Otherwise the persisted section, usually Today, is downloaded
@@ -108,6 +93,21 @@ if (typeof window !== "undefined") {
   if (fromHash && fromHash !== useNavigationStore.getState().activeSection) {
     useNavigationStore.getState().setActiveSection(fromHash);
   }
+  // Start the first section's download now. A morning-email link (?section=…) wins,
+  // exactly as the effect in DashboardLayout applies it after mount.
+  let requested: string | null = null;
+  try {
+    requested = new URL(window.location.href).searchParams.get("section");
+  } catch {
+    requested = null;
+  }
+  const initial =
+    requested && requested in sectionImporters ? requested : useNavigationStore.getState().activeSection;
+  const importer = initial.startsWith("custom-")
+    ? importCustomModulePage
+    : (sectionImporters[initial] ?? sectionImporters.dashboard);
+  void importer().catch(() => undefined);
+  if (PRIVATE_SECTIONS.has(initial)) void importPrivateVaultGate().catch(() => undefined);
 }
 
 function LoadingSkeleton() {
@@ -216,7 +216,9 @@ export default function DashboardLayout() {
       <WorkspaceNavigationEffects />
       <NavigationAccountSync />
       <DeletedResourcesAccountSync />
-      <DeviceStatusRecorder />
+      <Suspense fallback={null}>
+        <DeviceStatusRecorder />
+      </Suspense>
       <BackgroundIntelligence />
       <div className="v10-aurora-bg" aria-hidden />
       <a href="#main-content" className="a11y-skip-link">
@@ -261,8 +263,8 @@ export default function DashboardLayout() {
                     key={activeSection}
                     className="animate-in fade-in-0 slide-in-from-bottom-1 duration-200"
                   >
-                    {activeSection === "credentials" || activeSection === "family-vault" ? (
-                      <PrivateVaultGate><VaultBackupControls /><Suspense fallback={<LoadingSkeleton />}><Section sectionId={activeSection} /></Suspense></PrivateVaultGate>
+                    {PRIVATE_SECTIONS.has(activeSection) ? (
+                      <PrivateVaultGate><Suspense fallback={null}><VaultBackupControls /></Suspense><Suspense fallback={<LoadingSkeleton />}><Section sectionId={activeSection} /></Suspense></PrivateVaultGate>
                     ) : <Section sectionId={activeSection} {...({ sectionId: activeSection } as any)} />}
                   </div>
                 </Suspense>

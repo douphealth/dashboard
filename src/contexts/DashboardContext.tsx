@@ -28,8 +28,18 @@ import type {
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useDataStore } from "@/stores/dataStore";
 import { startCloudSync } from "@/lib/cloudSync";
-import { ensurePortfolioBootstrap } from "@/lib/portfolioBootstrap";
-import { ensureWorkspaceBootstrap } from "@/lib/workspaceBootstrap";
+import { runCatalogBootstrapIfNeeded } from "@/lib/bootstrapGuard";
+
+/** Run optional work when the main thread is idle (or soon, where idle callbacks are missing). */
+function whenIdle(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(() => resolve(), { timeout: 3_000 });
+    } else {
+      window.setTimeout(resolve, 0);
+    }
+  });
+}
 
 // Re-export types for backward compat with old imports
 export type {
@@ -130,11 +140,19 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
         void cloud.then(() => import("@/lib/privateVault")).then(m => m.publishVaultEnvelope()).catch(() => undefined);
         // Prefer restoring cloud records before seeding reference catalogs.
         // A timeout ensures optional starter data eventually appears if Google hangs.
-        void Promise.race([cloud, new Promise(resolve => window.setTimeout(resolve, 8_000))])
-          .then(async () => {
-            await ensurePortfolioBootstrap();
-            await ensureWorkspaceBootstrap();
-          })
+        const cloudSettled = Promise.race([cloud, new Promise(resolve => window.setTimeout(resolve, 8_000))]);
+        // Google Tasks/Calendar passes after edits, on focus, when back online and every two
+        // minutes on every page (not only while Today or Calendar is open). Deferred behind the
+        // cloud start like everything else here; it does nothing on a device without Google.
+        void cloudSettled
+          .then(() => import("@/lib/googleSync"))
+          .then(module => module.startGoogleAutoSync())
+          .catch(error => console.warn("Google auto-sync unavailable", error));
+        // The catalog bootstrap runs only when the catalog, this device's websites or the seeded
+        // tables changed (or weekly), and only once the main thread is idle.
+        void cloudSettled
+          .then(whenIdle)
+          .then(() => runCatalogBootstrapIfNeeded())
           .catch(error => console.warn("Optional catalog bootstrap unavailable", error));
       }, 75);
     });

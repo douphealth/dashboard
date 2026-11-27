@@ -99,17 +99,70 @@ export function clearGCalConfig(): void {
 // server. When that is available every calendar read and write goes through
 // it, and the user never signs in or pastes anything.
 let appAccountReady: boolean | null = null;
+// The answer rarely changes, so it is kept for a day on this device instead of costing a
+// server call on every app open. Pressing Connect always asks again.
+const APP_ACCOUNT_STATUS_KEY = "mc-gcal-app-account-v1";
+const APP_ACCOUNT_STATUS_TTL_MS = 24 * 60 * 60_000;
 
-export async function refreshAppCalendarAccount(): Promise<boolean> {
-  if (appAccountReady !== null) return appAccountReady;
+function readCachedAppAccount(): boolean | null {
+  try {
+    const cached = JSON.parse(localStorage.getItem(APP_ACCOUNT_STATUS_KEY) || "null");
+    if (!cached || typeof cached.available !== "boolean" || typeof cached.at !== "number") return null;
+    const age = Date.now() - cached.at;
+    return age >= 0 && age < APP_ACCOUNT_STATUS_TTL_MS ? cached.available : null;
+  } catch {
+    return null;
+  }
+}
+
+function rememberAppAccount(available: boolean) {
+  appAccountReady = available;
+  try {
+    localStorage.setItem(APP_ACCOUNT_STATUS_KEY, JSON.stringify({ available, at: Date.now() }));
+  } catch {
+    /* kept for this page only */
+  }
+}
+
+function forgetAppAccount() {
+  appAccountReady = null;
+  try {
+    localStorage.removeItem(APP_ACCOUNT_STATUS_KEY);
+  } catch {
+    /* next check asks the server */
+  }
+}
+
+// What the server function answers when the connector keys are not set.
+const APP_ACCOUNT_REMOVED = /^Google Calendar is not connected to this app\b/;
+
+let appAccountCheck: Promise<boolean> | null = null;
+
+export async function refreshAppCalendarAccount(options: { force?: boolean } = {}): Promise<boolean> {
+  if (!options.force) {
+    if (appAccountReady !== null) return appAccountReady;
+    const cached = readCachedAppAccount();
+    if (cached !== null) return (appAccountReady = cached);
+    // Several panels ask at once on open; they share one server call.
+    if (appAccountCheck) return appAccountCheck;
+  }
+  appAccountCheck = askAppCalendarAccount().finally(() => {
+    appAccountCheck = null;
+  });
+  return appAccountCheck;
+}
+
+async function askAppCalendarAccount(): Promise<boolean> {
   try {
     const { gcalGatewayStatus } = await import("@/lib/googleCalendarGateway.functions");
     const { available } = await gcalGatewayStatus();
-    appAccountReady = available;
+    rememberAppAccount(available);
+    return available;
   } catch {
+    // Unreachable is not "not configured": keep it for this page only, ask again next open.
     appAccountReady = false;
+    return false;
   }
-  return appAccountReady;
 }
 
 export function hasAppCalendarAccount(): boolean {
@@ -209,11 +262,20 @@ async function gcalApiOnce<T>(path: string, init: RequestInit = {}): Promise<T> 
         body: init.body ? JSON.parse(String(init.body)) : undefined,
       },
     });
-    if (status === 204 || !body) return undefined as T;
-    if (status < 200 || status >= 300) {
-      throw new Error(`Google Calendar ${status}: ${body.slice(0, 600)}`);
+    if (status === 503 && APP_ACCOUNT_REMOVED.test(body || "")) {
+      // The connector was removed after the cached "available" answer. Record the server's
+      // answer and fall through to the owner's own Google sign-in, which reports "not
+      // connected" when there is none, instead of retrying as if Google were busy.
+      rememberAppAccount(false);
+    } else {
+      if (status === 204 || !body) return undefined as T;
+      if (status < 200 || status >= 300) {
+        // Revoked or removed connector credentials: stop trusting the day-long cached status.
+        if (status === 401 || status === 403) forgetAppAccount();
+        throw new Error(`Google Calendar ${status}: ${body.slice(0, 600)}`);
+      }
+      return JSON.parse(body) as T;
     }
-    return JSON.parse(body) as T;
   }
   const token = await ensureToken();
   const res = await fetch(`https://www.googleapis.com/calendar/v3${path}`, {
@@ -400,8 +462,8 @@ export async function deleteGCalEvent(eventId: string, calendarId = "primary"): 
 }
 
 export async function connectGCal(): Promise<{ email?: string; redirected?: boolean }> {
-  // Preferred path: the Google account already authorized for this app.
-  if (await refreshAppCalendarAccount()) {
+  // Preferred path: the Google account already authorized for this app (asked afresh on Connect).
+  if (await refreshAppCalendarAccount({ force: true })) {
     const calendars = await listCalendars();
     const primary = calendars.find((cal) => cal.primary && /@/.test(cal.id));
     if (primary) setGCalConfig({ connectedEmail: primary.id });
@@ -520,6 +582,9 @@ export interface PushableTask {
   area?: string;
   blocks?: { date: string; start: string; end: string; done?: boolean }[];
   deletedAt?: string;
+  /** Reminder keys ("15min", "1day", "custom:90", …) measured back from the due time. */
+  reminders?: string[];
+  reminder?: string;
 }
 
 export type TaskEventBody = {
@@ -531,7 +596,56 @@ export type TaskEventBody = {
   start: { date?: string; dateTime?: string; timeZone?: string };
   end: { date?: string; dateTime?: string; timeZone?: string };
   recurrence?: string[];
+  reminders?: { useDefault: false; overrides: Array<{ method: "popup"; minutes: number }> };
 };
+
+const REMINDER_PRESET_MINUTES: Record<string, number> = {
+  "at-time": 0,
+  "5min": 5,
+  "15min": 15,
+  "30min": 30,
+  "1hr": 60,
+  "2hr": 120,
+  "1day": 1440,
+};
+// Google Calendar accepts popups up to four weeks before an event, and five of them.
+const MAX_POPUP_MINUTES = 40_320;
+
+function reminderMinutes(key: string): number | null {
+  if (key in REMINDER_PRESET_MINUTES) return REMINDER_PRESET_MINUTES[key];
+  const custom = /^custom:(\d+)$/.exec(key);
+  return custom ? Number(custom[1]) : null;
+}
+
+/**
+ * Phone popups for a task's reminders. The app reminds relative to the due date (at its start
+ * time, or 09:00), but the event may sit on a work block or start date, so each popup is
+ * placed at the same absolute moment, measured back from the event's own start. A reminder
+ * that falls after the event start cannot be expressed and is left out rather than fired on
+ * the wrong day.
+ */
+function taskReminderOverrides(task: PushableTask, eventStartMs: number) {
+  const keys = task.reminders?.length ? task.reminders : task.reminder ? [task.reminder] : [];
+  if (!keys.length || !task.dueDate || !Number.isFinite(eventStartMs)) return undefined;
+  const dueTime = task.allDay === false && task.startTime ? task.startTime : "09:00";
+  const dueMs = new Date(`${task.dueDate}T${dueTime}`).getTime();
+  if (!Number.isFinite(dueMs)) return undefined;
+  const minutes = new Set<number>();
+  for (const key of keys) {
+    const offset = reminderMinutes(key);
+    if (offset === null) continue;
+    const before = Math.round((eventStartMs - (dueMs - offset * 60_000)) / 60_000);
+    if (before >= 0 && before <= MAX_POPUP_MINUTES) minutes.add(before);
+  }
+  if (!minutes.size) return undefined;
+  return {
+    useDefault: false as const,
+    overrides: [...minutes]
+      .sort((a, b) => a - b)
+      .slice(0, 5)
+      .map((value) => ({ method: "popup" as const, minutes: value })),
+  };
+}
 
 /**
  * The calendar event that represents a task. Pure apart from reading the "personal as busy"
@@ -586,6 +700,15 @@ export function buildTaskEventBody(
     body.end = { dateTime: `${eventDate}T${endTime || "10:00"}:00`, timeZone };
   }
   if (task.recurring && task.recurringInterval && rrule) body.recurrence = [rrule];
+  // Only tasks with reminders get the key, so every other event keeps an identical body
+  // (and hash) and is not rewritten. A "Busy" projection carries no reminder.
+  if (!busy && task.status !== "done") {
+    const startMs = new Date(
+      isAllDay ? `${eventDate}T00:00` : `${eventDate}T${startTime || "09:00"}`,
+    ).getTime();
+    const reminders = taskReminderOverrides(task, startMs);
+    if (reminders) body.reminders = reminders;
+  }
   return body;
 }
 

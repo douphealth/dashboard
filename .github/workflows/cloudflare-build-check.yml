@@ -24,6 +24,8 @@ jobs:
       - run: bun install
       - name: Build exactly for Cloudflare Pages
         run: bun run build:cloudflare
+      - name: Static assets bypass the Pages Function
+        run: node scripts/check-cloudflare-routes.mjs dist/_routes.json
       - name: Show Cloudflare output
         if: success()
         run: |

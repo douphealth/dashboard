@@ -18,6 +18,13 @@ import midnightAuroraCss from "../midnight-aurora.css?url";
 import mcDesignSystemCss from "../mc-design-system.css?url";
 import printCss from "../print.css?url";
 
+// Web fonts load without blocking the first paint: a parser-inserted third-party stylesheet
+// holds rendering until Google answers, while a script-inserted one never does (the CSS
+// already asks for font-display: swap, so text shows in the fallback font meanwhile).
+const FONT_STYLESHEET =
+  "https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap";
+const FONT_LOADER = `(function(){try{if(document.querySelector('link[data-mc-fonts]'))return;var l=document.createElement('link');l.rel='stylesheet';l.href=${JSON.stringify(FONT_STYLESHEET)};l.setAttribute('data-mc-fonts','');document.head.appendChild(l);}catch(e){}})();`;
+
 function NotFoundComponent() {
   return (
     <div className="flex min-h-screen items-center justify-center bg-background px-4">
@@ -123,13 +130,10 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       },
       { rel: "preconnect", href: "https://fonts.googleapis.com" },
       { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
-      {
-        rel: "stylesheet",
-        href: "https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap",
-      },
       { rel: "icon", href: "/favicon.svg", type: "image/svg+xml" },
       { rel: "alternate icon", href: "/favicon.ico", type: "image/x-icon" },
     ],
+    scripts: [{ children: FONT_LOADER }],
   }),
 
   shellComponent: RootShell,
