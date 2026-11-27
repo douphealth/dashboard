@@ -60,7 +60,8 @@ export function isRegression(
   incomingSeverity: Severity | undefined,
   now: Date = new Date(),
 ): boolean {
-  const resolved = record.status === "acted" || record.status === "ignored";
+  const resolved =
+    record.status === "acted" || record.status === "ignored" || record.status === "cleared";
   if (!resolved) return false;
   const worse =
     !!incomingSeverity && SEVERITY_RANK[incomingSeverity] > SEVERITY_RANK[record.severity];

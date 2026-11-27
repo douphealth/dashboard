@@ -43,8 +43,14 @@ import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/compone
 import ConfirmDialog, { useConfirmDialog } from "@/components/ConfirmDialog";
 import type { Decision } from "@/lib/db";
 
-const FILTERS = ["open", "acted", "later", "ignored"] as const;
-const LABELS = { open: "Open", acted: "Task linked", later: "Deferred", ignored: "Dismissed" };
+const FILTERS = ["open", "acted", "later", "ignored", "cleared"] as const;
+const LABELS = {
+  open: "Open",
+  acted: "Task linked",
+  later: "Deferred",
+  ignored: "Dismissed",
+  cleared: "Cleared",
+};
 const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3 };
 const SOURCES: Record<Decision["source"], { label: string; section: string }> = {
   seo: { label: "SEO", section: "seo" },

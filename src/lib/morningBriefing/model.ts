@@ -438,8 +438,17 @@ export function buildMorningBriefing(
     .sort((a, b) => b.streak - a.streak)
     .slice(0, 8);
 
-  const decisions = source.decisions
-    .filter((d) => str(d.title) && (d.status === "open" || (d.status === "later" && isoDay(d.deferUntil) && isoDay(d.deferUntil) <= today)))
+  // One line per finding identity (two devices could each save one before ids were
+  // stable; the newest copy wins). Overdue-task findings repeat the Overdue list.
+  const newestByIdentity = new Map<string, Rec>();
+  for (const d of source.decisions) {
+    if (!str(d.title) || d.source === "task" || str(d.mergedInto)) continue;
+    if (!(d.status === "open" || (d.status === "later" && isoDay(d.deferUntil) && isoDay(d.deferUntil) <= today))) continue;
+    const identity = str(d.groupKey) || str(d.id);
+    const held = newestByIdentity.get(identity);
+    if (!held || str(d.updatedAt) > str(held.updatedAt)) newestByIdentity.set(identity, d);
+  }
+  const decisions = [...newestByIdentity.values()]
     .sort((a, b) => (SEVERITY_RANK[str(a.severity)] ?? 9) - (SEVERITY_RANK[str(b.severity)] ?? 9))
     .slice(0, 4)
     .map((d) => ({ title: str(d.title).slice(0, 140), severity: str(d.severity) || "medium", recommendation: str(d.recommendation).slice(0, 220) || undefined }));
