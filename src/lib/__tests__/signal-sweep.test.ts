@@ -204,6 +204,34 @@ describe("sweep scheduling", () => {
     h.fireTimer();
     expect(h.runs).toHaveLength(0);
   });
+
+  it("waits for this page session's pull when this browser was connected to an account before", () => {
+    // MERGE-1: after the Google hour runs out a connected browser reads as signed out, but the
+    // copy here can be days old: its new findings would replace the owner's decisions on reconnect.
+    const before = { remembered: true, pulledThisSession: false };
+    expect(cloudAllowsAutoSweep("signed-out", "2026-11-03T13:00:00Z", before)).toBe(false);
+    expect(cloudAllowsAutoSweep("offline", "2026-11-03T13:00:00Z", before)).toBe(false);
+    expect(cloudAllowsAutoSweep("error", "2026-11-03T13:00:00Z", before)).toBe(false);
+    const pulled = { remembered: true, pulledThisSession: true };
+    expect(cloudAllowsAutoSweep("synced", "2026-11-03T13:00:00Z", pulled)).toBe(true);
+    expect(cloudAllowsAutoSweep("offline", "2026-11-03T13:00:00Z", pulled)).toBe(true);
+    expect(cloudAllowsAutoSweep("syncing", "2026-11-03T13:00:00Z", pulled)).toBe(false);
+    // A browser never connected to cloud sync keeps sweeping on its own.
+    expect(cloudAllowsAutoSweep("signed-out", null, { remembered: false, pulledThisSession: false })).toBe(true);
+
+    let readiness = before;
+    let status: "signed-out" | "synced" = "signed-out";
+    const h = harness({ cloudStatus: () => status, cloudReadiness: () => readiness });
+    h.fireTimer();
+    h.visible();
+    h.scheduler.afterCollection();
+    expect(h.runs).toHaveLength(0);
+    // The owner taps, the reconnect pulls, and the pass that was held back runs.
+    readiness = pulled;
+    status = "synced";
+    h.cloud("synced");
+    expect(h.runs).toEqual([undefined]);
+  });
 });
 
 describe("Home findings count", () => {

@@ -318,6 +318,14 @@ function relativeDue(due: string, today: string) {
   return shortDate(due);
 }
 
+const EMAIL_OWN_HEALTH = /^sync\|(?:[^|]+\|)?(?:email-sender|briefing-snapshot)$/;
+/** A health finding the email reports another way: its own health, or a collector in the ops line. */
+function healthListedElsewhere(groupKey: string, failing: ReadonlySet<string>): boolean {
+  if (EMAIL_OWN_HEALTH.test(groupKey)) return true;
+  const collector = /^sync\|(?:[^|]+\|)?([^|]+)$/.exec(groupKey);
+  return !!collector && failing.has(collector[1]);
+}
+
 export function buildMorningBriefing(
   source: BriefingSource,
   opts: {
@@ -496,9 +504,13 @@ export function buildMorningBriefing(
 
   // One line per finding identity (two devices could each save one before ids were
   // stable; the newest copy wins). Overdue-task findings repeat the Overdue list.
+  // Collector health is reported once, in the ops line; the email's own sender and data
+  // copy are never listed as findings in the email they produce.
+  const failingHealth = new Set((opts.health ?? []).filter((row) => row.status === "error").map((row) => str(row.id)));
   const newestByIdentity = new Map<string, Rec>();
   for (const d of source.decisions) {
     if (!str(d.title) || d.source === "task" || str(d.mergedInto)) continue;
+    if (healthListedElsewhere(str(d.groupKey), failingHealth)) continue;
     if (!(d.status === "open" || (d.status === "later" && isoDay(d.deferUntil) && isoDay(d.deferUntil) <= today))) continue;
     const identity = str(d.groupKey) || str(d.id);
     const held = newestByIdentity.get(identity);
@@ -524,8 +536,17 @@ export function buildMorningBriefing(
     if (w.status === "down") watch.push({ label: `${str(w.name)} is down`, detail: safeUrl(w.url) || undefined, tone: "red", section: "websites" });
     else if (w.status === "maintenance") watch.push({ label: `${str(w.name)} in maintenance`, tone: "amber", section: "websites" });
   }
+  // A site check the Worker already reports as a red line above is not counted again here.
+  const alertText = (opts.alerts ?? []).map((line) => `${line.label} · ${line.detail ?? ""}`.toLowerCase());
+  const siteNames = new Map(source.websites.map((w) => [str(w.id), str(w.name)]));
+  const shownAsAlert = (i: Rec) => {
+    const name = siteNames.get(str(i.websiteId));
+    const line = name ? `${name}: ${str(i.title)}`.toLowerCase() : "";
+    return !!line && alertText.some((text) => text.includes(line));
+  };
   const seriousSeo = source.seoIssues.filter((i) =>
-    ["critical", "high"].includes(str(i.severity)) && !["resolved", "fixed", "ignored", "closed", "done", "wont-fix"].includes(str(i.status)));
+    ["critical", "high"].includes(str(i.severity)) && !["resolved", "fixed", "ignored", "closed", "done", "wont-fix"].includes(str(i.status)) &&
+    !shownAsAlert(i));
   if (seriousSeo.length) watch.push({ label: `${seriousSeo.length} serious SEO issue${seriousSeo.length === 1 ? "" : "s"} open`,
     detail: seriousSeo.slice(0, 2).map((i) => str(i.title)).join(" · ").slice(0, 200), tone: "amber", section: "seo" });
   const validationsDue = source.validations.filter((v) => failedCheckListed(v, source.validations, today) ||

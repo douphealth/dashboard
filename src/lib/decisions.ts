@@ -19,15 +19,17 @@ import { logAudit } from "@/lib/audit";
 import { todayISO, addDaysLocal, fmtLocal } from "@/lib/overdue";
 import { isRotten } from "@/lib/triage";
 import { dueState } from "@/lib/financeLedger";
-import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
+import { markCloudRecordCreated, markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
 import { fingerprint, isSuppressed, isRegression, cooldownFrom } from "@/lib/fingerprint";
 import { externalMentionFilter } from "@/lib/mentionVisibility";
 import { deduplicateStreamItems } from "@/lib/intelligencePresentation";
 import { groupWatchTerms, watchIdentityKey } from "@/lib/watchTerms";
 import { stableBootstrapId } from "@/lib/bootstrapIdentity";
 import { buildIntelligenceCapture, captureTaskIdFor } from "@/lib/intelligenceCapture";
-import { seoActionTaskForIssue } from "@/lib/seoActionTasks";
+import { projectForWebsite, seoActionTaskForIssue } from "@/lib/seoActionTasks";
 import { attributedArticle, canonicalWebUrl, isRecentIso } from "@/lib/intelligenceQuality";
+import { SITE_CHECKS, siteCheckTitle } from "@/lib/backgroundJobs/siteHealth";
+import type { SiteCheckName } from "@/lib/backgroundJobs/results";
 
 function nowISO() {
   return new Date().toISOString();
@@ -36,12 +38,14 @@ function nowISO() {
 /**
  * Save a finding and queue it for cloud sync. Background refreshes pass the
  * fields they changed, so a sighting never overwrites a decision the owner
- * made on another device in the meantime.
+ * made on another device in the meantime. A new finding is fill-only: its id is
+ * the same on every device, so the cloud's copy (with the owner's decision) wins.
  */
-async function persist(d: Decision, fields?: readonly string[]) {
+async function persist(d: Decision, fields?: readonly string[], created = false) {
   await db.decisions.put(d);
   try {
-    markCloudRecordDirty("decisions", d.id, "put", fields);
+    if (created) markCloudRecordCreated("decisions", d.id);
+    else markCloudRecordDirty("decisions", d.id, "put", fields);
     queueCloudPush();
   } catch {
     /* offline-safe */
@@ -124,7 +128,86 @@ export interface ObservedFindings {
   completeScopes: Set<string>;
   /** groupKey → note: positive evidence (e.g. this device's health is ok) that clears a finding. */
   positiveClears: Map<string, string>;
+  /**
+   * groupKey → when it was read: a reading that no longer reports a problem shared by every
+   * device (the email sender). It clears only a finding last seen before then (see reconcile).
+   */
+  readings: Map<string, string>;
 }
+
+/** Health of something every device shares (the morning email's sender): one finding for all. */
+const SHARED_HEALTH = new Set(["email-sender"]);
+
+/** The morning email's own health rows: their own wording, and any non-error reading clears them. */
+const EMAIL_HEALTH: Record<string, { title: string; recommendation: (error: string) => string }> = {
+  "email-sender": {
+    title: "Morning email is not being sent",
+    recommendation: (error) =>
+      /never checked in/i.test(error)
+        ? "Deploy the email Worker and give it the same DIGEST_CRON_SECRET as the site"
+        : /DIGEST_CRON_SECRET differs|no DIGEST_CRON_SECRET/i.test(error)
+          ? "Set the email Worker's DIGEST_CRON_SECRET to the site's value"
+          : /not checked in since/i.test(error)
+            ? "Check the email Worker's deployments and cron trigger in Cloudflare, then redeploy it"
+            : "Open Settings › Morning email and check the email Worker's last error",
+  },
+  "briefing-snapshot": {
+    title: "Email data copy could not be refreshed",
+    recommendation: () =>
+      "On that device, sign in to Google or enter the current owner passcode in Settings so the email gets current data",
+  },
+};
+
+/** The SEO issue category the email Worker files each unattended site check under. */
+export const siteCheckCategory = (check: SiteCheckName) => (check === "homepage" ? "other" : "indexing");
+/** The sweep's WordPress rule for each unattended site check (signalSweep.wordpressObservations). */
+const WP_RULE: Record<SiteCheckName, string> = { homepage: "unreachable", noindex: "noindex", robots: "robots" };
+
+/** The finding key of an SEO issue. */
+export function seoIssueKey(issue: Pick<SEOIssue, "websiteId" | "category" | "title">): string {
+  return `seo|${issue.websiteId}|${issue.category}|${issue.title.toLowerCase().slice(0, 60)}`;
+}
+
+/** Both keys one public site check is reported under: the Worker's SEO issue and the WordPress rule. */
+export function siteCheckKeys(websiteId: string, check: SiteCheckName): string[] {
+  return [
+    seoIssueKey({ websiteId, category: siteCheckCategory(check), title: siteCheckTitle(check) }),
+    `wp|${websiteId}|${WP_RULE[check]}`,
+  ];
+}
+
+/** The site and check a site-check key reports, or null. */
+function siteCheckOf(groupKey: string): { websiteId: string; check: SiteCheckName } | null {
+  const wp = /^wp\|([^|]+)\|([^|]+)$/.exec(groupKey);
+  const seo = /^seo\|([^|]+)\|/.exec(groupKey);
+  const websiteId = wp?.[1] ?? seo?.[1];
+  if (!websiteId) return null;
+  const check = SITE_CHECKS.find((name) => siteCheckKeys(websiteId, name).includes(groupKey));
+  return check ? { websiteId, check } : null;
+}
+
+/**
+ * The problem a finding is about: its groupKey, except for problems reported or once saved
+ * under more than one key, which are one finding:
+ * - one public site check, as the Worker's SEO issue and as the WordPress check
+ *   (seo|<site>|indexing|homepage is set to noindex and wp|<site>|noindex): site|<site>|<check>;
+ * - the email sender's health, briefly saved per device (sync|<device>|email-sender): sync|email-sender.
+ */
+export function findingIdentity(groupKey: string): string {
+  const perDevice = /^sync\|[^|]+\|([^|]+)$/.exec(groupKey);
+  if (perDevice && SHARED_HEALTH.has(perDevice[1])) return `sync|${perDevice[1]}`;
+  const site = siteCheckOf(groupKey);
+  if (site) return `site|${site.websiteId}|${site.check}`;
+  return groupKey;
+}
+
+/** The other key a site check is reported under, so either source finds the one finding. */
+export function siteCheckAliases(groupKey: string): string[] {
+  const site = siteCheckOf(groupKey);
+  return site ? siteCheckKeys(site.websiteId, site.check).filter((key) => key !== groupKey) : [];
+}
+
+const validIso = (iso: string | undefined) => !!iso && Number.isFinite(Date.parse(iso));
 
 const VERIFIED = new Set(["exact-domain", "exact-handle", "anchored-name", "exact-brand"]);
 
@@ -154,14 +237,18 @@ export function observeFindings(input: {
   const observations: FindingObservation[] = [];
   const completeScopes = new Set<string>();
   const positiveClears = new Map<string, string>();
+  const readings = new Map<string, string>();
 
   if (input.seoIssues) {
     completeScopes.add("seo");
     for (const issue of input.seoIssues) {
       // In-progress issues are still reported; they just do not need a second prompt.
       if (issue.status !== "open" && issue.status !== "in-progress") continue;
+      const groupKey = seoIssueKey(issue);
+      const aliasKeys = siteCheckAliases(groupKey);
       observations.push({
-        groupKey: `seo|${issue.websiteId}|${issue.category}|${issue.title.toLowerCase().slice(0, 60)}`,
+        groupKey,
+        ...(aliasKeys.length ? { aliasKeys } : {}),
         title: issue.title,
         context: `SEO ${issue.category} issue observed ${(issue.observedAt || "date not recorded").slice(0, 19)}${issue.url ? ` on ${issue.url}` : ""}.`,
         source: "seo",
@@ -242,24 +329,39 @@ export function observeFindings(input: {
 
   if (input.health) {
     // Sync health is per device: a finding names this device, and only a positive
-    // reading on the same device clears it, so devices never undo each other.
+    // reading on the same device clears it, so devices never undo each other. The
+    // email sender is shared by every device: one finding, cleared by any device's
+    // reading taken after its last sighting.
     const device = input.deviceId || "this-device";
     for (const h of input.health) {
-      if (h.status === "ok") {
-        const note = `Cleared automatically: ${h.label} synced successfully on this device (checked ${today}).`;
-        positiveClears.set(`sync|${device}|${h.id}`, note);
-        positiveClears.set(`sync|${h.id}`, note);
+      const shared = SHARED_HEALTH.has(h.id);
+      const email = EMAIL_HEALTH[h.id];
+      const groupKey = shared ? `sync|${h.id}` : `sync|${device}|${h.id}`;
+      if (h.status !== "error") {
+        // A stale or paused morning email is not a failing one; other collectors clear on "ok" only.
+        if (shared) {
+          if (validIso(h.lastAttemptAt)) readings.set(groupKey, isoOf(h.lastAttemptAt!));
+        } else if (h.status === "ok" || email) {
+          const note = `Cleared automatically: ${h.label} ${h.status === "ok" ? "synced successfully" : "is no longer failing"} on this device (checked ${today}).`;
+          positiveClears.set(groupKey, note);
+          positiveClears.set(`sync|${h.id}`, note);
+        }
         continue;
       }
-      if (h.status !== "error" || isAccessRefusal(h)) continue;
+      if (isAccessRefusal(h)) continue;
+      const error = (h.error ?? "The last sync attempt failed.").slice(0, 400);
       observations.push({
-        groupKey: `sync|${device}|${h.id}`,
-        title: `${h.label} is failing to sync`,
-        context: `${(h.error ?? "The last sync attempt failed.").slice(0, 400)}\n\nReported by one of your devices (${device.slice(0, 8)}).`,
+        groupKey,
+        aliasKeys: shared ? [`sync|${device}|${h.id}`] : undefined,
+        title: email?.title ?? `${h.label} is failing to sync`,
+        context: shared
+          ? `${error}\n\nLast checked from one of your devices (${device.slice(0, 8)}).`
+          : `${error}\n\nReported by one of your devices (${device.slice(0, 8)}).`,
         source: "sync",
         severity: "high",
         sourceRef: h.id,
-        recommendation: `Reconnect ${h.label} or stop relying on its data`,
+        recommendation: email ? email.recommendation(error) : `Reconnect ${h.label} or stop relying on its data`,
+        ...(shared && validIso(h.lastAttemptAt) ? { observedAt: h.lastAttemptAt } : {}),
       });
     }
   }
@@ -280,7 +382,7 @@ export function observeFindings(input: {
     }
   }
 
-  return { observations, completeScopes, positiveClears };
+  return { observations, completeScopes, positiveClears, readings };
 }
 
 // ─── Upsert ──────────────────────────────────────────────────────────────────
@@ -290,11 +392,20 @@ export type UpsertOutcome =
 
 /** The row that owns a groupKey: never a merged copy; the oldest when legacy copies exist. */
 async function canonicalFor(keys: string[]): Promise<Decision | undefined> {
-  const rows: Decision[] = [];
-  for (const key of [...new Set(keys)]) {
-    rows.push(...(await db.decisions.where("groupKey").equals(key).toArray()));
-  }
-  return rows
+  const rows = new Map<string, Decision>();
+  const add = (list: Decision[]) => list.forEach((row) => rows.set(row.id, row));
+  for (const key of [...new Set(keys)]) add(await db.decisions.where("groupKey").equals(key).toArray());
+  // Copies saved per device under a shared problem's other keys (see findingIdentity).
+  const shared = new Set(
+    keys.map(findingIdentity).filter((identity) => identity.startsWith("sync|") && SHARED_HEALTH.has(identity.slice(5))),
+  );
+  if (shared.size)
+    add(
+      (await db.decisions.where("groupKey").startsWith("sync|").toArray()).filter((row) =>
+        shared.has(findingIdentity(row.groupKey)),
+      ),
+    );
+  return [...rows.values()]
     .filter((row) => !row.mergedInto)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))[0];
 }
@@ -452,7 +563,7 @@ async function applyFinding(
     createdAt: stamp,
     updatedAt: stamp,
   };
-  await persist(d);
+  await persist(d, undefined, true);
   await logAudit({
     action: "decision",
     collection: "decisions",
@@ -527,6 +638,39 @@ export async function applyObservations(
   return counts;
 }
 
+/**
+ * One observation per problem (see findingIdentity): when two sources report one site check,
+ * the more severe (or the dated device reading) speaks for both, and every key either was
+ * reported under stays observed, so one pass never writes the finding twice or clears it.
+ */
+export function mergeObservations(observations: readonly FindingObservation[]): FindingObservation[] {
+  const groups = new Map<string, FindingObservation[]>();
+  for (const o of observations) {
+    const identity = findingIdentity(o.groupKey);
+    groups.set(identity, [...(groups.get(identity) ?? []), o]);
+  }
+  return [...groups.values()].map((group) => {
+    if (group.length === 1) return group[0];
+    const [primary] = [...group].sort(
+      (a, b) =>
+        SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] ||
+        Number(!!b.observedAt) - Number(!!a.observedAt) ||
+        a.groupKey.localeCompare(b.groupKey),
+    );
+    const keys = new Set(group.flatMap((o) => [o.groupKey, ...(o.aliasKeys ?? [])]));
+    keys.delete(primary.groupKey);
+    // Acting on an SEO finding links the action planned for its SEO issue, when there is one.
+    const issue = group.find((o) => scopeOf(o.groupKey) === "seo" && o.sourceRef);
+    return {
+      ...primary,
+      ...(primary.source === "seo" && issue ? { sourceRef: issue.sourceRef } : {}),
+      aliasKeys: [...keys],
+      create: group.some((o) => o.create !== false) ? undefined : false,
+      retireNote: group.every((o) => o.retireNote) ? primary.retireNote : undefined,
+    };
+  });
+}
+
 // ─── Reconcile ───────────────────────────────────────────────────────────────
 
 /** The time of the device-local reading that covered this groupKey, if any. */
@@ -574,6 +718,7 @@ export async function reconcileDecisions(input: {
   for (const o of input.observations) {
     for (const key of [o.groupKey, ...(o.aliasKeys ?? [])]) {
       observed.add(key);
+      observed.add(findingIdentity(key));
       if (o.retireNote) retire.set(key, o.retireNote);
     }
   }
@@ -582,13 +727,16 @@ export async function reconcileDecisions(input: {
     if (d.mergedInto || !["open", "later", "acted"].includes(d.status)) continue;
     let note: string | undefined;
     let evidenceAt: string | undefined;
+    const identity = findingIdentity(d.groupKey);
     if (input.positiveClears?.has(d.groupKey)) note = input.positiveClears.get(d.groupKey);
-    else if (observed.has(d.groupKey)) {
+    else if (observed.has(d.groupKey) || observed.has(identity)) {
       if (d.status !== "acted") note = retire.get(d.groupKey);
     } else if (input.completeScopes.has(scopeOf(d.groupKey))) {
       note = `Cleared automatically: ${scopeLabel(d.groupKey)} no longer reports this (checked ${today}).`;
     } else {
-      const readAt = readingFor(d.groupKey, readings);
+      const readAt = [readingFor(d.groupKey, readings), readingFor(identity, readings)]
+        .filter((at): at is string => !!at)
+        .sort((a, b) => ms(b) - ms(a))[0];
       if (readAt && readingIsNewer(readAt, d)) {
         evidenceAt = isoOf(readAt);
         note = `Cleared automatically: ${scopeLabel(d.groupKey)} no longer reports this (checked ${fmtLocal(new Date(ms(readAt)))}).`;
@@ -626,7 +774,8 @@ export async function mergeDuplicateDecisions(now: Date = new Date()): Promise<n
   const groups = new Map<string, Decision[]>();
   for (const d of await db.decisions.toArray()) {
     if (d.mergedInto || !d.groupKey) continue;
-    groups.set(d.groupKey, [...(groups.get(d.groupKey) ?? []), d]);
+    const identity = findingIdentity(d.groupKey);
+    groups.set(identity, [...(groups.get(identity) ?? []), d]);
   }
   let merged = 0;
   const stamp = now.toISOString();
@@ -636,8 +785,12 @@ export async function mergeDuplicateDecisions(now: Date = new Date()): Promise<n
       (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
     );
     const newest = [...rows].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    // A copy another device created after the owner's decision, without knowing it (still
+    // open), never undoes that decision.
+    const unawareCopy =
+      newest.status === "open" && keep.status !== "open" && newest.createdAt > keep.updatedAt;
     const lifecycle =
-      newest.id !== keep.id && newest.updatedAt > keep.updatedAt
+      !unawareCopy && newest.id !== keep.id && newest.updatedAt > keep.updatedAt
         ? {
             status: newest.status,
             linkedTaskId: newest.linkedTaskId ?? keep.linkedTaskId,
@@ -703,6 +856,7 @@ async function existingFollowUp(
       create: {
         ...capture,
         id,
+        linkedProject: await projectForWebsite(websiteId),
         priority: finding.severity,
         scheduledAt: due,
         reviewAt: due,
@@ -724,7 +878,7 @@ export async function actOnDecision(
     decision.source === "task" || decision.source === "mention" || decision.source === "seo"
       ? await existingFollowUp(decision, due)
       : null;
-  const result = await db.transaction("rw", db.decisions, db.tasks, async () => {
+  const result = await db.transaction("rw", db.decisions, db.tasks, db.websites, async () => {
     const current = await db.decisions.get(decision.id);
     if (!current) throw new Error("This finding no longer exists. Refresh the findings list.");
     const linked = current.linkedTaskId ? await db.tasks.get(current.linkedTaskId) : undefined;
@@ -759,7 +913,7 @@ export async function actOnDecision(
           reviewAt: due,
           category: current.source,
           description: `${current.context}\n\nFrom Findings (${current.source}). Planned for ${due}; confirm any real deadline separately.`,
-          linkedProject: current.websiteId ?? "",
+          linkedProject: await projectForWebsite(current.websiteId),
           subtasks: [],
           createdAt: nowISO(),
           touchedAt: todayISO(),

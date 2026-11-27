@@ -9,21 +9,24 @@
 // - findings only clear for sources read in full; device-local sources clear
 //   only on positive evidence from this device, and only when that reading is
 //   newer than every sighting of the finding on any device
-// - an automatic pass waits until this device has pulled the cloud copy once
+// - an automatic pass waits until this device has pulled the cloud copy (in this
+//   page session when an account is remembered here: its copy may be old)
 
 import { db, type AudienceAccount, type AudienceReading, type Task, type Website } from "@/lib/db";
 import {
   applyObservations,
   mergeDuplicateDecisions,
+  mergeObservations,
   observeFindings,
+  siteCheckAliases,
   reconcileDecisions,
   reopenDueDecisions,
   type FindingObservation,
 } from "@/lib/decisions";
 import { deviceId } from "@/lib/deviceStatus";
 import { settleFindingValidations } from "@/lib/validations";
-import { reconcileSeoActionTasks } from "@/lib/seoActionTasks";
-import type { CloudStatus } from "@/lib/cloudSync";
+import { fileTasksUnderSiteAddresses, reconcileSeoActionTasks } from "@/lib/seoActionTasks";
+import type { CloudReadiness, CloudStatus } from "@/lib/cloudSync";
 import type { CloudflareControlSnapshot } from "@/lib/cloudflareControlState";
 import type { CloudflareDeploymentRow } from "@/lib/cloudflareInventory.server";
 import { deployedMs, healthOf } from "@/lib/cloudflareWorkspace";
@@ -264,9 +267,13 @@ export function wordpressObservations(input: {
         title: string,
         recommendation: string,
         source: FindingObservation["source"] = "seo",
-      ) =>
+      ) => {
+        const groupKey = `wp|${site.id}|${rule}`;
+        // The email Worker's site check reports the same problem as an SEO issue: one finding.
+        const aliasKeys = siteCheckAliases(groupKey);
         out.observations.push({
-          groupKey: `wp|${site.id}|${rule}`,
+          groupKey,
+          ...(aliasKeys.length ? { aliasKeys } : {}),
           title: `${title}: ${site.name}`,
           context: `Public check of ${probe.finalUrl || probe.url} on ${checked}.`,
           source,
@@ -276,6 +283,7 @@ export function wordpressObservations(input: {
           recommendation,
           observedAt: probe.checkedAt,
         });
+      };
       const read = (rule: string) =>
         out.completePrefixes.set(`wp|${site.id}|${rule}`, probe.checkedAt);
       if (confirmedOutage(input.fleet[site.id]?.probe, sweepProbe, now.getTime() - WP_FRESH_MS)) {
@@ -689,6 +697,17 @@ async function observeProviders(websites: Website[], now: Date): Promise<Provide
   return out;
 }
 
+/** Device readings from every source, the newest per key. */
+function mergeReadings(...sources: ReadonlyMap<string, string>[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const source of sources)
+    for (const [key, readAt] of source) {
+      const held = out.get(key);
+      if (!held || Date.parse(readAt) > Date.parse(held)) out.set(key, readAt);
+    }
+  return out;
+}
+
 async function sweepOnce(opts: { force?: boolean; now?: Date }): Promise<SweepResult> {
   const now = opts.now ?? new Date();
   if (!opts.force) {
@@ -723,6 +742,8 @@ async function sweepOnce(opts: { force?: boolean; now?: Date }): Promise<SweepRe
     db.audienceReadings.toArray(),
   ]);
   const tasks: Task[] = allTasks.filter((task) => !task.deletedAt);
+  // Tasks the app filed under a website's id name its address instead (one field each).
+  await fileTasksUnderSiteAddresses(allTasks, websites);
   const base = observeFindings({
     seoIssues,
     mentions,
@@ -740,11 +761,11 @@ async function sweepOnce(opts: { force?: boolean; now?: Date }): Promise<SweepRe
     readings: audienceReadings,
     now,
   });
-  const observations: FindingObservation[] = [
+  const observations: FindingObservation[] = mergeObservations([
     ...base.observations,
     ...providers.observations,
     ...audience.observations,
-  ];
+  ]);
   const applied = await applyObservations(observations, {
     maxNew: MAX_NEW_FINDINGS_PER_SWEEP,
     now,
@@ -756,7 +777,7 @@ async function sweepOnce(opts: { force?: boolean; now?: Date }): Promise<SweepRe
       ...providers.completeScopes,
       ...audience.completeScopes,
     ]),
-    completePrefixes: providers.completePrefixes,
+    completePrefixes: mergeReadings(providers.completePrefixes, base.readings),
     positiveClears: base.positiveClears,
     now,
   });
@@ -818,14 +839,24 @@ export function runSignalSweep(opts: { force?: boolean; now?: Date } = {}): Prom
   return inflight;
 }
 
+const LOCAL_ONLY: CloudReadiness = { remembered: false, pulledThisSession: false };
+
 /**
- * Automatic passes wait until this device has pulled the cloud copy at least
- * once (or uses no cloud sync), so it never creates a second copy of a finding
- * another device already saved, or clears one from incomplete data.
+ * Automatic passes wait until this device has pulled the cloud copy (or uses no
+ * cloud sync), so it never creates a second copy of a finding another device
+ * already saved, undoes a decision made there, or clears one from incomplete
+ * data. A browser connected to an account before waits for this page session's
+ * pull whatever its status: after its Google hour runs out it reads as signed
+ * out, yet its copy may be days old.
  */
-export function cloudAllowsAutoSweep(status: CloudStatus, lastSync: string | null): boolean {
-  if (status === "signed-out") return true;
+export function cloudAllowsAutoSweep(
+  status: CloudStatus,
+  lastSync: string | null,
+  readiness: CloudReadiness = LOCAL_ONLY,
+): boolean {
   if (status === "connecting" || status === "syncing") return false;
+  if (readiness.remembered) return readiness.pulledThisSession;
+  if (status === "signed-out") return true;
   return Boolean(lastSync);
 }
 
@@ -833,6 +864,8 @@ export interface SweepSchedulerDeps {
   run: (opts?: { force?: boolean }) => Promise<unknown>;
   cloudStatus: () => CloudStatus;
   lastCloudSync: () => string | null;
+  /** Whether an account is remembered here and this page session has pulled (cloudReadiness). */
+  cloudReadiness?: () => CloudReadiness;
   onCloudStatus: (callback: (status: CloudStatus) => void) => () => void;
   visible: () => boolean;
   onVisible: (callback: () => void) => () => void;
@@ -858,7 +891,7 @@ export function startSignalSweepScheduler(deps: SweepSchedulerDeps): SweepSchedu
     !stopped &&
     ready &&
     deps.visible() &&
-    cloudAllowsAutoSweep(deps.cloudStatus(), deps.lastCloudSync());
+    cloudAllowsAutoSweep(deps.cloudStatus(), deps.lastCloudSync(), deps.cloudReadiness?.());
   const trigger = (force = false) => {
     if (!allowed()) return;
     void deps.run(force ? { force: true } : undefined).catch(() => undefined);
@@ -891,6 +924,7 @@ export async function installSignalSweep(): Promise<SweepScheduler> {
     run: (opts) => runSignalSweep(opts),
     cloudStatus: cloud.getCloudStatus,
     lastCloudSync: cloud.getLastCloudSync,
+    cloudReadiness: cloud.cloudReadiness,
     onCloudStatus: (callback) => cloud.onCloudStatus((status) => callback(status)),
     visible: () => document.visibilityState === "visible",
     onVisible: (callback) => {
