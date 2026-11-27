@@ -545,9 +545,10 @@ describe("background lifecycle writes before the first connect (R3-1)", () => {
     const id = await stableBootstrapId("decision-v1", "mention|https://blog.test/review");
     await ignoreDecision((await db.decisions.get(id))!, "Not relevant to us");
     await settle();
-    const entry = await db.syncJournal.get(`decisions::${id}`);
-    expect(entry).toMatchObject({ createOnly: true });
-    expect(entry?.fields).toEqual(expect.arrayContaining(["status", "resolutionNote"]));
+    expect(await db.syncJournal.get(`decisions::${id}`)).toMatchObject({
+      createOnly: true,
+      fields: expect.arrayContaining(["status", "resolutionNote"]),
+    });
     // Another device saw the same mention and left it open.
     const old = "2026-11-10T09:00:00.000Z";
     const open = ignoredOnPhone(id, old);
