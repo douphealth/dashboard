@@ -90,7 +90,7 @@ export function bingDropAlerts(hosts: readonly BingHostDigest[], names: Readonly
 
 /** Red site-health lines first (confirmed failures only), then search drops. */
 export function collectedAlerts(bundle: CollectedBundle | null | undefined, source: Pick<BriefingSource, "websites">, now: Date) {
-  const lines: { label: string; detail?: string; tone: "red" | "amber" | "blue" }[] = [];
+  const lines: { label: string; detail?: string; tone: "red" | "amber" | "blue"; section?: string }[] = [];
   const health = bundle?.siteHealth;
   if (health) {
     const active = new Set(source.websites.filter((w) => w.status === "active").map((w) => str(w.id)));
@@ -100,7 +100,7 @@ export function collectedAlerts(bundle: CollectedBundle | null | undefined, sour
     // Every confirmed failure counts, but the email keeps room for the rest of the day.
     lines.push(...(sites.length > 3
       ? [...sites.slice(0, 2), { label: `${sites.length - 2} more confirmed site problems`, detail: sites.slice(2).map((l) => l.label).join(" · ").slice(0, 200), tone: "red" as const }]
-      : sites));
+      : sites).map((line) => ({ ...line, section: "websites" })));
   }
   const bing = bundle?.bing;
   if (bing && fresh(bing.at, now, FRESH_CHECK_MS)) {
@@ -108,7 +108,8 @@ export function collectedAlerts(bundle: CollectedBundle | null | undefined, sour
     for (const w of source.websites) {
       try { names.set(new URL(str(w.url)).hostname.replace(/^www\./, "").toLowerCase(), str(w.name)); } catch { /* not a URL */ }
     }
-    lines.push(...bingDropAlerts(Object.values(bing.hosts).filter((d) => fresh(d.checkedAt, now, FRESH_CHECK_MS)), names).slice(0, 2));
+    lines.push(...bingDropAlerts(Object.values(bing.hosts).filter((d) => fresh(d.checkedAt, now, FRESH_CHECK_MS)), names).slice(0, 2)
+      .map((line) => ({ ...line, section: "seo" })));
   }
   return lines;
 }
