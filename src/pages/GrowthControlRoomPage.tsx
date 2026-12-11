@@ -13,10 +13,8 @@ import {
 import { PILOT_SITES, SEED_DOMAINS } from "@/lib/controlRoom/sites";
 import RepositoryDock from "@/components/controlroom/RepositoryDock";
 import { KpiStrip, TopActions } from "@/components/controlroom/Actions";
-import UrlIntelligence, {
-  ArchitectureWorkspace,
-  useUrlTable,
-} from "@/components/controlroom/UrlIntelligence";
+import UrlIntelligence, { ArchitectureWorkspace } from "@/components/controlroom/UrlIntelligence";
+import { useUrlTable } from "@/components/controlroom/useUrlTable";
 import { useControlRoom } from "@/components/controlroom/useControlRoom";
 import {
   ConnectionsWorkspace,

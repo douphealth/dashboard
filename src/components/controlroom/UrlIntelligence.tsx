@@ -1,8 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useServerFn } from "@tanstack/react-start";
 import { Download, RefreshCw } from "lucide-react";
-import { getIndexEngineSite } from "@/lib/controlRoom.functions";
 import type { UrlRow, UrlTable } from "@/lib/controlRoom/types";
 import {
   Sheet,
@@ -12,6 +10,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { snapshotAge } from "@/lib/snapshotCache";
+import type { useUrlTable } from "./useUrlTable";
 import { ExtLink, KeyValues, Missing, Num, Pill, SectionTitle, SourceLine } from "./ui";
 
 type ColKey = keyof UrlRow;
@@ -74,25 +73,6 @@ function toCsv(rows: UrlRow[]): string {
     return /[",\n]/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s;
   };
   return [keys.join(","), ...rows.map((r) => keys.map((k) => esc(r[k])).join(","))].join("\n");
-}
-
-export function useUrlTable() {
-  const load = useServerFn(getIndexEngineSite);
-  const [table, setTable] = useState<UrlTable | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const fetchSite = async (site: string) => {
-    setBusy(true);
-    setError(null);
-    try {
-      setTable(await load({ data: { site } }));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return { table, busy, error, fetchSite };
 }
 
 export default function UrlIntelligence({

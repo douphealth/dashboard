@@ -17,7 +17,7 @@ const SETTINGS = ["GITHUB_PORTFOLIO_TOKENS_JSON", "GITHUB_TOKEN"];
 let cache: { at: number; value: LaunchpadStatus } | null = null;
 
 type Fetcher = typeof fetch;
-type Obj = Record<string, any>;
+type Obj = Record<string, unknown>;
 const obj = (x: unknown): Obj =>
   x && typeof x === "object" && !Array.isArray(x) ? (x as Obj) : {};
 const text = (x: unknown, max = 400) =>
@@ -101,7 +101,7 @@ export async function collectLaunchpadStatus(
       for (const raw of rows) {
         const r = obj(raw);
         const name = String(r.name || "");
-        if (!NAME.test(name) || String(r.owner?.login || "").toLowerCase() !== REGISTRY_OWNER)
+        if (!NAME.test(name) || String(obj(r.owner).login || "").toLowerCase() !== REGISTRY_OWNER)
           continue;
         result.repos[name] = {
           repo: name,
