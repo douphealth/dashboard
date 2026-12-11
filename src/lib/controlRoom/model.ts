@@ -259,7 +259,9 @@ export function buildKpis(
       prev: clicks.prev,
       format: "int",
       coverage: coverage(clicks.measured),
-      detail: `${clicks.measured} of ${n} sites with two complete 28-day windows (final GSC data)`,
+      detail: n
+        ? `${clicks.measured} of ${n} sites with two complete 28-day windows (final GSC data)`
+        : "No Index Engine sites read",
       source: src,
     },
     {
@@ -268,7 +270,9 @@ export function buildKpis(
       prev: impr.prev,
       format: "int",
       coverage: coverage(impr.measured),
-      detail: `${impr.measured} of ${n} sites with two complete 28-day windows`,
+      detail: n
+        ? `${impr.measured} of ${n} sites with two complete 28-day windows`
+        : "No Index Engine sites read",
       source: src,
     },
     {

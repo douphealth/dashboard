@@ -154,7 +154,8 @@ export default function RepositoryDock({
   const [groups, setGroups] = useState<Set<string> | null>(null);
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [showRetired, setShowRetired] = useState(false);
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  // Groups start collapsed so the KPI strip and top actions stay near the fold; a search or group filter opens them.
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
 
   const visible = useMemo(
     () => filterLaunchpad(rows, { query, site, groups, favoritesOnly, favorites, showRetired }),
@@ -197,7 +198,7 @@ export default function RepositoryDock({
           </span>
         </button>
         <div className="ml-auto flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <label className="relative min-w-0 flex-1 sm:w-64 sm:flex-none">
+          <label className="relative w-full min-w-0 sm:w-64 sm:flex-none">
             <span className="sr-only">Search repositories</span>
             <Search
               size={14}
@@ -212,12 +213,12 @@ export default function RepositoryDock({
               className="h-9 w-full rounded-lg border border-border bg-background pl-8 pr-2 text-sm"
             />
           </label>
-          <label className="flex items-center gap-1.5 text-xs">
+          <label className="flex w-full items-center gap-1.5 text-xs sm:w-auto">
             <span className="sr-only sm:not-sr-only">Site</span>
             <select
               value={site}
               onChange={(e) => onSite(e.target.value)}
-              className="h-9 max-w-[13rem] rounded-lg border border-border bg-background px-2 text-sm"
+              className="h-9 w-full rounded-lg border border-border bg-background px-2 text-sm sm:w-auto sm:max-w-[13rem]"
             >
               <option value="all">All sites</option>
               {sites.map((s) => (
@@ -231,14 +232,18 @@ export default function RepositoryDock({
       </div>
       {open && (
         <div id="cr-dock-body" className="mt-3 space-y-3">
-          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter by group">
+          <div
+            className="-mx-1 flex gap-1.5 overflow-x-auto px-1 pb-1 sm:flex-wrap sm:overflow-visible"
+            role="group"
+            aria-label="Filter by group"
+          >
             {REPO_GROUPS.map((g) => (
               <button
                 key={g}
                 type="button"
                 aria-pressed={groups?.has(g) ?? false}
                 onClick={() => toggleGroup(g)}
-                className={`min-h-8 rounded-full border px-2.5 text-xs font-semibold transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${
+                className={`min-h-8 shrink-0 whitespace-nowrap rounded-full border px-2.5 text-xs font-semibold transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${
                   groups?.has(g)
                     ? "border-foreground bg-foreground text-background"
                     : "border-border text-muted-foreground hover:text-foreground"
@@ -252,7 +257,7 @@ export default function RepositoryDock({
               type="button"
               aria-pressed={favoritesOnly}
               onClick={() => setFavoritesOnly((v) => !v)}
-              className={`min-h-8 rounded-full border px-2.5 text-xs font-semibold ${favoritesOnly ? "border-warning bg-warning/15 text-foreground" : "border-border text-muted-foreground"}`}
+              className={`min-h-8 shrink-0 whitespace-nowrap rounded-full border px-2.5 text-xs font-semibold ${favoritesOnly ? "border-warning bg-warning/15 text-foreground" : "border-border text-muted-foreground"}`}
             >
               ★ Favorites
             </button>
@@ -260,7 +265,7 @@ export default function RepositoryDock({
               type="button"
               aria-pressed={showRetired}
               onClick={() => setShowRetired((v) => !v)}
-              className={`min-h-8 rounded-full border px-2.5 text-xs font-semibold ${showRetired ? "border-foreground text-foreground" : "border-border text-muted-foreground"}`}
+              className={`min-h-8 shrink-0 whitespace-nowrap rounded-full border px-2.5 text-xs font-semibold ${showRetired ? "border-foreground text-foreground" : "border-border text-muted-foreground"}`}
             >
               Show variants, archived, forks
             </button>
@@ -283,7 +288,12 @@ export default function RepositoryDock({
             </div>
           )}
           {byGroup.map(({ group, items }) => {
-            const isCollapsed = collapsed.has(group);
+            const isCollapsed = !(
+              expanded.has(group) ||
+              query.trim() ||
+              groups?.has(group) ||
+              favoritesOnly
+            );
             const failing = items.filter(
               (r) => r.ci.tone === "bad" || r.deploy.tone === "bad",
             ).length;
@@ -293,7 +303,7 @@ export default function RepositoryDock({
                   type="button"
                   aria-expanded={!isCollapsed}
                   onClick={() =>
-                    setCollapsed((prev) => {
+                    setExpanded((prev) => {
                       const next = new Set(prev);
                       if (next.has(group)) next.delete(group);
                       else next.add(group);

@@ -106,7 +106,12 @@ export function PortfolioWorkspace({
   const coord = (d: string) => coordination?.domains.find((x) => x.domain === d);
   return (
     <div>
-      <div className="overflow-x-auto rounded-xl border border-border">
+      <div
+        className="overflow-x-auto rounded-xl border border-border focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+        tabIndex={0}
+        role="region"
+        aria-label="Table, scrolls sideways"
+      >
         <table className="w-full min-w-[960px] text-xs">
           <caption className="sr-only">Site matrix from Index Engine</caption>
           <thead className="bg-muted/50 text-left text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
@@ -238,7 +243,12 @@ export function DemandWorkspace({
       />
     );
   return (
-    <div className="overflow-x-auto rounded-xl border border-border">
+    <div
+      className="overflow-x-auto rounded-xl border border-border focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+      tabIndex={0}
+      role="region"
+      aria-label="Table, scrolls sideways"
+    >
       <table className="w-full min-w-[820px] text-xs">
         <caption className="sr-only">Query to page opportunities</caption>
         <thead className="bg-muted/50 text-left text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
@@ -401,7 +411,12 @@ export function ExperimentsWorkspace({ evidence }: { evidence: IndexEngineEviden
           Randomized holdout (indexation)
         </SectionTitle>
         {kinds.length ? (
-          <div className="overflow-x-auto rounded-xl border border-border">
+          <div
+            className="overflow-x-auto rounded-xl border border-border focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+            tabIndex={0}
+            role="region"
+            aria-label="Table, scrolls sideways"
+          >
             <table className="w-full min-w-[640px] text-xs">
               <thead className="bg-muted/50 text-left text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
                 <tr>
@@ -472,7 +487,12 @@ export function ExperimentsWorkspace({ evidence }: { evidence: IndexEngineEviden
           Measured interventions (ledger)
         </SectionTitle>
         {cells.length ? (
-          <div className="overflow-x-auto rounded-xl border border-border">
+          <div
+            className="overflow-x-auto rounded-xl border border-border focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+            tabIndex={0}
+            role="region"
+            aria-label="Table, scrolls sideways"
+          >
             <table className="w-full min-w-[720px] text-xs">
               <thead className="bg-muted/50 text-left text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
                 <tr>
@@ -578,7 +598,12 @@ export function ResultsWorkspace({
           Changes and what followed
         </SectionTitle>
         {rows.length ? (
-          <div className="overflow-x-auto rounded-xl border border-border">
+          <div
+            className="overflow-x-auto rounded-xl border border-border focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+            tabIndex={0}
+            role="region"
+            aria-label="Table, scrolls sideways"
+          >
             <table className="w-full min-w-[860px] text-xs">
               <thead className="bg-muted/50 text-left text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
                 <tr>
@@ -663,7 +688,12 @@ export function ResultsWorkspace({
           Changes seen live + Google's verdict after
         </SectionTitle>
         {vrows.length && vcols.length ? (
-          <div className="overflow-x-auto rounded-xl border border-border">
+          <div
+            className="overflow-x-auto rounded-xl border border-border focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+            tabIndex={0}
+            role="region"
+            aria-label="Table, scrolls sideways"
+          >
             <table className="w-full min-w-[720px] text-xs">
               <thead className="bg-muted/50 text-left text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
                 <tr>
@@ -728,7 +758,12 @@ export function ExecutionWorkspace({
         >
           Engine workflows (latest run, default branch)
         </SectionTitle>
-        <div className="overflow-x-auto rounded-xl border border-border">
+        <div
+          className="overflow-x-auto rounded-xl border border-border focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+          tabIndex={0}
+          role="region"
+          aria-label="Table, scrolls sideways"
+        >
           <table className="w-full min-w-[720px] text-xs">
             <thead className="bg-muted/50 text-left text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
               <tr>
@@ -955,7 +990,12 @@ export function ConnectionsWorkspace({
       </div>
       <div>
         <SectionTitle hint={`audit ${CAPABILITY_AUDITED_AT}`}>Capability ownership</SectionTitle>
-        <div className="overflow-x-auto rounded-xl border border-border">
+        <div
+          className="overflow-x-auto rounded-xl border border-border focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+          tabIndex={0}
+          role="region"
+          aria-label="Table, scrolls sideways"
+        >
           <table className="w-full min-w-[980px] text-xs">
             <caption className="sr-only">
               Which engine owns each capability, and its duplicates
