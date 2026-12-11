@@ -22,6 +22,7 @@ import {
   ListChecks,
   Newspaper,
   PanelsTopLeft,
+  Radar,
   RefreshCcw,
   Rocket,
   Scale,
@@ -95,6 +96,14 @@ export const WORKSPACE_SECTIONS: readonly WorkspaceSection[] = [
     group: "Focus",
     icon: FileText,
     personal: true,
+  },
+  {
+    id: "control-room",
+    label: "Growth control room",
+    description: "Every repository, live status and the next three evidence-backed interventions.",
+    group: "Growth",
+    icon: Radar,
+    keywords: ["repositories", "launchpad", "index engine", "indexation", "portfolio", "coordination"],
   },
   {
     id: "websites",

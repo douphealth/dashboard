@@ -64,6 +64,9 @@ const KEYS = [
   // Calendar connector key (googleCalendarGateway.functions.ts) and Vercel projects (integrations.functions.ts).
   "GOOGLE_CALENDAR_API_KEY",
   "VERCEL_API_TOKEN",
+  // Growth Control Room: Index Engine dashboard origin and its GET-only read token (controlRoom/indexEngine.server.ts).
+  "INDEX_ENGINE_URL",
+  "INDEX_ENGINE_READ_TOKEN",
 ] as const;
 type CloudflareRuntimeEnv = Record<string, string | undefined>;
 

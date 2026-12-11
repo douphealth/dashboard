@@ -48,6 +48,7 @@ const sectionImporters: Record<string, () => Promise<SectionModule>> = {
   decisions: () => import("@/pages/DecisionsPage"),
   tasks: () => import("@/pages/TasksPage"),
   "google-tasks": () => import("@/pages/GoogleTasksPage"),
+  "control-room": () => import("@/pages/GrowthControlRoomPage"),
   websites: () => import("@/pages/WebsitesPage"),
   "wp-manage": () => import("@/pages/WordPressManagementPage"),
   github: () => import("@/pages/GitHubPage"),
