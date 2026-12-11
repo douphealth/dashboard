@@ -11,6 +11,14 @@ One owner-only section of Mission Control (Growth → **Growth control room**) o
 | [ROLLBACK.md](ROLLBACK.md) | How to hide or revert it |
 | [PILOT.md](PILOT.md) | GearUpToFit + Affiliate Marketing for Success: baseline, freeze, and measurement plan |
 
+## Branches (not merged, not deployed)
+
+| Repository | Branch `claude/jolly-volta-2puswq` |
+|---|---|
+| `mission-control-21072026` | This control room, its tests and these docs |
+| `index-engine` | `READ_TOKEN` (GET-only bearer). Measurement: final GSC data, an empty or cut-short window stays due instead of scoring 0, site-wide swings left out of effects, no traffic verdict over unread days |
+| `alexios-hermes-control-plane` | `outcomes.py`: no zeros for missing data, finalized baselines, per-window status, migration 004; mutations without a measurable baseline are skipped |
+
 ## Why the engines have not produced growth (audit 2026-12-11, code + docs + one live read)
 
 Confidence labels: **confirmed** = committed receipts or a live read; **likely** = code path, no run proof.

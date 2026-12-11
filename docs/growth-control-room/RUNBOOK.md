@@ -5,7 +5,8 @@
 1. **Index Engine read token.** In `index-engine`, merge branch `claude/jolly-volta-2puswq` (adds `READ_TOKEN`), then:
    ```bash
    openssl rand -base64 36 | tr -d '\n' > /tmp/ie_read_token   # 48 chars
-   cd dashboard && npx wrangler secret put READ_TOKEN < /tmp/ie_read_token && npx wrangler deploy
+   cd dashboard && npx wrangler secret put READ_TOKEN --config wrangler.worker.jsonc < /tmp/ie_read_token
+   # deploy: merging to main runs .github/workflows/deploy-dashboard.yml (or locally: npm run deploy)
    ```
 2. **Same value on Mission Control.** Cloudflare dashboard → Pages → `mission-control-21072026` → Settings → Variables and Secrets → add the secret `INDEX_ENGINE_READ_TOKEN` (Production). Then `shred -u /tmp/ie_read_token`.
 3. **GitHub token permissions.** The `douphealth` entry in `GITHUB_PORTFOLIO_TOKENS_JSON` needs **Metadata: read** and **Actions: read** on all repositories. Without Actions read, the CI badges stay "Unknown" and Connections says so.
