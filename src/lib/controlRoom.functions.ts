@@ -6,8 +6,8 @@ import { readCloudflareRuntimeEnv } from "@/lib/cloudflareRuntimeEnv.server";
 
 /**
  * Growth Control Room server functions. Every one is owner-gated (Cloudflare Access JWT or the
- * owner passcode) and read-only: none of them writes to GitHub, Index Engine, WordPress or any
- * engine. Responses are never cached by intermediaries.
+ * owner passcode) and read-only: none of them writes to GitHub, Index Engine, Hermes, WordPress or
+ * any engine. Responses are never cached by intermediaries.
  */
 const refresh = z.object({ force: z.boolean().optional() });
 
@@ -66,4 +66,12 @@ export const getCoordinationState = createServerFn({ method: "POST" })
     await gate();
     const { collectCoordination } = await import("@/lib/controlRoom/coordination.server");
     return await collectCoordination({ force: data.force });
+  });
+
+export const getHermesWorkspace = createServerFn({ method: "POST" })
+  .inputValidator((d) => refresh.parse(d ?? {}))
+  .handler(async ({ data }) => {
+    const env = await gate();
+    const { collectHermesWorkspace } = await import("@/lib/controlRoom/hermes.server");
+    return await collectHermesWorkspace(env, { force: data.force });
   });

@@ -67,6 +67,9 @@ const KEYS = [
   // Growth Control Room: Index Engine dashboard origin and its GET-only read token (controlRoom/indexEngine.server.ts).
   "INDEX_ENGINE_URL",
   "INDEX_ENGINE_READ_TOKEN",
+  // Growth Control Room: Hermes API origin and its read-only token (controlRoom/hermes.server.ts).
+  "HERMES_API_URL",
+  "HERMES_READ_TOKEN",
 ] as const;
 type CloudflareRuntimeEnv = Record<string, string | undefined>;
 
