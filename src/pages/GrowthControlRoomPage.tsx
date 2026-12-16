@@ -16,6 +16,7 @@ import { KpiStrip, TopActions } from "@/components/controlroom/Actions";
 import UrlIntelligence, { ArchitectureWorkspace } from "@/components/controlroom/UrlIntelligence";
 import { useUrlTable } from "@/components/controlroom/useUrlTable";
 import { useControlRoom } from "@/components/controlroom/useControlRoom";
+import { HermesWorkspace } from "@/components/controlroom/HermesWorkspace";
 import {
   ConnectionsWorkspace,
   DemandWorkspace,
@@ -30,6 +31,7 @@ import {
 
 const TABS = [
   ["today", "Today"],
+  ["hermes", "Hermes"],
   ["portfolio", "Portfolio"],
   ["urls", "URL intelligence"],
   ["architecture", "Architecture"],
@@ -43,7 +45,7 @@ const TABS = [
 type Tab = (typeof TABS)[number][0];
 
 export default function GrowthControlRoomPage() {
-  const { launchpad, deployments, evidence, coordination, refresh, accessDenied, loading } =
+  const { launchpad, deployments, evidence, coordination, hermes, refresh, accessDenied, loading } =
     useControlRoom();
   const [site, setSite] = useState<string>("all");
   const [tab, setTab] = useState<Tab>("today");
@@ -117,6 +119,16 @@ export default function GrowthControlRoomPage() {
         <TabsContent value="today">
           <WorkspacePanel>
             <TodayWorkspace actions={actions} />
+          </WorkspacePanel>
+        </TabsContent>
+        <TabsContent value="hermes">
+          <WorkspacePanel>
+            <HermesWorkspace
+              hermes={hermes.data}
+              savedAt={hermes.savedAt}
+              error={hermes.error}
+              loading={hermes.loading}
+            />
           </WorkspacePanel>
         </TabsContent>
         <TabsContent value="portfolio">
@@ -196,6 +208,12 @@ export default function GrowthControlRoomPage() {
                   adapter: coordination.data?.adapter ?? null,
                   savedAt: coordination.savedAt,
                   error: coordination.error,
+                },
+                {
+                  label: "Hermes control plane",
+                  adapter: hermes.data?.adapter ?? null,
+                  savedAt: hermes.savedAt,
+                  error: hermes.error,
                 },
               ]}
             />

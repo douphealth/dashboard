@@ -78,7 +78,7 @@ export interface Provenance {
 export type AdapterState = "live" | "partial" | "not_connected" | "error";
 
 export interface AdapterStatus {
-  id: "github" | "index-engine" | "coordination" | "deployments";
+  id: "github" | "index-engine" | "coordination" | "deployments" | "hermes";
   label: string;
   state: AdapterState;
   fetchedAt: string;
@@ -333,4 +333,68 @@ export interface CoordinationState {
   adapter: AdapterStatus;
   windowDays: number;
   domains: DomainCoordination[];
+}
+
+// ---------------------------------------------------------------- Hermes control plane
+
+/** Why Hermes could not be read; null when the summary was read. */
+export type HermesProblem = "not_configured" | "unreachable" | "refused" | "bad_response";
+
+export interface HermesBlocker {
+  code: string;
+  severity: string;
+  detail: string;
+}
+
+export interface HermesMission {
+  opportunityId: string;
+  title: string;
+  siteId: string;
+  state: string;
+  priority: number | null;
+  target: string | null;
+}
+
+export interface HermesIntegration {
+  integration: string;
+  scope: string;
+  /** As Hermes reports it: VERIFIED, DEGRADED, FAILED, NOT_CONFIGURED or UNVERIFIED. */
+  status: string;
+  detail: string | null;
+  checkedAt: string | null;
+  lastVerifiedAt: string | null;
+}
+
+export interface HermesSpend {
+  /** Priced spend in USD as Hermes reports it (a decimal string); unpriced calls add none. */
+  usd: string | null;
+  tokens: number | null;
+  calls: number | null;
+  /** Charged calls Hermes could not price; null when this Hermes does not report it. */
+  unpricedCalls: number | null;
+  limitUsd: string | null;
+  limitTokens: number | null;
+}
+
+export interface HermesRunning {
+  analyses: number;
+  modelCalls: number;
+  writes: number;
+  killSwitch: boolean | null;
+}
+
+export interface HermesWorkspace {
+  adapter: AdapterStatus;
+  problem: HermesProblem | null;
+  /** `${HERMES_API_URL}/console`, only when HERMES_API_URL is a valid https URL. */
+  consoleUrl: string | null;
+  generatedAt: string | null;
+  /** Each section is null when Hermes did not answer for it (never zero-filled). */
+  blockers: HermesBlocker[] | null;
+  topMissions: HermesMission[] | null;
+  /** PRIORITIZED opportunities waiting for a decision; capped when the listing limit was hit. */
+  approvals: { count: number; capped: boolean } | null;
+  integrations: HermesIntegration[] | null;
+  spend: HermesSpend | null;
+  running: HermesRunning | null;
 }

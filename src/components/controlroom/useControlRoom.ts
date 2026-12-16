@@ -3,6 +3,7 @@ import { useServerFn } from "@tanstack/react-start";
 import {
   getCoordinationState,
   getDeploymentHealth,
+  getHermesWorkspace,
   getIndexEngineEvidence,
   getLaunchpadStatus,
 } from "@/lib/controlRoom.functions";
@@ -10,6 +11,7 @@ import { onPrivateSnapshotsCleared, readSnapshot, writeSnapshot } from "@/lib/sn
 import type {
   CoordinationState,
   DeploymentHealth,
+  HermesWorkspace,
   IndexEngineEvidence,
   LaunchpadStatus,
 } from "@/lib/controlRoom/types";
@@ -20,6 +22,7 @@ const KEYS = {
   deployments: "private:control-room-deployments-v1",
   evidence: "private:control-room-index-engine-v1",
   coordination: "private:control-room-coordination-v1",
+  hermes: "private:control-room-hermes-v1",
 } as const;
 
 export interface Slot<T> {
@@ -38,17 +41,22 @@ export function isAccessError(message: string | null): boolean {
   );
 }
 
+/** Only a complete Hermes read becomes the saved copy; partial and failed reads never do. */
+const hermesKeep = (value: unknown) => (value as HermesWorkspace | null)?.adapter?.state === "live";
+
 export function useControlRoom() {
   const fns = {
     launchpad: useServerFn(getLaunchpadStatus),
     deployments: useServerFn(getDeploymentHealth),
     evidence: useServerFn(getIndexEngineEvidence),
     coordination: useServerFn(getCoordinationState),
+    hermes: useServerFn(getHermesWorkspace),
   };
   const [launchpad, setLaunchpad] = useState<Slot<LaunchpadStatus>>(empty);
   const [deployments, setDeployments] = useState<Slot<DeploymentHealth>>(empty);
   const [evidence, setEvidence] = useState<Slot<IndexEngineEvidence>>(empty);
   const [coordination, setCoordination] = useState<Slot<CoordinationState>>(empty);
+  const [hermes, setHermes] = useState<Slot<HermesWorkspace>>(empty);
   const fnsRef = useRef(fns);
   fnsRef.current = fns;
 
@@ -58,12 +66,14 @@ export function useControlRoom() {
       set: React.Dispatch<React.SetStateAction<Slot<T>>>,
       call: (opts: { data: { force?: boolean } }) => Promise<T>,
       force: boolean,
+      /** Whether this answer may become the saved last-good copy (an error never does). */
+      keep: (value: T) => boolean = () => true,
     ) => {
       set((s) => ({ ...s, loading: true, error: null }));
       try {
         const value = await call({ data: { force } });
         set({ data: value, savedAt: null, loading: false, error: null });
-        void writeSnapshot(KEYS[key], value);
+        if (keep(value)) void writeSnapshot(KEYS[key], value);
       } catch (e) {
         set((s) => ({ ...s, loading: false, error: e instanceof Error ? e.message : String(e) }));
       }
@@ -78,6 +88,7 @@ export function useControlRoom() {
       void loadOne("deployments", setDeployments, f.deployments as never, force);
       void loadOne("evidence", setEvidence, f.evidence as never, force);
       void loadOne("coordination", setCoordination, f.coordination as never, force);
+      void loadOne("hermes", setHermes, f.hermes as never, force, hermesKeep);
     },
     [loadOne],
   );
@@ -97,12 +108,14 @@ export function useControlRoom() {
     void restore("deployments", setDeployments);
     void restore("evidence", setEvidence);
     void restore("coordination", setCoordination);
+    void restore("hermes", setHermes);
     refresh(false);
     const off = onPrivateSnapshotsCleared(() => {
       setLaunchpad(empty);
       setDeployments(empty);
       setEvidence(empty);
       setCoordination(empty);
+      setHermes(empty);
     });
     return () => {
       cancelled = true;
@@ -110,9 +123,17 @@ export function useControlRoom() {
     };
   }, [refresh]);
 
-  const accessDenied = [launchpad, deployments, evidence, coordination].some((s) =>
-    isAccessError(s.error),
-  );
-  const loading = [launchpad, deployments, evidence, coordination].some((s) => s.loading);
-  return { launchpad, deployments, evidence, coordination, refresh, accessDenied, loading };
+  const slots = [launchpad, deployments, evidence, coordination, hermes];
+  const accessDenied = slots.some((s) => isAccessError(s.error));
+  const loading = slots.some((s) => s.loading);
+  return {
+    launchpad,
+    deployments,
+    evidence,
+    coordination,
+    hermes,
+    refresh,
+    accessDenied,
+    loading,
+  };
 }

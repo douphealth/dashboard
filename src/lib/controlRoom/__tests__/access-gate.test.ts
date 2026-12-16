@@ -31,6 +31,7 @@ const collectors = vi.hoisted(() => ({
   evidence: vi.fn(),
   site: vi.fn(),
   coordination: vi.fn(),
+  hermes: vi.fn(),
 }));
 vi.mock("@/lib/controlRoom/github.server", () => ({
   collectLaunchpadStatus: collectors.launchpad,
@@ -42,6 +43,9 @@ vi.mock("@/lib/controlRoom/indexEngine.server", () => ({
 }));
 vi.mock("@/lib/controlRoom/coordination.server", () => ({
   collectCoordination: collectors.coordination,
+}));
+vi.mock("@/lib/controlRoom/hermes.server", () => ({
+  collectHermesWorkspace: collectors.hermes,
 }));
 
 import * as fns from "@/lib/controlRoom.functions";
@@ -66,6 +70,7 @@ describe("Growth Control Room server functions fail closed", () => {
     ["getIndexEngineEvidence", {}],
     ["getIndexEngineSite", { site: "gearuptofit.com" }],
     ["getCoordinationState", {}],
+    ["getHermesWorkspace", {}],
   ];
 
   it("exports exactly the read-only functions under test", () => {

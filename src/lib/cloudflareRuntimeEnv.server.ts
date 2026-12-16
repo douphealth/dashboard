@@ -67,6 +67,9 @@ const KEYS = [
   // Growth Control Room: Index Engine dashboard origin and its GET-only read token (controlRoom/indexEngine.server.ts).
   "INDEX_ENGINE_URL",
   "INDEX_ENGINE_READ_TOKEN",
+  // Growth Control Room: Hermes API origin and its read-only token (controlRoom/hermes.server.ts).
+  "HERMES_API_URL",
+  "HERMES_READ_TOKEN",
 ] as const;
 type CloudflareRuntimeEnv = Record<string, string | undefined>;
 
@@ -78,8 +81,10 @@ export async function readCloudflareRuntimeEnv(): Promise<CloudflareRuntimeEnv> 
   try {
     const moduleName = "cloudflare:workers";
     const native: unknown = await import(/* @vite-ignore */ moduleName);
-    const binding = native && typeof native === "object" && "env" in native
-      ? (native as { env?: Record<string, unknown> }).env : undefined;
+    const binding =
+      native && typeof native === "object" && "env" in native
+        ? (native as { env?: Record<string, unknown> }).env
+        : undefined;
     if (binding && typeof binding === "object") {
       for (const key of KEYS) {
         const value = binding[key];
