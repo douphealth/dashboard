@@ -2,7 +2,9 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { anthropicConfigFrom } from "@/lib/anthropicServer";
 import { hasGateway, responsesJson, type ResponseInputPart } from "@/lib/aiGateway.server";
+import { getRequest, setResponseHeader } from "@tanstack/react-start/server";
 import { readCloudflareRuntimeEnv } from "@/lib/cloudflareRuntimeEnv.server";
+import { requireOwnerRequest } from "@/lib/ownerGate.server";
 
 const FileSchema = z.object({
   name: z.string().max(400),
@@ -314,6 +316,9 @@ export const aiParseImport = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     // Gateway keys may exist only as Cloudflare bindings, so read the runtime env once per request.
     const env = await readCloudflareRuntimeEnv();
+    // Paid multimodal AI over private documents: owner only, rate-bounded.
+    await requireOwnerRequest(getRequest(), env, { scope: "ai:import", limit: 20 });
+    setResponseHeader("Cache-Control", "private, no-store");
     // ── Preferred path: Lovable AI Gateway (multimodal, strict JSON) ────────
     if (hasGateway(env)) {
       const parts = buildParts(data);

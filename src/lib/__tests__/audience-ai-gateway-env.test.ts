@@ -83,15 +83,42 @@ describe("AI gateway reads keys from the Cloudflare runtime env (AU-10)", () => 
 
   it("the voice route reports the runtime-env configuration", async () => {
     runtime.LOVABLE_API_KEY = "lovable-key";
+    runtime.MC_OWNER_PASSCODE = "owner-passcode-123";
     const { Route } = await import("@/routes/api/voice/transcribe");
     const handlers = (
-      Route.options as unknown as { server: { handlers: { GET: () => Promise<Response> } } }
+      Route.options as unknown as {
+        server: { handlers: { GET: (ctx: { request: Request }) => Promise<Response> } };
+      }
     ).server.handlers;
-    const body = (await (await handlers.GET()).json()) as {
+    // Unauthenticated callers learn nothing about provider configuration.
+    const denied = await handlers.GET({ request: new Request("https://mc.test/api/voice/transcribe") });
+    expect(denied.status).toBe(401);
+    const request = new Request("https://mc.test/api/voice/transcribe", {
+      headers: { "x-mc-owner-passcode": "owner-passcode-123" },
+    });
+    const body = (await (await handlers.GET({ request })).json()) as {
       transcriptionConfigured: boolean;
       providers: { lovable: boolean };
     };
     expect(body.transcriptionConfigured).toBe(true);
     expect(body.providers.lovable).toBe(true);
+  });
+
+  it("the voice route refuses paid transcription without the owner", async () => {
+    runtime.LOVABLE_API_KEY = "lovable-key";
+    runtime.MC_OWNER_PASSCODE = "owner-passcode-123";
+    const { Route } = await import("@/routes/api/voice/transcribe");
+    const handlers = (
+      Route.options as unknown as {
+        server: { handlers: { POST: (ctx: { request: Request }) => Promise<Response> } };
+      }
+    ).server.handlers;
+    const form = new FormData();
+    form.append("browserTranscript", "buy milk tomorrow");
+    const res = await handlers.POST({
+      request: new Request("https://mc.test/api/voice/transcribe", { method: "POST", body: form }),
+    });
+    expect(res.status).toBe(401);
+    expect(requests).toHaveLength(0);
   });
 });
