@@ -300,10 +300,11 @@ export async function collectHermesWorkspace(
     value.integrations = normalizeIntegrations(s.integration_health);
   }
   if (approvals.status === "fulfilled") {
-    const listed = arr(obj(approvals.value).opportunities).filter(
-      (o) => obj(o).state === "PRIORITIZED",
-    );
-    value.approvals = { count: listed.length, capped: listed.length >= APPROVALS_LIMIT };
+    const listed = arr(obj(approvals.value).opportunities);
+    // A held-out opportunity is PRIORITIZED but can never be authorized (Hermes answers 409), so
+    // it is not waiting for a decision; Hermes' console and digest leave it out the same way.
+    const waiting = listed.filter((o) => obj(o).state === "PRIORITIZED" && obj(o).holdout !== true);
+    value.approvals = { count: waiting.length, capped: listed.length >= APPROVALS_LIMIT };
   } else failed.push("Approvals: " + reason(approvals));
   if (status.status === "fulfilled") value.running = normalizeRunning(status.value);
   else failed.push("System status: " + reason(status));

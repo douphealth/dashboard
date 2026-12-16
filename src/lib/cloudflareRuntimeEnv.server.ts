@@ -81,8 +81,10 @@ export async function readCloudflareRuntimeEnv(): Promise<CloudflareRuntimeEnv> 
   try {
     const moduleName = "cloudflare:workers";
     const native: unknown = await import(/* @vite-ignore */ moduleName);
-    const binding = native && typeof native === "object" && "env" in native
-      ? (native as { env?: Record<string, unknown> }).env : undefined;
+    const binding =
+      native && typeof native === "object" && "env" in native
+        ? (native as { env?: Record<string, unknown> }).env
+        : undefined;
     if (binding && typeof binding === "object") {
       for (const key of KEYS) {
         const value = binding[key];

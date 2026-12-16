@@ -262,6 +262,31 @@ describe("Hermes adapter", () => {
     expect(h.adapter.errors.join(" ")).toMatch(/Blockers: missing/);
   });
 
+  it("does not count held-out opportunities as waiting for approval", async () => {
+    const listing = {
+      opportunities: [
+        { state: "PRIORITIZED", holdout: false },
+        { state: "PRIORITIZED", holdout: true },
+        { state: "PRIORITIZED" },
+      ],
+    };
+    const f = hermes({ "/v1/opportunities": () => json(listing) });
+    const h = await collectHermesWorkspace(ENV, { fetcher: f.fn });
+    expect(h.approvals).toEqual({ count: 2, capped: false });
+  });
+
+  it("says the listing was capped even when holdouts lower the count", async () => {
+    const many = {
+      opportunities: Array.from({ length: APPROVALS_LIMIT }, (_, i) => ({
+        state: "PRIORITIZED",
+        holdout: i === 0,
+      })),
+    };
+    const f = hermes({ "/v1/opportunities": () => json(many) });
+    const h = await collectHermesWorkspace(ENV, { fetcher: f.fn });
+    expect(h.approvals).toEqual({ count: APPROVALS_LIMIT - 1, capped: true });
+  });
+
   it("says when the approvals listing hit its limit", async () => {
     const many = {
       opportunities: Array.from({ length: APPROVALS_LIMIT }, () => ({ state: "PRIORITIZED" })),
