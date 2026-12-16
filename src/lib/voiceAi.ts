@@ -1,3 +1,4 @@
+import { OWNER_PASSCODE_HEADER, readOwnerPasscode } from "@/lib/ownerPasscode";
 // Client helper: sends recorded audio to the server transcription route
 // (AI speech-to-text + structured classification) and normalizes the
 // response into the shape the capture UI expects.
@@ -85,7 +86,12 @@ export async function smartCapture(
   form.append("localDate", todayISO());
 
   try {
-    const res = await fetch("/api/voice/transcribe", { method: "POST", body: form });
+    const passcode = readOwnerPasscode();
+    const res = await fetch("/api/voice/transcribe", {
+      method: "POST",
+      body: form,
+      headers: passcode ? { [OWNER_PASSCODE_HEADER]: passcode } : undefined,
+    });
     const data = (await res.json().catch(() => ({}))) as ServerResponse;
 
     if (!res.ok || !data.transcript) {

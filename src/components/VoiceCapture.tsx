@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from "react";
+import { OWNER_PASSCODE_HEADER, readOwnerPasscode } from "@/lib/ownerPasscode";
 import {
   Mic,
   MicOff,
@@ -260,9 +261,11 @@ export default function VoiceCapture() {
       typeof AudioContext !== "undefined";
 
     try {
+      const passcode = readOwnerPasscode();
       const response = await fetch("/api/voice/transcribe", {
         method: "GET",
         cache: "no-store",
+        headers: passcode ? { [OWNER_PASSCODE_HEADER]: passcode } : undefined,
       });
       const data = (await response.json().catch(() => ({}))) as {
         transcriptionConfigured?: boolean;

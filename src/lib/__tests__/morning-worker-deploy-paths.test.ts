@@ -145,10 +145,18 @@ describe("morning email Worker build (BG-1, OPS-9)", () => {
 describe("morning email Worker deploy reporting (OPS-1)", () => {
   const deploy = workflow.slice(workflow.indexOf("\n  deploy:\n"));
 
-  it("explains a skipped deploy as a warning in the run summary, not a quiet notice", () => {
-    expect(deploy).toMatch(/::warning[^\n]*not deployed/i);
+  it("fails the run when deploy credentials are missing, never a green skipped deploy", () => {
+    const gate = deploy.slice(deploy.indexOf("Require deploy credentials"));
+    expect(gate).toMatch(/::error[^\n]*not deployed/i);
+    expect(gate.slice(0, gate.indexOf("- uses: actions/setup-node"))).toMatch(/\n\s*exit 1\n/);
     expect(deploy).toContain("$GITHUB_STEP_SUMMARY");
     expect(deploy).not.toContain("::notice::");
+    expect(deploy).not.toMatch(/::warning[^\n]*not deployed/i);
+  });
+
+  it("verifies the live cron schedule and version after deploying", () => {
+    expect(deploy.indexOf("verify-worker-deploy.mjs")).toBeGreaterThan(deploy.indexOf("--var \"BUILD_SHA"));
+    expect(deploy).toMatch(/EXPECTED_SHA: \$\{\{ github\.sha \}\}/);
   });
 
   it("deploys with the commit it was built from", () => {
