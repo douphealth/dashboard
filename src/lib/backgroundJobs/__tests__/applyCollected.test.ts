@@ -92,6 +92,26 @@ describe("merging the Worker's results (BG-2)", () => {
     expect(await db.streamItems.count()).toBe(2);
   });
 
+  it("upgrades existing evidence without changing the owner’s read or archive decisions", async () => {
+    const saved=bundle();
+    await applyCollectedResults(saved);
+    const [mention]=await db.streamItems.where("kind").equals("mention").toArray();
+    await db.streamItems.update(mention.id, {read:true,status:"archived"});
+    const proof={checkedAt:WORKER_RUN,outcome:"body" as const,linked:false,tone:"positive" as const,sentence:"We recommend GearUpToFit.",target:"gearuptofit.com"};
+    saved.mentions!.items[0].articleProof=proof;
+    await applyCollectedResults(saved);
+    expect(await db.streamItems.get(mention.id)).toMatchObject({read:true,status:"archived",articleProof:proof});
+  });
+
+  it("rejects a Worker success and old reading for a changed profile URL", async () => {
+    const saved=bundle();
+    saved.audience!.accounts.a1.sourceUrl = "https://github.com/gearuptofit";
+    await db.audienceAccounts.update("a1",{url:"https://github.com/new",identityChangedAt:iso(NOW-HOUR)});
+    await applyCollectedResults(saved);
+    expect((await db.audienceAccounts.get("a1"))?.lastSuccessAt).toBeUndefined();
+    expect(await db.audienceReadings.count()).toBe(0);
+  });
+
   it("never brings back a mention retention removed (tombstoned) or one under a rule paused since", async () => {
     const watch = (await db.watchTerms.get("w1"))!;
     const id = await stableBootstrapId("stream-v2", JSON.stringify(["mention", canonicalWebUrl("https://blog.example.org/gearuptofit-review"), watchIdentityKey(watch)]));

@@ -16,18 +16,19 @@ const b64url = (bytes: Uint8Array | string) => {
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 };
 
-async function googleToken(json: string): Promise<string> {
+export async function googleToken(json: string, scope = "https://www.googleapis.com/auth/webmasters.readonly"): Promise<string> {
   const sa = JSON.parse(json) as { client_email: string; private_key: string; token_uri?: string };
-  const tokenUri = sa.token_uri || "https://oauth2.googleapis.com/token";
+  const tokenUri = "https://oauth2.googleapis.com/token";
   const now = Math.floor(Date.now() / 1000);
   const unsigned = `${b64url(JSON.stringify({ alg: "RS256", typ: "JWT" }))}.${b64url(JSON.stringify({
-    iss: sa.client_email, scope: "https://www.googleapis.com/auth/webmasters.readonly", aud: tokenUri, iat: now, exp: now + 3600,
+    iss: sa.client_email, scope, aud: tokenUri, iat: now, exp: now + 3600,
   }))}`;
   const pem = sa.private_key.replace(/-----[^-]+-----|\s/g, "");
   const der = Uint8Array.from(atob(pem), (c) => c.charCodeAt(0));
   const key = await crypto.subtle.importKey("pkcs8", der, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
   const sig = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(unsigned)));
   const res = await fetch(tokenUri, {
+    signal: AbortSignal.timeout(10_000), redirect: "manual",
     method: "POST",
     body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: `${unsigned}.${b64url(sig)}` }),
   });

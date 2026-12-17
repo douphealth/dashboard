@@ -216,7 +216,7 @@ export function StreamRow({
                 className="rounded-full border border-border px-2.5 py-1 text-muted-foreground"
                 title="Original saved records are retained. Archive and restore apply to this article's grouped records."
               >
-                {item.duplicateCount + 1} saved copies grouped
+                {item.duplicateCount + 1} related items grouped
               </span>
             )}
           </div>

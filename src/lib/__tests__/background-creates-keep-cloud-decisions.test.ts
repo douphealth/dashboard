@@ -2,6 +2,7 @@
 // MERGE-1: background work (the signal sweep, the Worker merge) on a browser whose copy may be
 // old must never replace what the owner decided on another device. Real cloud sync, Dexie, the
 // sweep and the Worker merge; only Google Drive is faked.
+import { verifiedBody } from "@/lib/__tests__/mentionEvidenceFixture";
 import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -140,6 +141,7 @@ const mentionOf = (id: string, url: string, title: string, at: string) => ({
   url,
   source: "Blog",
   sourceId: "w",
+  articleProof: verifiedBody("example.com"),
   verification: "exact-domain",
   discoveredAt: at,
   publishedAt: at,

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { verifiedBody } from "@/lib/__tests__/mentionEvidenceFixture";
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, type Decision, type SEOIssue, type StreamItem, type Task } from "../db";
@@ -38,6 +39,7 @@ const mention = (n: number): StreamItem => ({
   source: "Example",
   sourceId: "watch-a",
   matchedTerm: "example.com",
+  articleProof: verifiedBody("example.com"),
   verification: "exact-domain",
   publishedAt: "2026-11-02T09:00:00Z",
   dateBasis: "published",

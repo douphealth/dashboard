@@ -91,7 +91,7 @@ async function request(url: string, init: RequestInit = {}): Promise<string> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12_000);
     try {
-      const r = await fetch(url, { ...init, signal: controller.signal, redirect: 'follow' });
+      const r = await fetch(url, { ...init, signal: controller.signal, redirect: 'manual' });
       if (!r.ok) {
         if ([429, 503].includes(r.status)) cooldown.set(host, Date.now() + 60_000);
         throw new Error(`Provider HTTP ${r.status}`);
@@ -121,7 +121,7 @@ async function rss(url: string) {
   if (!/<(?:rss|feed)\b/i.test(xml)) throw new Error('Provider returned a non-feed response, not a successful empty search.');
   return parseFeed(xml).slice(0, 30).map(unwrapBing);
 }
-async function organic(query: string, credentials: { login: string; password: string }): Promise<RawItem[]> {
+export async function organic(query: string, credentials: { login: string; password: string }): Promise<RawItem[]> {
   const greek = /[\u0370-\u03ff]/u.test(query);
   const body = await request('https://api.dataforseo.com/v3/serp/google/organic/live/advanced', {
     method: 'POST', headers: {
@@ -185,7 +185,7 @@ export async function searchExternalMentions(query: string, options: { allowPaid
     const paidConfigured = Boolean(paidCredentials);
     // The client budget (one paid lookup per rule per day) is clamped here too,
     // so a stale client or a second tab cannot repeat a paid call.
-    const usePaid = paidConfigured && options.allowPaid !== false && !(await paidWithinInterval(query));
+    const usePaid = paidConfigured && options.allowPaid === true && /^"[^"\\*\r\n]+"$/.test(query) && !(await paidWithinInterval(query));
     const sources = [
       ...(usePaid ? [{
         name: 'DataForSEO web search',

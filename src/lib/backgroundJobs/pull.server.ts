@@ -21,8 +21,9 @@ export async function collectedForApp(env: BriefingEnv, since?: string, now = ne
   const cutoff = Date.parse(since || "") - 3_600_000;
   if (Number.isFinite(cutoff)) {
     const after = (iso?: string) => Date.parse(iso || "") >= cutoff;
+    if (bundle.signals) bundle.signals = {...bundle.signals,stories:bundle.signals.stories.filter(i=>after(i.firstSeenAt))};
     if (bundle.feeds) bundle.feeds = { ...bundle.feeds, items: bundle.feeds.items.filter((i) => after(i.firstSeenAt)) };
-    if (bundle.mentions) bundle.mentions = { ...bundle.mentions, items: bundle.mentions.items.filter((i) => after(i.firstSeenAt)) };
+    if (bundle.mentions) bundle.mentions = { ...bundle.mentions, items: bundle.mentions.items.filter((i) => after(i.firstSeenAt) || after(i.articleProof?.checkedAt)) };
     if (bundle.audience) bundle.audience = { ...bundle.audience, readings: bundle.audience.readings.filter((r) => after(r.capturedAt)) };
   }
   return { available: true, reason: null, at, bundle, jobs };

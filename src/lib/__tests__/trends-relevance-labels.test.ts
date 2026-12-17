@@ -1,3 +1,4 @@
+import { verifiedBody } from "@/lib/__tests__/mentionEvidenceFixture";
 import { describe, expect, it } from "vitest";
 import { selectIntelligence } from "../intelligence";
 import { scoreStory } from "../intelligenceScore";
@@ -198,6 +199,7 @@ describe("morning email uses the same rules as the app (TR-1 / IN-7 / AW-8)", ()
       row("mention", {
         kind: "mention",
         title: "Plantastic Haven named a top plant blog",
+        articleProof: verifiedBody("Plantastic Haven"),
         verification: "exact-brand",
         confidence: "high",
         dateBasis: "discovered",

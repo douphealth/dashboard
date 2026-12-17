@@ -86,6 +86,8 @@ describe("morning email Worker auto-deploy (AUD-6)", () => {
     for (const file of [
       "package.json",
       "package-lock.json",
+      "bun.lock",
+      "scripts/verify-worker-deploy.mjs",
       "tsconfig.json",
       ".github/workflows/morning-briefing-worker.yml",
     ])
@@ -129,6 +131,13 @@ describe("morning email Worker build (BG-1, OPS-9)", () => {
     expect(jobs.deploy ?? "").toMatch(/\n {4}if: github\.event_name != 'pull_request'\n/);
   });
 
+  it("rejects stale manual reruns before deploying", () => {
+    const deploy = jobs.deploy ?? "";
+    expect(deploy).toContain("git ls-remote --exit-code origin refs/heads/main");
+    expect(deploy).toContain('if [ "$GITHUB_REF" != "refs/heads/main" ] || [ "$current" != "$GITHUB_SHA" ]');
+    expect(deploy.indexOf("git ls-remote")).toBeLessThan(deploy.indexOf("- name: Deploy"));
+  });
+
   it("runs the pull request build for the same paths that trigger a deploy", () => {
     const lists = [...workflow.matchAll(/\n {4}paths:\n((?: {6}- .+\n)+)/g)].map((m) => m[1]);
     expect(lists).toHaveLength(2);
@@ -145,10 +154,18 @@ describe("morning email Worker build (BG-1, OPS-9)", () => {
 describe("morning email Worker deploy reporting (OPS-1)", () => {
   const deploy = workflow.slice(workflow.indexOf("\n  deploy:\n"));
 
-  it("explains a skipped deploy as a warning in the run summary, not a quiet notice", () => {
-    expect(deploy).toMatch(/::warning[^\n]*not deployed/i);
+  it("fails the run when deploy credentials are missing, never a green skipped deploy", () => {
+    const gate = deploy.slice(deploy.indexOf("Require deploy credentials"));
+    expect(gate).toMatch(/::error[^\n]*not deployed/i);
+    expect(gate.slice(0, gate.indexOf("- uses: actions/setup-node"))).toMatch(/\n\s*exit 1\n/);
     expect(deploy).toContain("$GITHUB_STEP_SUMMARY");
     expect(deploy).not.toContain("::notice::");
+    expect(deploy).not.toMatch(/::warning[^\n]*not deployed/i);
+  });
+
+  it("verifies the live cron schedule and version after deploying", () => {
+    expect(deploy.indexOf("verify-worker-deploy.mjs")).toBeGreaterThan(deploy.indexOf("--var \"BUILD_SHA"));
+    expect(deploy).toMatch(/EXPECTED_SHA: \$\{\{ github\.sha \}\}/);
   });
 
   it("deploys with the commit it was built from", () => {

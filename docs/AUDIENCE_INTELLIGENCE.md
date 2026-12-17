@@ -7,7 +7,7 @@ Mission Control must never invent or infer audience counts. A current metric is 
 - Bluesky public AppView API — followers and posts
 
 ## Optional official integrations
-Configure these as server-side Cloudflare Pages environment variables/secrets. Never expose them to client code.
+Configure these as server-side Cloudflare Pages environment variables/secrets and configure the separate Worker for scheduled use. See [decision signals](DECISION_SIGNALS.md). Never expose them to client code.
 
 - `YOUTUBE_API_KEY` — YouTube Data API channel statistics
 - `X_BEARER_TOKEN` — X API v2 user public_metrics
@@ -21,7 +21,7 @@ Configure these as server-side Cloudflare Pages environment variables/secrets. N
 
 ## Trust rules
 1. Official API results require exact account identity matching.
-2. Public-page data is accepted only when the requested identity and count occur in the same structured profile object.
+2. Only official APIs are used. Historic public-page readings are retained but are not part of current metrics or comparisons.
 3. Login pages, challenge pages, ambiguous JSON and unrelated counts are rejected.
 4. Missing metrics remain null/Unavailable. They are never converted to zero.
 5. Failed refreshes preserve the last verified reading and label it as not current.
@@ -35,4 +35,4 @@ Configure these as server-side Cloudflare Pages environment variables/secrets. N
 ## Platform constraints
 Some APIs expose metrics only for accounts the configured credential is authorized to inspect. That is a provider permission constraint, not a reason to scrape or fabricate data.
 
-LinkedIn support is limited to an authorized organization profile. Personal LinkedIn follower measurements are unavailable. Public structured-page fallbacks for X, Instagram and TikTok are conditional on exact identity evidence and are not guaranteed.
+LinkedIn support is limited to an authorized organization profile. Personal LinkedIn follower measurements are unavailable. Missing token or scope means the measurement is unavailable. The app does not open a public page instead.

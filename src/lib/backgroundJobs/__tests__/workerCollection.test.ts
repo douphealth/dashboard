@@ -1,3 +1,4 @@
+import { verifiedBody } from "@/lib/__tests__/mentionEvidenceFixture";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { composeFromSnapshot, deliverViaAppPassword, openJson, saveAppPassword, sealJson, type BriefingSnapshot } from "@/lib/morningBriefing.server";
 import { buildCollectConfig } from "../config";
@@ -46,6 +47,7 @@ function deps(calls: Record<string, number> = {}): JobDeps {
         termId: t.id, term: t.term, checked: true, error: null, paidUsed: false, fetchedAt: NOW.toISOString(), cached: false, cacheAgeMinutes: 0,
         candidates: 1, excludedOwned: 0, rejected: 0, unverified: 0, muted: 0, rejectedSamples: [], partial: false, providers: [],
         items: [{ title: "GearUpToFit review: the gear that lasts", url: "https://blog.example.org/gearuptofit-review", source: "Example Blog",
+          articleProof: verifiedBody("GearUpToFit"),
           sourceUrl: "https://blog.example.org", publishedAt: ago(5 * HOUR), matchedAnchors: [], verification: "exact-brand" as const,
           verificationReason: "Brand matched.", confidence: "medium" as const, corroborationCount: 0, retrievalProviders: ["Bing web RSS"] }],
       })) };
@@ -180,6 +182,7 @@ describe("the morning email uses what the Worker collected (BG-2)", () => {
     const snap = staleSnapshot();
     (snap.records as Record<string, unknown>)["streamItems::m1"] = { deleted: false, data: {
       id: "m1", kind: "mention", status: "archived", title: "GearUpToFit review", url: "https://blog.example.org/gearuptofit-review",
+      articleProof: verifiedBody("GearUpToFit"),
       discoveredAt: ago(2 * DAY), publishedAt: ago(2 * DAY), sourceId: "w1", matchedTerm: "GearUpToFit", verification: "exact-brand", confidence: "medium",
     } };
     const { briefing } = await composeFromSnapshot(snap, "Europe/Athens", NOW, await collected());
@@ -316,6 +319,7 @@ describe("the email keeps only what today's sources and rules still ask for (LOO
   const mention = {
     termId: "w1", term: "GearUpToFit", title: "GearUpToFit discount codes and coupons", url: "https://spam.example.org/gearuptofit-coupons",
     source: "Spam Example", sourceUrl: "https://spam.example.org", publishedAt: ago(14 * HOUR), firstSeenAt: ago(14 * HOUR), fetchedAt: ago(14 * HOUR),
+    articleProof: verifiedBody("GearUpToFit"),
     verification: "exact-brand" as const, verificationReason: "Brand matched.", confidence: "medium" as const, matchedAnchors: [],
     retrievalProviders: ["Bing web RSS"], corroborationCount: 0,
   };

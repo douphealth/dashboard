@@ -1,9 +1,12 @@
-import { AUDIENCE_HOSTS, audienceHost, audienceProfile, measuredCount, profileJsonMetrics } from './audienceEvidence';
+import { blueskyEngagement, collectEngagement, xEngagement, youtubeViews } from './signals/engagement.server';
+import { audienceProfile, measuredCount } from './audienceEvidence';
 
 export type AudienceMethod = 'official-api' | 'public-page' | 'none';
 export type AudienceMetricSemantics = 'exact' | 'rounded' | 'approximate' | 'unavailable';
 
 export interface AudienceObservation {
+  engagement?: import('./signals/model').Engagement;
+  engagementError?: string;
   followers: number | null;
   posts: number | null;
   status: 'ok' | 'unavailable' | 'limited';
@@ -92,34 +95,15 @@ async function get(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12_000);
     try {
-      let currentUrl = new URL(url);
-      let response: Response | undefined;
-      for (let hop = 0; hop <= 2; hop += 1) {
-        response = await fetch(currentUrl.toString(), {
-          headers: {
-            Accept: json ? 'application/json' : 'text/html',
-            'User-Agent': 'MissionControl/3.0 audience-intelligence',
-            ...headers,
-          },
-          signal: controller.signal,
-          // Workers supports follow/manual, not redirect:error. Inspect redirects
-          // explicitly so API credentials can never move to another endpoint.
-          redirect: 'manual',
-          cache: 'no-store',
-        });
-        if (![301, 302, 303, 307, 308].includes(response.status)) break;
-        const location = response.headers.get('location');
+      const currentUrl = new URL(url);
+      const response = await fetch(currentUrl.toString(), {
+        headers: { Accept: 'application/json', 'User-Agent': 'MissionControl/3.0 audience-intelligence', ...headers },
+        signal: controller.signal, redirect: 'manual', cache: 'no-store',
+      });
+      if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel();
-        if (json || !location || hop === 2) throw new Error('Provider redirected instead of returning the requested profile data.');
-        const next = new URL(location, currentUrl);
-        const cleanHost = (value: URL) => audienceHost(value.hostname);
-        const allowed = Object.values(AUDIENCE_HOSTS).find(hosts => hosts.includes(cleanHost(new URL(url))));
-        if (next.protocol !== 'https:' || next.username || next.password || next.port || !allowed?.includes(cleanHost(next))) {
-          throw new Error('Provider redirected outside the selected platform. No data was accepted.');
-        }
-        currentUrl = next;
+        throw new Error('Provider redirected instead of returning the requested profile data.');
       }
-      if (!response) throw new Error('Provider did not return a response.');
 
       if (!response.ok) {
         // GitHub signals its rate limit as 403 with x-ratelimit-remaining: 0 (or a
@@ -442,8 +426,7 @@ export function audienceCapabilities(source?: AudienceEnv) {
       ...(!tiktok ? ['TikTok: TIKTOK_ACCESS_TOKEN with user.info.profile + user.info.stats'] : []),
       ...(!linkedin ? ['LinkedIn companies: LINKEDIN_ACCESS_TOKEN'] : []),
     ],
-    publicPage:
-      'Public-page parsing is only a last-resort fallback. A metric is accepted only when an exact profile identity and the count occur in the same structured profile object; otherwise it stays unavailable.',
+    publicPage: 'Official APIs only. No public profiles are scraped.',
   };
 }
 
@@ -472,7 +455,7 @@ export async function readAudience(platform: string, url: string, source?: Audie
           'YouTube Data API',
         );
       }
-      const params = new URLSearchParams({ part: 'statistics,snippet', key: apiKey });
+      const params = new URLSearchParams({ part: 'statistics,snippet,contentDetails', key: apiKey });
       if (profile.channelId) params.set('id', profile.channelId);
       // Legacy /user/Name channels are looked up by the API's own forUsername parameter.
       else if (profile.legacyUsername) params.set('forUsername', profile.handle);
@@ -494,7 +477,9 @@ export async function readAudience(platform: string, url: string, source?: Audie
         );
       }
       const s = item.statistics || {};
-      return observed({
+      const uploads = item.contentDetails?.relatedPlaylists?.uploads;
+      const metrics = item.id && uploads ? await collectEngagement(() => youtubeViews(item.id, uploads, apiKey)) : { engagementError: 'Uploads playlist unavailable' };
+      return { ...metrics, ...observed({
         url: profile.url,
         provider: 'YouTube Data API',
         followers: s.hiddenSubscriberCount ? null : s.subscriberCount,
@@ -504,7 +489,7 @@ export async function readAudience(platform: string, url: string, source?: Audie
         semantics: 'rounded',
         verifiedHandle: returnedHandle || profile.handle,
         providerAccountId: item.id,
-      });
+      }) };
     }
 
     if (platform === 'github') {
@@ -548,7 +533,8 @@ export async function readAudience(platform: string, url: string, source?: Audie
           'Bluesky public AppView API',
         );
       }
-      return observed({
+      const metrics = result.did ? await collectEngagement(() => blueskyEngagement(result.did)) : { engagementError: 'Profile DID unavailable' };
+      return { ...metrics, ...observed({
         url: profile.url,
         provider: 'Bluesky public AppView API',
         followers: result.followersCount,
@@ -556,7 +542,7 @@ export async function readAudience(platform: string, url: string, source?: Audie
         evidence: 'Official public Bluesky AppView profile counters; handle/DID matched.',
         verifiedHandle: result.handle || profile.handle,
         providerAccountId: result.did,
-      });
+      }) };
     }
 
     if (platform === 'x') {
@@ -576,7 +562,10 @@ export async function readAudience(platform: string, url: string, source?: Audie
             'X API',
           );
         }
-        return observed({
+        const metrics = env('MC_X_POST_METRICS', source) === 'true' && result.data.id
+          ? await collectEngagement(() => xEngagement(result.data.id, token))
+          : { engagementError: 'Post metrics not enabled for this X plan' };
+        return { ...metrics, ...observed({
           url: profile.url,
           provider: 'X API',
           followers: result.data.public_metrics?.followers_count,
@@ -584,7 +573,7 @@ export async function readAudience(platform: string, url: string, source?: Audie
           evidence: 'Official X user public_metrics; exact username matched.',
           verifiedHandle: result.data.username,
           providerAccountId: result.data.id,
-        });
+        }) };
       }
     }
 
@@ -637,22 +626,6 @@ export async function readAudience(platform: string, url: string, source?: Audie
         'api-not-configured', 'LinkedIn Organization API');
     }
 
-    // Last-resort public HTML: never promise access to hidden or login-gated metrics.
-    const html = await get(profile.url, false) as string;
-    const metrics = profileJsonMetrics(platform, profile.handle, html);
-    if (metrics) {
-      return observed({
-        url: profile.url,
-        provider: 'Identity-bound public profile JSON',
-        followers: metrics.followers,
-        posts: metrics.posts,
-        evidence: 'Follower count and exact account identity occur in the same structured profile data object.',
-        method: 'public-page',
-        verifiedHandle: profile.handle,
-      });
-    }
-
-    const blocked = /<title[^>]*>[^<]*(?:log[ -]?in|sign[ -]?in|access denied|captcha|challenge)/i.test(html);
     const setup =
       platform === 'x'
         ? 'Configure X_BEARER_TOKEN for authoritative X public_metrics.'
@@ -668,15 +641,7 @@ export async function readAudience(platform: string, url: string, source?: Audie
                   ? 'Configure LINKEDIN_ACCESS_TOKEN for LinkedIn company follower counts.'
                   : 'Use an official integration when this platform exposes one.';
 
-    return unavailable(
-      profile.url,
-      blocked
-        ? 'The provider returned a login/challenge page, not profile metrics.'
-        : 'The returned public page contained no unambiguous identity-bound follower count.',
-      setup,
-      blocked ? 'provider-blocked' : 'metric-not-exposed',
-      'Public profile fallback',
-    );
+    return unavailable(profile.url, 'Not connected. No profile page was read.', setup, 'api-not-configured', 'Official API');
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Provider request failed';
     const rateLimited = /429/.test(message);
@@ -687,7 +652,7 @@ export async function readAudience(platform: string, url: string, source?: Audie
         ? 'The official provider rate-limited this request. Retry later; the previous verified reading is preserved.'
         : 'Check the exact profile URL and server-side provider credentials. The previous verified reading is preserved.',
       rateLimited ? 'rate-limited' : 'provider-error',
-      'Official/public provider',
+      'Official API',
     );
   }
 }

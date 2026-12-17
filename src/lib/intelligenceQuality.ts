@@ -130,7 +130,9 @@ function containsExactDomain(text: string, domain: string): boolean {
     const index = haystack.indexOf(domain, start);
     if (index < 0) return false;
     const before = index > 0 ? haystack[index - 1] : "";
-    const after = haystack[index + domain.length] ?? "";
+    // A terminating period is prose punctuation, but the dot in domain.org.other is not.
+    const tail = haystack.slice(index + domain.length);
+    const after = /^\.(?:\s|$)/.test(tail) ? "" : tail[0] ?? "";
     const domainChar = /[\p{L}\p{N}_.-]/u;
     if ((!before || !domainChar.test(before)) && (!after || !domainChar.test(after))) return true;
     start = index + domain.length;

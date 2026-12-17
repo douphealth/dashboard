@@ -1,3 +1,4 @@
+import { verifiedBody } from "@/lib/__tests__/mentionEvidenceFixture";
 import { describe, expect, it } from "vitest";
 import { selectIntelligence } from "../intelligence";
 import { buildMorningBriefing, sourceFromBackupRecords } from "../morningBriefing/model";
@@ -49,6 +50,7 @@ const mention = (id: string, patch: Partial<StreamItem>): StreamItem => ({
   source: "Example",
   sourceId: watch.id,
   matchedTerm: "plantastichaven.com",
+  articleProof: verifiedBody("plantastichaven.com"),
   verification: "exact-domain",
   confidence: "high",
   publishedAt: hoursAgo(5),

@@ -23,7 +23,10 @@ import { useFeedSources, useWebsites } from "@/hooks/useTableData";
 import { useIndustryStreamItems } from "@/hooks/useIndustryStreamItems";
 import { db } from "@/lib/db";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
-import { accessBlockedMessage, localScore, onIndustryCollectorChange, runIndustryCollector } from "@/lib/controlCenter";
+import { rankEvents } from "@/lib/signals/model";
+import { useSignalDesk } from "@/hooks/useSignalDesk";
+import { SourceStatus, PublicationQueue, EventAction } from "@/components/controlcenter/DecisionDesk";
+import { accessBlockedMessage, onIndustryCollectorChange, runIndustryCollector } from "@/lib/controlCenter";
 import { buildNicheProfiles, compileTopics, effectiveStoryTime } from "@/lib/intelligenceScore";
 import { saveResearchStory } from "@/lib/researchCapture";
 import { feedTopics, nicheStarterSources, trackTopicSource, tradePressSources } from "@/lib/trendSources";
@@ -96,7 +99,7 @@ export default function IndustryPage() {
   const [showArchived, setShowArchived] = useState(false);
   const [streamQuery, setStreamQuery] = useState("");
   const [streamDays, setStreamDays] = useState(30);
-  const [streamSort, setStreamSort] = useState<"newest" | "priority">("newest");
+  const [streamSort, setStreamSort] = useState<"newest" | "priority">("priority");
   const [sourceFilter, setSourceFilter] = useState("all");
   const [tab, setTab] = useState<"monitor" | "research" | "sources">("monitor");
   const [sourceSearch, setSourceSearch] = useState("");
@@ -145,15 +148,13 @@ export default function IndustryPage() {
       ]),
     [sources],
   );
-  const profiles = useMemo(() => buildNicheProfiles(websites), [websites]);
+  const signals = useSignalDesk(websites);
+  const profiles = useMemo(() => buildNicheProfiles(signals.active), [signals.active]);
   // Scored once per data change, never per keystroke.
   const allStories = useMemo(() => {
     const now = Date.now();
-    return deduplicateStreamItems(items).map((item) => ({
-      ...item,
-      score: localScore(item, enabledTopics, now, profiles),
-    }));
-  }, [items, enabledTopics, profiles]);
+    return rankEvents(deduplicateStreamItems(items), enabledTopics, profiles, signals.desk, now);
+  }, [items, enabledTopics, profiles, signals.desk]);
   const sourceAliases = useMemo(
     () =>
       new Map(sources.flatMap((source) => source.memberIds.map((id) => [id, source.id] as const))),
@@ -586,7 +587,7 @@ export default function IndustryPage() {
     setStreamDays(0);
     setSourceFilter("all");
     setShowArchived(false);
-    setStreamSort("newest");
+    setStreamSort("priority");
   };
 
   return (
@@ -669,10 +670,12 @@ export default function IndustryPage() {
 
       {tab === "monitor" && (
         <section className="space-y-4" aria-label="Monitored stories">
+          <PublicationQueue signals={signals} />
+          <SourceStatus signals={signals} scope="trends" />
           <IntelligenceHeading
             eyebrow="Your reading desk"
             title="Publisher intelligence"
-            description="Newest publications first. Open the original source, capture a follow-up, or archive a story after review."
+            description="Related coverage is grouped by event. Only confirmed search demand can lift a story above 59."
             actions={
               <button
                 type="button"
@@ -779,7 +782,10 @@ export default function IndustryPage() {
           {stories.length ? (
             <div className="grid gap-3">
               {stories.slice(0, visibleCount).map((story) => (
-                <StreamRow key={story.id} item={story} />
+                <div key={story.id} className="min-w-0">
+                  <StreamRow item={story} />
+                  <EventAction story={story} />
+                </div>
               ))}
               {stories.length > visibleCount && (
                 <button

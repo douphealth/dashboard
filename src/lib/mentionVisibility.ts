@@ -68,3 +68,10 @@ export function externalMentionFilter(input: {
       ownedHosts,
     );
 }
+
+/** Legacy headline-only confidence is retrieval evidence, not a verified body match. */
+export function hasMentionProof(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  const proof = value as { outcome?: unknown; sentence?: unknown };
+  return proof.outcome === "body" && typeof proof.sentence === "string" && !!proof.sentence.trim();
+}

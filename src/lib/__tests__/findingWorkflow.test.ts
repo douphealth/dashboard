@@ -1,3 +1,4 @@
+import { verifiedBody } from "@/lib/__tests__/mentionEvidenceFixture";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import type { Decision, Task, StreamItem } from "../db";
 
@@ -71,6 +72,7 @@ const mention = (patch: Partial<StreamItem> = {}): StreamItem => ({
   dateBasis: "published",
   score: 50,
   status: "active",
+  articleProof: verifiedBody("Example"),
   verification: "exact-brand",
   ...patch,
 });

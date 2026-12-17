@@ -10,6 +10,10 @@ import { anthropicToolUse, isAnthropicAvailable } from "@/lib/anthropicServer";
 import { gatewayStatus, hasGateway, responsesJson, transcribeAudio } from "@/lib/aiGateway.server";
 import { readCloudflareRuntimeEnv } from "@/lib/cloudflareRuntimeEnv.server";
 import { chooseGroundedTranscript, transcriptAgreement } from "@/lib/voiceTranscriptGrounding";
+import { checkOwnerRequest } from "@/lib/ownerGate.server";
+
+/** Largest accepted recording upload (multipart body). */
+export const MAX_TRANSCRIBE_BYTES = 25_000_000;
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -90,9 +94,12 @@ const STRICT_SCHEMA = {
 export const Route = createFileRoute("/api/voice/transcribe")({
   server: {
     handlers: {
-      GET: async () => {
+      GET: async ({ request }) => {
         // Gateway keys may exist only as Cloudflare bindings, so read the runtime env per request.
-        const gateway = gatewayStatus(await readCloudflareRuntimeEnv());
+        const env = await readCloudflareRuntimeEnv();
+        const denied = await checkOwnerRequest(request, env, { scope: "voice:status", limit: 120 });
+        if (denied) return json(denied, denied.status);
+        const gateway = gatewayStatus(env);
         return json({
           ok: true,
           transcriptionConfigured: gateway.configured,
@@ -111,8 +118,18 @@ export const Route = createFileRoute("/api/voice/transcribe")({
         }
 
         const env = await readCloudflareRuntimeEnv();
+        // Paid speech-to-text and AI structuring: owner only, bounded size and rate.
+        const denied = await checkOwnerRequest(request, env, {
+          scope: "voice:transcribe",
+          maxBytes: MAX_TRANSCRIBE_BYTES,
+          limit: 20,
+        });
+        if (denied) return json(denied, denied.status);
         const form = await request.formData();
         const file = form.get("audio");
+        if (file instanceof File && file.size > MAX_TRANSCRIBE_BYTES) {
+          return json({ error: "Recording is too large.", failureKind: "too_large", retryable: false }, 413);
+        }
         const browserTranscript = String(form.get("browserTranscript") ?? "").trim();
         const requestedLanguage = String(form.get("language") ?? "auto").trim();
         const languageHint = String(form.get("languageHint") ?? "").trim();

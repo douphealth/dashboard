@@ -10,6 +10,8 @@ on:
       - "src/**"
       - "package.json"
       - "package-lock.json"
+      - "bun.lock"
+      - "scripts/verify-worker-deploy.mjs"
       - "tsconfig.json"
       - ".github/workflows/morning-briefing-worker.yml"
   # Every pull request that could change the Worker proves it still bundles. Same paths as above.
@@ -19,6 +21,8 @@ on:
       - "src/**"
       - "package.json"
       - "package-lock.json"
+      - "bun.lock"
+      - "scripts/verify-worker-deploy.mjs"
       - "tsconfig.json"
       - ".github/workflows/morning-briefing-worker.yml"
   workflow_dispatch:
@@ -45,7 +49,7 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Pushes in quick succession deploy one after another; the newest commit always deploys last.
+    # Serialize deploys, and explicitly reject old commits even on a manual rerun.
     concurrency:
       group: morning-briefing-worker
       cancel-in-progress: false
@@ -56,32 +60,40 @@ jobs:
       DIGEST_CRON_SECRET: ${{ secrets.DIGEST_CRON_SECRET }}
     steps:
       - uses: actions/checkout@v4
-      # The app also shows "the email sender has never checked in" until the Worker runs.
-      - name: Report that the Worker was not deployed (deploy secrets missing)
+      # A deploy job without credentials must FAIL, never report success with skipped steps.
+      - name: Require deploy credentials
         if: env.CLOUDFLARE_API_TOKEN == '' || env.CLOUDFLARE_ACCOUNT_ID == ''
         run: |
-          echo "::warning title=Morning email sender not deployed::Add the CLOUDFLARE_API_TOKEN (Workers Scripts Edit + Workers KV Storage Edit) and CLOUDFLARE_ACCOUNT_ID repository secrets. Until then email changes on main never reach the Worker."
+          echo "::error title=Morning email sender not deployed::CLOUDFLARE_API_TOKEN (Workers Scripts Edit + Workers KV Storage Edit) and CLOUDFLARE_ACCOUNT_ID repository secrets are missing. This commit did NOT reach the email Worker."
           {
-            echo "### Morning email sender was not deployed"
+            echo "### Morning email sender was NOT deployed"
             echo ""
-            echo "The repository secrets \`CLOUDFLARE_API_TOKEN\` (Workers Scripts Edit + Workers KV Storage Edit) and \`CLOUDFLARE_ACCOUNT_ID\` are not set, so this commit did not reach the email Worker."
-            echo "Add them and re-run this workflow, or deploy once by hand from the repository root:"
-            echo ""
-            echo "\`npx --yes wrangler@4.168.0 deploy --config workers/morning-briefing-cron/wrangler.toml\`"
+            echo "Add the repository secrets \`CLOUDFLARE_API_TOKEN\` and \`CLOUDFLARE_ACCOUNT_ID\`, then re-run this workflow."
           } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
       - uses: actions/setup-node@v4
-        if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
         with:
           node-version: 22
       - uses: oven-sh/setup-bun@v2
-        if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
       - name: Install
-        if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
         run: bun install --frozen-lockfile
+      - name: Confirm the checkout is still main
+        run: |
+          current="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+          if [ "$GITHUB_REF" != "refs/heads/main" ] || [ "$current" != "$GITHUB_SHA" ]; then
+            echo "::error::Not deploying a stale or non-main revision. Re-run the workflow on current main."
+            exit 1
+          fi
       # BUILD_SHA lets the app show which commit the sender runs (in its heartbeat).
       - name: Deploy
-        if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
         run: npx --yes wrangler@4.168.0 deploy --config workers/morning-briefing-cron/wrangler.toml --var "BUILD_SHA:${GITHUB_SHA}"
       - name: Sync the scheduler secret
-        if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != '' && env.DIGEST_CRON_SECRET != ''
+        if: env.DIGEST_CRON_SECRET != ''
         run: printf '%s' "$DIGEST_CRON_SECRET" | npx --yes wrangler@4.168.0 secret put DIGEST_CRON_SECRET --config workers/morning-briefing-cron/wrangler.toml
+      # Deployment success is not runtime verification: read back what Cloudflare actually runs.
+      - name: Verify deployed version and cron schedule
+        run: node scripts/verify-worker-deploy.mjs
+        env:
+          WORKER_NAME: mission-control-morning-briefing
+          WRANGLER_CONFIG: workers/morning-briefing-cron/wrangler.toml
+          EXPECTED_SHA: ${{ github.sha }}

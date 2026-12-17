@@ -17,7 +17,7 @@ import {
   collectMentions,
   rankStories,
 } from "@/lib/controlCenter.functions";
-import { expectCloudRecordsCreated, markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
+import { expectCloudRecordsCreated, markCloudRecordDirty, queueCloudPush, writeInBackground } from "@/lib/cloudSync";
 import { buildIntelligenceCapture, captureIdentityOf } from "./intelligenceCapture";
 import { linkMentionFindingsToTask } from "./decisions";
 import { groupWatchTerms, watchIdentityKey, watchSubjectKey } from "./watchTerms";
@@ -197,6 +197,10 @@ export async function persistCollectedItems(
     // Every URL of a stored row counts, so a copy of the same article found
     // later through another provider is not stored as a new row.
     const seen = new Set(existing.flatMap(keysOf));
+    const priorEvidence = new Map<string, StreamItem>();
+    if (kind === "mention" && prepared.some(p=>p.item.articleProof)) {
+      for (const row of existing) for (const key of keysOf(row)) priorEvidence.set(key, row);
+    }
     const added: StreamItem[] = [];
     const stillListed: string[] = [];
     const revived: string[] = [];
@@ -206,7 +210,18 @@ export async function persistCollectedItems(
         if (!options.revive) { stillListed.push(...blocked); continue; }
         revived.push(...blocked);
       }
-      if (keys.some(key => seen.has(key))) continue;
+      if (keys.some(key => seen.has(key))) {
+        // A later publisher check can upgrade a pending hit. Never replace the owner's status, notes or read state.
+        if (item.articleProof) for (const row of new Set(keys.map(key=>priorEvidence.get(key)))) {
+          if (!row || row.articleProof || row.matchedTerm !== item.matchedTerm) continue;
+          const { articleProof, discoveryProvider, verification, verificationReason, confidence, matchedAnchors } = item;
+          const fields = { articleProof, discoveryProvider, verification, verificationReason, confidence, matchedAnchors };
+          await writeInBackground([db.streamItems], () => db.streamItems.update(row.id, fields));
+          markCloudRecordDirty("streamItems", row.id, "put", Object.keys(fields), { background: true });
+          row.articleProof = articleProof;
+        }
+        continue;
+      }
       keys.forEach(key => seen.add(key));
       const foundAt = Date.parse(item.discoveredAt || "");
       const discoveredAt = Number.isFinite(foundAt) && foundAt <= now && !options.revive ? new Date(foundAt).toISOString() : new Date(now).toISOString();
@@ -649,8 +664,8 @@ async function collectMentionsOnce(_useAi: boolean, options: { staleOnly?: boole
     if (!identity || identity.confidence === "low") continue;
     payload.push({ title: story.title, url: story.url, source: story.source, sourceUrl: story.sourceUrl,
       sourceId: term.id, matchedTerm: term.term, summary: story.summary, publishedAt: story.publishedAt,
-      dateBasis: "published", score: localScore(story, [], Date.now(), [], mentionIdentityRelevance(identity)), verification: identity.verification,
-      verificationReason: identity.reason, confidence: identity.confidence, matchedAnchors: identity.matchedAnchors, evidenceType: "tracked-feed" });
+      dateBasis: "published", score: localScore(story), verification: "search-only",
+      verificationReason: "Tracked feed matched. Publisher body not yet confirmed.", confidence: "low", matchedAnchors: [], evidenceType: "tracked-feed" });
   }
   const added = await persistCollectedItems("mention", payload);
   await pruneIntelligenceHistory().catch(() => undefined);
@@ -798,7 +813,7 @@ export const restoreStreamItems = (ids: string[]) => setStreamItemsStatus(ids, "
 export const archiveStreamItem = (id: string) => archiveStreamItems([id]);
 export const restoreStreamItem = (id: string) => restoreStreamItems([id]);
 
-export async function captureStreamItem(id: string, memberIds: string[] = [id]): Promise<"created" | "exists" | "trash"> {
+export async function captureStreamItem(id: string, memberIds: string[] = [id], intent?: "request-link"): Promise<"created" | "exists" | "trash"> {
   const saved = await db.streamItems.get(id);
   if (!saved) throw new Error("This story is no longer saved. Refresh the stream before capturing it.");
   const watches = saved.kind === "mention" ? await db.watchTerms.toArray() : [];
@@ -811,6 +826,14 @@ export async function captureStreamItem(id: string, memberIds: string[] = [id]):
     const item = await db.streamItems.get(id);
     if (!item) throw new Error("This story is no longer saved. Refresh the stream before capturing it.");
     const task = { ...buildIntelligenceCapture(attributedArticle(item), undefined, websiteId), id: stableId };
+    if (intent === "request-link") {
+      const match = item.articleProof;
+      if (item.kind !== "mention" || match?.outcome !== "body" || !match.sentence || match.linked !== false || !match.target)
+        throw new Error("A verified, unlinked mention is required.");
+      task.title = "Request link from " + item.source + " to " + match.target;
+      task.description = [item.url, "Matched sentence: " + match.sentence,
+        "Check the article again and review the publisher’s contact policy. If appropriate, draft a request for attribution to " + match.target + ". Nothing has been sent."].join("\n\n");
+    }
     // Legacy duplicates can have different archive states, so the visible group's
     // aliases alone cannot prove whether this article was already captured.
     // Match the full mention-rule identity to retain distinct branded follow-ups.

@@ -47,6 +47,9 @@ import {
   markVisit,
   readLastVisit,
 } from "@/lib/mentionsVisit";
+import { useSignalDesk } from "@/hooks/useSignalDesk";
+import { displayMention } from "@/lib/signals/model";
+import { SourceStatus, MentionEvidence } from "@/components/controlcenter/DecisionDesk";
 import { CCHeader, EmptyState, Panel, StreamRow, relTime } from "@/components/controlcenter/ui";
 
 const TYPES: { id: WatchTermType; label: string; hint: string }[] = [
@@ -142,7 +145,8 @@ export default function MentionsPage() {
   const websites = useWebsites();
   // Same scheme-tolerant host normalisation as the collector, so both agree.
   const ownedHosts = useMemo(() => portfolioHosts(websites), [websites]);
-  const [showUnverified, setShowUnverified] = useState(false);
+  const signals = useSignalDesk();
+  const [showUnverified, setShowUnverified] = useState(true);
   const [cursor, setCursor] = useState(-1);
 
   const externalMentions = useMemo(
@@ -156,11 +160,10 @@ export default function MentionsPage() {
             isExternalMention(item, watchById.get(item.sourceId || ""), ownedHosts),
           ),
         watchIdentities,
-      ),
+      ).map(displayMention),
     [items, watchById, watchIdentities, ownedHosts],
   );
-  // Low confidence = unverified search hit: a Google News hit whose headline does not
-  // show the identity, or a name written as separate words with no identity anchor.
+  // Legacy headline matches stay available, but are never counted as body matches.
   const verifiedMentions = useMemo(
     () => externalMentions.filter((item) => item.confidence !== "low"),
     [externalMentions],
@@ -534,7 +537,7 @@ export default function MentionsPage() {
     setPublicationDays(0);
     setEvidence("all");
     setOnlyNew(false);
-    setShowUnverified(false);
+    setShowUnverified(true);
   };
 
   return (
@@ -609,10 +612,11 @@ export default function MentionsPage() {
 
       {tab === "coverage" && (
         <section className="space-y-4" aria-label="External mention coverage">
+          <SourceStatus signals={signals} scope="mentions" />
           <IntelligenceHeading
             eyebrow="Reputation & opportunity"
             title="Your mention inbox"
-            description="External coverage of the identities you watch. Identity confidence describes the match; the publisher's claims remain unverified."
+            description="Verified matches need a sentence in the article or original post. A link alone is shown separately."
             actions={
               <>
               <button
@@ -742,7 +746,7 @@ export default function MentionsPage() {
               aria-pressed={showUnverified}
               onClick={() => setShowUnverified((v) => !v)}
               disabled={!unverifiedCount && !showUnverified}
-              title="Search hits that could not be verified: Google News results whose headline does not show the identity, and names written as separate words (which ordinary headlines also produce) with no identity anchor. Open the article to confirm."
+              title="Include candidates with no matching body sentence, link-only results and older headline matches."
               className={showUnverified ? "btn-primary" : "btn-secondary"}
             >
               Show unverified search hits · {unverifiedCount}
@@ -781,7 +785,7 @@ export default function MentionsPage() {
               showArchived ||
               evidence !== "all" ||
               onlyNew ||
-              showUnverified ||
+              !showUnverified ||
               publicationDays !== 0) && (
               <button type="button" className="intel-link-button" onClick={resetView}>
                 Reset filters
@@ -865,6 +869,7 @@ export default function MentionsPage() {
                     isNew={isNewSince(item.discoveredAt, since)}
                     selected={index === cursor}
                   />
+                  <MentionEvidence item={item} />
                 </div>
               ))}
               {mentions.length > visibleCount && (

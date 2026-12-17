@@ -6,6 +6,8 @@ name = "mission-control-morning-briefing"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
+# Preserve operator-set quota limits and opt-ins; no upgrade or subscription is triggered.
+keep_vars = true
 
 # Same namespace the Pages site binds (see vite.config.ts) — settings + encrypted data snapshot.
 [[kv_namespaces]]

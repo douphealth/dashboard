@@ -1,5 +1,6 @@
 // LOOP-8: "Needs your attention" opens Findings, each line opens its page, and one finding is
 // listed once. OPS-3: collector failures the refreshing device saw reach the email as one line.
+import { verifiedBody } from "@/lib/__tests__/mentionEvidenceFixture";
 import { describe, expect, it } from "vitest";
 import { render } from "@react-email/render";
 import * as React from "react";
@@ -21,6 +22,7 @@ const records = Object.fromEntries([
   rec("websites", "w", { name: "Shop", url: "https://shop.example", status: "active" }),
   rec("watchTerms", "t", { term: "Shop", type: "brand", enabled: true }),
   rec("streamItems", "m1", {
+    articleProof: verifiedBody("Shop"),
     kind: "mention", title: "Shop reviewed", url: "https://blog.example/shop-review", source: "Blog", status: "active", verification: "exact-brand",
     confidence: "high", matchedTerm: "Shop", sourceId: "t", discoveredAt: "2026-11-16T03:00:00Z", publishedAt: "2026-11-16T02:00:00Z",
   }),

@@ -5,30 +5,23 @@ import { mergeNewsCoverage } from "../newsProviders.server";
 
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 const feed = (title = "Release") => `<rss><channel><item><title>${title}</title><link>https://publisher.test/article</link><pubDate>Tue, 03 Nov 2026 10:00:00 GMT</pubDate></item></channel></rss>`;
-const profileHtml = '<html><script type="application/json">{"username":"gearuptofit","edge_followed_by":{"count":0},"edge_owner_to_timeline_media":{"count":12}}</script></html>';
-
 describe("audience requests on the Cloudflare runtime", () => {
-  it("uses supported manual redirects and accepts an identity-bound measured zero", async () => {
-    vi.stubEnv("META_ACCESS_TOKEN", ""); vi.stubEnv("INSTAGRAM_BUSINESS_ACCOUNT_ID", "");
-    const fetch = vi.fn().mockImplementation(async (_url, init) => {
-      if (init.redirect === "error") throw new Error("Invalid redirect value at the edge");
-      return new Response(profileHtml, { headers: { "content-type": "text/html" } });
-    });
+  it("uses supported manual redirects and accepts an identity-bound official zero", async () => {
+    const fetch = vi.fn().mockImplementation(async () => Response.json({business_discovery:{username:"gearuptofit",followers_count:0}}));
     vi.stubGlobal("fetch", fetch);
-    const result = await readAudience("instagram", "https://www.instagram.com/gearuptofit/");
-    expect(result).toMatchObject({ status: "ok", followers: 0, identityVerified: true });
+    const result = await readAudience("instagram", "https://www.instagram.com/gearuptofit/", {META_ACCESS_TOKEN:"test",INSTAGRAM_BUSINESS_ACCOUNT_ID:"123"});
+    expect(result).toMatchObject({ status: "ok", followers: 0, identityVerified: true, method:"official-api" });
     expect(fetch.mock.calls[0][1].redirect).toBe("manual");
   });
 
-  it("allows a public profile's same-platform canonical redirect", async () => {
-    vi.stubEnv("META_ACCESS_TOKEN", ""); vi.stubEnv("INSTAGRAM_BUSINESS_ACCOUNT_ID", "");
-    const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 301, headers: { location: "https://www.instagram.com/gearuptofit/" } })).mockResolvedValueOnce(new Response(profileHtml));
-    vi.stubGlobal("fetch", fetch);
-    expect((await readAudience("instagram", "https://instagram.com/gearuptofit/")).followers).toBe(0);
-    expect(fetch).toHaveBeenCalledTimes(2);
+  it.each([["instagram","instagram.com/gearuptofit"],["tiktok","www.tiktok.com/@gearuptofit"],["facebook","facebook.com/gearuptofit"],["threads","threads.net/@gearuptofit"],["linkedin","linkedin.com/company/gearuptofit"],["x","x.com/gearuptofit"]])("does not fetch unconnected %s profile HTML", async (platform,url) => {
+    const fetch=vi.fn();
+    vi.stubGlobal("fetch",fetch);
+    expect(await readAudience(platform,"https://"+url,{})).toMatchObject({followers:null,errorCode:"api-not-configured"});
+    expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("never follows an authenticated API redirect or a public redirect to another platform", async () => {
+  it("never follows an authenticated API redirect", async () => {
     vi.stubEnv("X_BEARER_TOKEN", "test-token");
     const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 302, headers: { location: "https://example.test/collect" } }));
     vi.stubGlobal("fetch", fetch);
@@ -38,7 +31,7 @@ describe("audience requests on the Cloudflare runtime", () => {
     const pageFetch = vi.fn().mockResolvedValue(new Response(null, { status: 302, headers: { location: "https://example.test/collect" } }));
     vi.stubGlobal("fetch", pageFetch);
     expect((await readAudience("instagram", "https://instagram.com/gearuptofit/")).followers).toBeNull();
-    expect(pageFetch).toHaveBeenCalledTimes(1);
+    expect(pageFetch).not.toHaveBeenCalled();
   });
 });
 

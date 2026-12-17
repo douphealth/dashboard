@@ -73,7 +73,7 @@ export function audienceMeasurementSummary(
   // Trusted readings of a previous URL's account, kept in history but not shown for this URL.
   const setAside = readings.filter(isTrustedAudienceReading).length - ownReadings.filter(isTrustedAudienceReading).length;
   const valid = ownReadings
-    .filter(reading => isTrustedAudienceReading(reading) &&
+    .filter(reading => isTrustedAudienceReading(reading) && reading.method === "official-api" &&
       Number.isFinite(Date.parse(reading.capturedAt)) && Date.parse(reading.capturedAt) <= now + 5 * 60_000)
     .sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt));
   const latest = valid.at(-1);
@@ -90,7 +90,20 @@ export function audienceMeasurementSummary(
   const delta = latest && previous && latest.metricSemantics === "exact"
     ? (latest.followers as number) - (previous.followers as number)
     : null;
-  return { latest, series, previous, current, delta, windowDays, roundedDelta: roundedAudienceDelta(latest, previous), setAside };
+  const period = (days:number) => {
+    if (!latest || latest.metricSemantics === "approximate") return null;
+    const day = Date.parse(latest.capturedAt.slice(0,10)) - days * 86_400_000;
+    const base = series.filter(r => Date.parse(r.capturedAt.slice(0,10)) === day).at(-1);
+    if (!base) return null;
+    const value = latest.followers! - base.followers!;
+    const rounded = roundedAudienceDelta(latest,base);
+    const percent = base.followers! > 0 && !rounded ? value / base.followers! * 100 : null;
+    return { value, percent, rounded, date: base.capturedAt };
+  };
+  const week = period(7), month = period(30);
+  const suddenDrop = current && previous && delta !== null && previous.followers! > 0 && windowDays! < 2 &&
+    delta <= -Math.max(5, previous.followers! * .05);
+  return { latest, series, previous, current, delta, windowDays, roundedDelta: roundedAudienceDelta(latest, previous), setAside, week, month, suddenDrop };
 }
 
 const MIN_GROWTH_WINDOW_MS = 20 * 3_600_000;

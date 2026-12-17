@@ -648,6 +648,8 @@ export interface StreamItem {
   score: number; // 0-100 importance
   status: StreamStatus;
   matchedTerm?: string;
+  articleProof?: import("./signals/model").ArticleProof;
+  discoveryProvider?: string;
   matchedAnchors?: string[];
   verification?: "exact-domain" | "exact-handle" | "anchored-name" | "exact-brand" | "topic-search" | "feed" | "search-only";
   verificationReason?: string;
@@ -724,6 +726,8 @@ export interface AudienceAccount {
 }
 
 export interface AudienceReading {
+  engagement?: import("./signals/model").Engagement;
+  engagementError?: string;
   id: string;
   accountId: string;
   capturedAt: string; // ISO
