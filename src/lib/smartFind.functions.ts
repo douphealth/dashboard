@@ -1,7 +1,8 @@
 import { createServerFn } from "@tanstack/react-start";
 import { getRequest } from "@tanstack/react-start/server";
 import { z } from "zod";
-import { requireCloudflareViewer } from "@/lib/cloudflareAccess.server";
+import { readCloudflareRuntimeEnv } from "@/lib/cloudflareRuntimeEnv.server";
+import { requireOwnerRequest } from "@/lib/ownerGate.server";
 
 const ItemSchema = z.object({ id: z.string().max(200), kind: z.enum(["note", "task"]), title: z.string().max(300), text: z.string().max(600) });
 const InputSchema = z.object({ query: z.string().trim().min(2).max(500), items: z.array(ItemSchema).max(1500) });
@@ -12,7 +13,8 @@ export type SmartFindMatch = { id: string; reason: string };
 export const smartFind = createServerFn({ method: "POST" })
   .inputValidator((input: unknown) => InputSchema.parse(input))
   .handler(async ({ data }): Promise<{ matches: SmartFindMatch[]; error?: string }> => {
-    await requireCloudflareViewer(getRequest());
+    // Runtime env: Access settings may exist only as Cloudflare bindings, not process.env.
+    await requireOwnerRequest(getRequest(), await readCloudflareRuntimeEnv(), { scope: "ai:smart-find", limit: 30 });
     if (!data.items.length) return { matches: [] };
     const { generateResponse, GatewayError } = await import("@lovable.dev/ai-gateway");
     const catalog = data.items.map(i => `${i.id}\t${i.kind}\t${i.title}\t${i.text.replace(/\s+/g, " ")}`).join("\n");
