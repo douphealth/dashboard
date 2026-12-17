@@ -24,6 +24,8 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useSignalDesk } from "@/hooks/useSignalDesk";
+import { SourceStatus, AudienceSignal } from "@/components/controlcenter/DecisionDesk";
 import { useAudienceAccounts, useAudienceReadings, genId } from "@/hooks/useTableData";
 import { db, type AudiencePlatform, type AudienceReading, type AudienceAccount } from "@/lib/db";
 import { markCloudRecordDirty, queueCloudPush } from "@/lib/cloudSync";
@@ -146,6 +148,7 @@ function countLabel(reading?: AudienceReading) {
 }
 
 export default function AudiencePage() {
+  const signals = useSignalDesk();
   const accounts = useAudienceAccounts();
   const readings = useAudienceReadings();
   const [measurementNow, setMeasurementNow] = useState(() => Date.now());
@@ -518,6 +521,7 @@ export default function AudiencePage() {
 
       {tab === "profiles" && (
         <section className="space-y-4" aria-label="Audience profiles">
+          <SourceStatus signals={signals} scope="audience" />
           <IntelligenceHeading
             eyebrow="Audience health"
             title="Your profile portfolio"
@@ -713,6 +717,7 @@ export default function AudiencePage() {
                             {changeDetail(summary) ??
                               "Two comparable readings at least 20 hours apart are required."}
                           </small>
+                          <AudienceSignal summary={summary} account={account} traffic={signals.desk?.traffic[account.id]} />
                         </td>
                         <td>
                           <span className="intel-pill" data-tone={current ? "success" : "warning"}>
@@ -830,8 +835,8 @@ export default function AudiencePage() {
                           Official API
                         </span>
                       )}
-                      {latest?.method === "public-page" && (
-                        <span className="intel-pill">Identity-verified public page</span>
+                      {account.lastError === "api-not-configured" && (
+                        <span className="intel-pill">Not connected</span>
                       )}
                     </div>
                     {editingAccount === account.id && (
@@ -932,6 +937,7 @@ export default function AudiencePage() {
                           ? "Approximate source count. Exact growth is not calculated."
                           : "Growth requires two comparable readings at least 20 hours apart.")}
                     </p>
+                    <AudienceSignal summary={summary} account={account} traffic={signals.desk?.traffic[account.id]} />
                     {sameChannel.has(account.id) && (
                       <p className="mt-2 rounded-lg border border-warning/25 bg-warning/5 p-2 text-[11px] leading-relaxed">
                         Same {latest?.provider || "provider"} account as{" "}
@@ -1127,7 +1133,7 @@ export default function AudiencePage() {
             <Plug size={18} />
             <div>
               GitHub and Bluesky support public API measurements. Other networks may need an
-              authorized integration or an accessible identity-verified page.{" "}
+              authorized integration. Public profile pages are never used.{" "}
               <button
                 type="button"
                 className="intel-link-button"

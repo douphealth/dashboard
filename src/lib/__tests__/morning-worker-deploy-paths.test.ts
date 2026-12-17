@@ -86,6 +86,8 @@ describe("morning email Worker auto-deploy (AUD-6)", () => {
     for (const file of [
       "package.json",
       "package-lock.json",
+      "bun.lock",
+      "scripts/verify-worker-deploy.mjs",
       "tsconfig.json",
       ".github/workflows/morning-briefing-worker.yml",
     ])
@@ -127,6 +129,13 @@ describe("morning email Worker build (BG-1, OPS-9)", () => {
     // Deploying needs a green build first, and never runs for a pull request.
     expect(jobs.deploy ?? "").toMatch(/\n {4}needs: build\n/);
     expect(jobs.deploy ?? "").toMatch(/\n {4}if: github\.event_name != 'pull_request'\n/);
+  });
+
+  it("rejects stale manual reruns before deploying", () => {
+    const deploy = jobs.deploy ?? "";
+    expect(deploy).toContain("git ls-remote --exit-code origin refs/heads/main");
+    expect(deploy).toContain('if [ "$GITHUB_REF" != "refs/heads/main" ] || [ "$current" != "$GITHUB_SHA" ]');
+    expect(deploy.indexOf("git ls-remote")).toBeLessThan(deploy.indexOf("- name: Deploy"));
   });
 
   it("runs the pull request build for the same paths that trigger a deploy", () => {

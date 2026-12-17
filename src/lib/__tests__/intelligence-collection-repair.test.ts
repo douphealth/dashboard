@@ -21,7 +21,7 @@ vi.mock("@/lib/db", () => ({
     transaction: (...args: unknown[]) => { const operation = state.queue.then(args.at(-1) as () => Promise<unknown>); state.queue = operation.catch(() => undefined); return operation; },
   },
 }));
-vi.mock("@/lib/cloudSync", () => ({ expectCloudRecordsCreated: () => () => {}, markCloudRecordDirty: state.dirty, queueCloudPush: state.push }));
+vi.mock("@/lib/cloudSync", () => ({ expectCloudRecordsCreated: () => () => {}, markCloudRecordDirty: state.dirty, queueCloudPush: state.push, writeInBackground: (_: unknown, write: () => Promise<unknown>) => write() }));
 vi.mock("@/lib/controlCenter.functions", () => ({ collectAudience: vi.fn(), collectIndustry: vi.fn(), collectMentions: vi.fn(), rankStories: vi.fn() }));
 
 import { archiveStreamItems, captureStreamItem, localScore, persistCollectedItems, restoreStreamItems } from "../controlCenter";
@@ -83,6 +83,20 @@ describe("collection identities and old data", () => {
     state.tasks.set("intel-capture-alias", { id: "intel-capture-alias", title: "Previous capture" });
     expect(await captureStreamItem("story-a", ["story-a", "alias"])).toBe("exists");
     expect(state.tasks.size).toBe(1);
+  });
+
+  it("adds publisher proof without reviving an archive, and turns a real unlinked match into one task", async () => {
+    const pending = story({kind: "mention", matchedTerm: "runner.org", confidence: "low", status: "archived", read:true});
+    state.rows.set(pending.id,pending);
+    await expect(captureStreamItem(pending.id,[pending.id],"request-link")).rejects.toThrow("unlinked");
+    const articleProof = { checkedAt:"2026-11-03T11:10:00Z",outcome:"body" as const, tone:"positive" as const, linked:false, sentence:"Try runner.org.",target:"runner.org" };
+    expect(await persistCollectedItems("mention",[{...pending,articleProof,confidence:"high"}])).toBe(0);
+    expect(state.rows.get(pending.id)).toMatchObject({status:"archived", read:true,articleProof});
+    await restoreStreamItems([pending.id]);
+    expect(await captureStreamItem(pending.id,[pending.id],"request-link")).toBe("created");
+    expect(await captureStreamItem(pending.id,[pending.id],"request-link")).toBe("exists");
+    expect(state.tasks.size).toBe(1);
+    expect([...state.tasks.values()][0].description).toContain("Try runner.org.");
   });
 
   it("keeps a canonical capture id when the visible duplicate changes", async () => {

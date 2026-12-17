@@ -26,7 +26,7 @@ import {
   writeInBackground,
 } from "@/lib/cloudSync";
 import { fingerprint, isSuppressed, isRegression, cooldownFrom } from "@/lib/fingerprint";
-import { externalMentionFilter } from "@/lib/mentionVisibility";
+import { externalMentionFilter, hasMentionProof } from "@/lib/mentionVisibility";
 import { deduplicateStreamItems } from "@/lib/intelligencePresentation";
 import { groupWatchTerms, watchIdentityKey } from "@/lib/watchTerms";
 import { stableBootstrapId } from "@/lib/bootstrapIdentity";
@@ -295,7 +295,10 @@ export function observeFindings(input: {
     for (const m of deduplicateStreamItems(listed, watchIdentities)) {
       const copyKeys = m.memberIds.map((id) => `mention|${byId.get(id)?.url ?? id}`);
       const groupKey = `mention|${m.url ?? m.id}`;
-      const verified = m.memberIds.some((id) => VERIFIED.has(byId.get(id)?.verification || ""));
+      const verified = m.memberIds.some((id) => {
+        const hit = byId.get(id);
+        return hasMentionProof(hit?.articleProof) && VERIFIED.has(hit?.verification || "");
+      });
       const recent = isRecentIso(
         m.dateBasis === "published" ? m.publishedAt : m.discoveredAt,
         30,

@@ -66,7 +66,7 @@ export function mergeCollectedIntoSource(source: BriefingSource, bundle: Collect
       // The Worker's first sighting is when the owner could first have known.
       publishedAt: item.publishedAt || item.firstSeenAt, dateBasis: item.publishedAt ? "published" : "discovered",
       discoveredAt: item.firstSeenAt, sourceId: item.termId, matchedTerm: item.term,
-      verification: item.verification, confidence: item.confidence,
+      verification: item.verification, confidence: item.confidence, articleProof: item.articleProof,
     });
   }
   const readingIds = new Set((source.audienceReadings ?? []).map((r) => JSON.stringify([str(r.accountId), str(r.capturedAt)])));

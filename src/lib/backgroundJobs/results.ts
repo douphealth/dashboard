@@ -11,7 +11,7 @@ export const COLLECT_CONFIG_KEY = "collect-config:v1";
 export const JOBS_STATE_KEY = "jobs-state:v1";
 export const PAID_LEDGER_KEY = "paid-ledger:v1";
 
-export const JOB_NAMES = ["feeds", "mentions", "audience", "siteHealth", "bing"] as const;
+export const JOB_NAMES = ["feeds", "mentions", "audience", "siteHealth", "bing", "signals"] as const;
 export type JobName = (typeof JOB_NAMES)[number];
 export const collectedKey = (job: JobName) => `collected:${job}:v1`;
 
@@ -27,12 +27,14 @@ export interface CollectConfig {
   /** Enabled watch rules, grouped as on the Mentions page. */
   watches: {
     id: string; term: string; type: WatchTerm["type"]; anchors: string[]; negatives: string[]; aliases: string[]; mutedHosts: string[];
-    memberIds: string[]; lastCheckedAt?: string; lastPaidAt?: string;
+    memberIds: string[]; lastCheckedAt?: string; lastPaidAt?: string; target?: string;
   }[];
+  /** Only unreviewed external URLs returned by enabled search/feed rules, never owner notes. */
+  pending?: { termId: string; url: string; title: string; firstSeenAt: string; provider: string }[];
   /** Tracked social profiles. */
   audience: { id: string; platform: string; url: string; lastCheckedAt?: string }[];
   /** Active portfolio websites, for the unattended site health check. */
-  sites: { id: string; name: string; url: string }[];
+  sites: { id: string; name: string; url: string; topic?: string }[];
   /** Every portfolio host: their pages are never external mentions, and Bing is read only for them. */
   ownedHosts: string[];
 }
@@ -59,11 +61,12 @@ export interface CollectedFeedItem {
 }
 export interface CollectedFeeds {
   at: string;
-  sources: Record<string, { checkedAt: string; feedUrl: string | null; error: string | null; memberIds: string[] }>;
+  sources: Record<string, { checkedAt: string; success?: string; count?: number; feedUrl: string | null; error: string | null; memberIds: string[] }>;
   items: CollectedFeedItem[];
 }
 
 export interface CollectedMentionItem {
+  articleProof?: import("../signals/model").ArticleProof;
   termId: string;
   term: string;
   title: string;
@@ -84,7 +87,7 @@ export interface CollectedMentionItem {
 }
 export interface CollectedMentions {
   at: string;
-  terms: Record<string, { checkedAt: string; checked: boolean; error: string | null; paidUsed: boolean; memberIds: string[]; term: string }>;
+  terms: Record<string, { checkedAt: string; success?: string; count?: number; providers?: Array<{name: string; ok: boolean; count: number; error?: string; success?: string}>; checked: boolean; error: string | null; paidUsed: boolean; memberIds: string[]; term: string }>;
   items: CollectedMentionItem[];
 }
 
@@ -92,8 +95,8 @@ export interface CollectedMentions {
 export type CollectedReading = Omit<AudienceReading, "id"> & { sourceUrl: string; action?: string; errorCode?: string };
 export interface CollectedAudience {
   at: string;
-  accounts: Record<string, { checkedAt: string; trusted: boolean; status: string; evidence?: string; action?: string; errorCode?: string }>;
-  /** Identity-verified readings only: the latest per profile identity and UTC day, 14 days kept. */
+  accounts: Record<string, { checkedAt: string; success?: string; sourceUrl?: string; trusted: boolean; status: string; evidence?: string; action?: string; errorCode?: string }>;
+  /** Identity-verified readings only: the latest per profile identity and UTC day, 45 days kept. */
   readings: CollectedReading[];
 }
 
@@ -141,6 +144,7 @@ export interface CollectedBing {
 }
 
 export interface CollectedBundle {
+  signals?: import("../signals/model").Desk | null;
   feeds?: CollectedFeeds | null;
   mentions?: CollectedMentions | null;
   audience?: CollectedAudience | null;

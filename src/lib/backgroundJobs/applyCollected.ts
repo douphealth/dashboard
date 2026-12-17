@@ -32,14 +32,25 @@ type Incoming = Parameters<typeof persistCollectedItems>[1][number];
 
 async function applyFeeds(bundle: CollectedBundle) {
   const feeds = bundle.feeds;
-  if (!feeds) return 0;
+  if (!feeds && !bundle.signals?.stories?.length) return 0;
   const rows = await db.feedSources.toArray();
   // Only sources still enabled here: a source removed or paused since adds nothing.
   const sources = new Map(groupFeedSources(rows).filter((s) => s.enabled).map((s) => [s.id, s]));
   const topics = compileTopics([...sources.values()].flatMap((s) => s.topics ?? []));
-  const profiles = buildNicheProfiles(await db.websites.toArray());
+  const sites = (await db.websites.toArray()).filter(s => s.status === "active");
+  const profiles = buildNicheProfiles(sites);
   const payload: Incoming[] = [];
-  for (const item of feeds.items) {
+  for (const item of bundle.signals?.stories ?? []) {
+    const publishedAt = item.publishedAt || item.firstSeenAt;
+    if (!sites.some(s=>s.id===item.siteId) || !item.title || !item.url || beyondIndustryRetention(publishedAt)) continue;
+    const dateBasis = item.publishedAt ? "published" : "discovered";
+    payload.push({
+      title: item.title, url: item.url, source: item.source, sourceId: "signal:" + item.siteId, discoveryProvider: item.provider,
+      publishedAt, dateBasis, discoveredAt: item.firstSeenAt, summary: item.summary, verification: "topic-search", confidence: "medium",
+      score: Math.min(59, localScore({ title:item.title, summary:item.summary, publishedAt, dateBasis }, topics, Date.now(), profiles)),
+    });
+  }
+  for (const item of feeds?.items ?? []) {
     const src = sources.get(item.sourceId);
     if (!src || beyondIndustryRetention(item.publishedAt)) continue;
     const evidence = feedSourceEvidence(src);
@@ -53,7 +64,7 @@ async function applyFeeds(bundle: CollectedBundle) {
   }
   const added = await persistCollectedItems("industry", payload);
   const byId = new Map(rows.map((row) => [row.id, row]));
-  for (const [id, check] of Object.entries(feeds.sources)) {
+  for (const [id, check] of Object.entries(feeds?.sources ?? {})) {
     if (check.error) continue;
     for (const memberId of sources.get(id)?.memberIds ?? []) {
       const row = byId.get(memberId);
@@ -75,13 +86,14 @@ async function applyMentions(bundle: CollectedBundle) {
   for (const item of mentions.items) {
     const watch = watches.get(item.termId);
     // Today's rules decide: a rule paused or a publisher muted since the Worker ran adds nothing.
-    if (!watch || isOwnedDomainCoverage(watch, item, ownedHosts) || isMutedCoverage(item, watch.mutedHosts)) continue;
+    if (!watch || item.term !== watch.term || isOwnedDomainCoverage(watch, item, ownedHosts) || isMutedCoverage(item, watch.mutedHosts)) continue;
     const publishedAt = item.publishedAt || item.fetchedAt;
     const dateBasis = item.publishedAt ? "published" as const : "discovered" as const;
     payload.push({
       title: item.title, url: item.url, alternateUrls: item.alternateUrls, source: item.source || "Publisher unavailable", sourceUrl: item.sourceUrl,
       summary: item.summary, sourceId: watch.id, matchedTerm: watch.term, publishedAt, dateBasis,
       score: localScore({ title: item.title, summary: item.summary, publishedAt, dateBasis }, [], Date.now(), [], mentionIdentityRelevance(item)),
+      articleProof: item.articleProof, discoveryProvider: item.retrievalProviders.join(" · "),
       verification: item.verification, verificationReason: item.verificationReason, confidence: item.confidence,
       matchedAnchors: item.matchedAnchors, corroborationCount: item.corroborationCount,
       evidenceType: mentionEvidenceType(item.retrievalProviders),
@@ -113,7 +125,7 @@ async function applyAudience(bundle: CollectedBundle) {
   for (const reading of audience.readings) {
     const account = accounts.get(reading.accountId);
     // A reading taken from a URL the profile no longer has is another account's number.
-    if (!account || !isTrustedAudienceReading(reading) || !sameProfileUrl(reading.sourceUrl, account.url)) continue;
+    if (!account || reading.method !== "official-api" || !isTrustedAudienceReading(reading) || !sameProfileUrl(reading.sourceUrl, account.url) || at(account.identityChangedAt) > at(reading.capturedAt)) continue;
     const id = await audienceReadingId(reading);
     const existing = await db.audienceReadings.get(id);
     if (existing && at(existing.capturedAt) >= at(reading.capturedAt)) continue;
@@ -123,7 +135,9 @@ async function applyAudience(bundle: CollectedBundle) {
   }
   for (const [id, check] of Object.entries(audience.accounts)) {
     const account = accounts.get(id);
-    if (!check.trusted || !account || at(account.lastCheckedAt) >= at(check.checkedAt)) continue;
+    if (!check.trusted || !account || at(account.lastCheckedAt) >= at(check.checkedAt) ||
+        (check.sourceUrl && !sameProfileUrl(check.sourceUrl, account.url)) ||
+        (account.identityChangedAt && (!check.sourceUrl || at(account.identityChangedAt) > at(check.checkedAt)))) continue;
     await db.audienceAccounts.update(id, {
       lastCheckedAt: check.checkedAt, lastStatus: "ok", lastEvidence: check.evidence, lastAction: check.action,
       lastError: undefined, lastSuccessAt: check.checkedAt,

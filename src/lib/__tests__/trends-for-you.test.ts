@@ -1,3 +1,4 @@
+import { verifiedBody } from "@/lib/__tests__/mentionEvidenceFixture";
 import { describe, expect, it } from "vitest";
 import { selectIntelligence } from "../intelligence";
 import type { FeedSource, StreamItem, Website } from "../db";
@@ -87,6 +88,7 @@ describe("Home 'For you today' relevance (TR-2 / AW-8)", () => {
       item("GearUpToFit reviewed the best running shoes", {
         kind: "mention",
         matchedTerm: "GearUpToFit",
+        articleProof: verifiedBody("GearUpToFit"),
         verification: "exact-brand",
         confidence: "high",
       }),

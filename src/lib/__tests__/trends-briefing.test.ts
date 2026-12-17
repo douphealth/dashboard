@@ -1,3 +1,4 @@
+import { verifiedBody } from "@/lib/__tests__/mentionEvidenceFixture";
 import { describe, expect, it } from "vitest";
 import { buildMorningBriefing, sourceFromBackupRecords } from "../morningBriefing/model";
 import { trendTopUpCandidates } from "../briefingTrendsTopUp.server";
@@ -68,6 +69,7 @@ describe("morning briefing 'Worth reading' (TR-1 / MN-8)", () => {
       story("mention-archived", {
         kind: "mention",
         status: "archived",
+        articleProof: verifiedBody("Plantastic Haven"),
         verification: "exact-brand",
         confidence: "high",
         title: "Plantastic Haven reviewed by a gardening blog",
@@ -102,6 +104,7 @@ describe("morning briefing 'Worth reading' (TR-1 / MN-8)", () => {
       story("verified", {
         kind: "mention",
         matchedTerm: "Plantastic Haven",
+        articleProof: verifiedBody("Plantastic Haven"),
         verification: "exact-brand",
         confidence: "high",
         title: "Plantastic Haven named a top plant blog",

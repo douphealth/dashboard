@@ -11,6 +11,7 @@ export interface MentionTerm {
   allowPaid?: boolean;
 }
 export interface MatchedMention extends RawItem {
+  articleProof?: import("./signals/model").ArticleProof;
   matchedAnchors: string[]; verification: 'exact-domain' | 'exact-handle' | 'anchored-name' | 'exact-brand' | 'search-only';
   verificationReason: string; confidence: 'high' | 'medium' | 'low'; corroborationCount: number;
   retrievalProviders: string[];
@@ -27,7 +28,8 @@ export async function collectMentionCoverage(terms: MentionTerm[], options: { ow
       cached: false, cacheAgeMinutes: 0, paidUsed: false, error: null as string | null };
     if (term.type === 'name' && !(term.anchors || []).some(a => a.trim())) return { ...empty, error: 'Add an identity anchor before scanning a personal name.' };
     try {
-      const coverage = await searchExternalMentions(mentionQuery(term), { allowPaid: term.allowPaid !== false });
+      // Only the scheduled signals pass may spend credits: one shared daily reservation, no client bypass.
+      const coverage = await searchExternalMentions(mentionQuery(term), { allowPaid: false });
       const checked = coverage.providers.some(p => p.ok);
       const failed = coverage.providers.filter(p => !p.ok);
       const items: MatchedMention[] = [];
@@ -70,26 +72,13 @@ export async function collectMentionCoverage(terms: MentionTerm[], options: { ow
           continue;
         }
 
-        // Search-index evidence proves discoverability, not every claim in the source article.
-        // Exact domain/handle identities remain high confidence; brand/name matches remain
-        // medium until a trusted tracked feed supplies direct publisher evidence.
-        const confidence =
-          identity.verification === 'exact-domain' || identity.verification === 'exact-handle'
-            ? 'high'
-            : 'medium';
-        const providers = item.retrievalProviders?.length || 1;
+        // A snippet is discovery evidence, never verified identity. The bounded Worker
+        // checks the actual article once and promotes only a matching sentence.
+        unverified++;
         items.push({
-          ...item,
-          matchedAnchors: identity.matchedAnchors,
-          verification: identity.verification,
-          confidence,
-          verificationReason: [
-            identity.reason,
-            `Identity matched in retrieved title/snippet from ${providers} retrieval provider${providers === 1 ? '' : 's'}.`,
-            'Search-provider agreement confirms discoverability only; it is not independent factual verification of the article.',
-          ].join(' '),
-          corroborationCount: 0,
-          retrievalProviders: item.retrievalProviders || [],
+          ...item, matchedAnchors: [], verification: 'search-only', confidence: 'low',
+          verificationReason: 'Title or snippet matched. Awaiting a publisher body check.',
+          corroborationCount: 0, retrievalProviders: item.retrievalProviders || [],
         });
       }
       return { ...empty, checked, items, candidates: coverage.items.length, excludedOwned, rejected, unverified, muted, rejectedSamples,

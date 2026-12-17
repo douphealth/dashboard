@@ -8,7 +8,7 @@
 
 import type { FeedSource, StreamItem, Website, Task, WatchTerm } from "@/lib/db";
 import { deduplicateStreamItems } from "./intelligencePresentation";
-import { externalMentionFilter } from "./mentionVisibility";
+import { externalMentionFilter, hasMentionProof } from "./mentionVisibility";
 import {
   buildNicheProfiles,
   compileTopics,
@@ -82,7 +82,7 @@ export function selectIntelligence(input: {
     // so this default only matters for callers that pass whole-table reads.
     if ((item.status || "active") !== "active" || item.read) continue;
     const mention = item.kind === "mention";
-    const identity = mention ? mentionIdentityRelevance(item) : 0;
+    const identity = mention && hasMentionProof(item.articleProof) ? mentionIdentityRelevance(item) : 0;
     if (mention && !identity) continue;
     const result = scoreStory(item, { topics, profiles, extraRelevance: identity }, now);
     if (!result.relevance) continue;

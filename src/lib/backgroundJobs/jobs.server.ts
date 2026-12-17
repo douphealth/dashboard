@@ -12,6 +12,9 @@
  * browser refreshes the email snapshot. Paid lookups stay off unless MC_ALLOW_PAID_INTELLIGENCE is
  * set on the Worker, and then run at most once per rule per day.
  */
+import type { Bindings } from "@/lib/signals/http.server";
+import type { Desk } from "@/lib/signals/model";
+import { collectSignals } from "@/lib/signals/scheduler.server";
 import { audienceReadingIdentity } from "@/lib/audienceMeasurements";
 import { canonicalWebUrl, isTrustedAudienceReading } from "@/lib/intelligenceQuality";
 import { mapLimited } from "@/lib/intelligenceRunQuality";
@@ -36,6 +39,14 @@ export const TICK_BUDGET = 40;
  * Cloudflare counts them as subrequests.
  */
 export const EMAIL_RUN_BUDGET = 30;
+
+/** Raising the budget requires both explicit paid-plan confirmation and an operator-set limit.
+ * A missing, malformed or oversized setting can never silently raise the Free budget. */
+export function collectionBudget(email: boolean, env: { MC_WORKER_PLAN?: string; MC_WORKER_BUDGET?: string }) {
+  const value = Number(env.MC_WORKER_BUDGET);
+  const ceiling = env.MC_WORKER_PLAN === "paid" && Number.isSafeInteger(value) && value >= 40 && value <= 8_000 ? value : TICK_BUDGET;
+  return email ? ceiling - (TICK_BUDGET - EMAIL_RUN_BUDGET) : ceiling;
+}
 
 type RawFeedItem = { title: string; url: string; summary?: string; publishedAt?: string; source?: string; sourceUrl?: string };
 type CoverageResult = Awaited<ReturnType<typeof import("@/lib/intelligenceCollectors.server").collectMentionCoverage>>["results"][number];
@@ -117,7 +128,7 @@ const feedsJob: Job<CollectConfig["feeds"][number]> = {
     await mapLimited(units, 3, async (source) => {
       try {
         const read = await ctx.deps.readFeed(source.url, source.feedUrl);
-        prior.sources[source.id] = { checkedAt: now, feedUrl: read.feedUrl, error: null, memberIds: source.memberIds };
+        prior.sources[source.id] = { checkedAt: now, success: now, count: read.items.length, feedUrl: read.feedUrl, error: null, memberIds: source.memberIds };
         for (const item of read.items.slice(0, 40)) {
           // Undated stories cannot be shown as fresh; very old ones were pruned on purpose.
           if (!item.title || !/^https?:\/\//i.test(item.url) || !item.publishedAt || beyondIndustryRetention(item.publishedAt, ctx.now.getTime())) continue;
@@ -128,10 +139,10 @@ const feedsJob: Job<CollectConfig["feeds"][number]> = {
           });
         }
       } catch (e) {
-        prior.sources[source.id] = { checkedAt: now, feedUrl: source.feedUrl, error: message(e), memberIds: source.memberIds };
+        prior.sources[source.id] = { checkedAt: now, success: prior.sources[source.id]?.success, count: prior.sources[source.id]?.count, feedUrl: source.feedUrl, error: message(e), memberIds: source.memberIds };
       }
     });
-    const keepAfter = ctx.now.getTime() - 4 * DAY_MS;
+    const keepAfter = ctx.now.getTime() - 10 * DAY_MS;
     prior.items = [...items.values()].filter((item) => at(item.publishedAt) >= keepAfter)
       .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt)).slice(0, 600);
     prior.at = now;
@@ -159,15 +170,26 @@ const mentionsJob: Job<CollectConfig["watches"][number]> = {
     for (const result of results) {
       const watch = units.find((w) => w.id === result.termId);
       if (!watch) continue;
-      prior.terms[watch.id] = { checkedAt: now, checked: result.checked, error: result.error, paidUsed: result.paidUsed, memberIds: watch.memberIds, term: watch.term };
+      const old=prior.terms[watch.id]?.term===watch.term ? prior.terms[watch.id] : undefined;
+      prior.terms[watch.id] = { checkedAt: now, checked: result.checked, success: result.checked ? result.fetchedAt : old?.success,
+        count: result.checked ? result.items.length : old?.count,
+        providers: result.providers.map(p => {
+          const previous=old?.providers?.find(v=>v.name===p.name);
+          return {...p,success:p.ok ? result.fetchedAt : previous?.success, count:p.ok ? p.count : previous?.count ?? 0};
+        }), error: result.error, paidUsed: result.paidUsed, memberIds: watch.memberIds, term: watch.term };
       if (result.paidUsed) { ctx.ledger[watch.id] = now; ctx.ledgerChanged = true; }
       for (const item of result.items) {
         const key = `${watch.id}|${canonicalWebUrl(item.url)}`;
+        const existing=items.get(key);
+        if(existing?.articleProof && existing.term===watch.term) {
+          existing.retrievalProviders=[...new Set([...existing.retrievalProviders,...item.retrievalProviders])];
+          continue;
+        }
         items.set(key, {
           termId: watch.id, term: watch.term, title: item.title.slice(0, 300), url: item.url, alternateUrls: item.alternateUrls,
           source: item.source, sourceUrl: item.sourceUrl, summary: item.summary?.slice(0, 600), publishedAt: item.publishedAt,
           firstSeenAt: items.get(key)?.firstSeenAt ?? now, fetchedAt: result.fetchedAt,
-          verification: item.verification, verificationReason: item.verificationReason.slice(0, 400), confidence: item.confidence,
+          articleProof: item.articleProof, verification: item.verification, verificationReason: item.verificationReason.slice(0, 400), confidence: item.confidence,
           matchedAnchors: item.matchedAnchors, retrievalProviders: item.retrievalProviders, corroborationCount: item.corroborationCount,
         });
       }
@@ -181,11 +203,15 @@ const mentionsJob: Job<CollectConfig["watches"][number]> = {
 };
 
 const audienceJob: Job<CollectConfig["audience"][number]> = {
-  name: "audience", intervalMs: DAY_MS, cost: 3,
+  name: "audience", intervalMs: DAY_MS, cost: 4,
   id: (a) => a.id,
   async units(ctx) {
     const prior = await ctx.collected<CollectedAudience>("audience");
-    return ctx.cfg.audience.filter((a) => ctx.now.getTime() - latest(a.lastCheckedAt, prior?.accounts[a.id]?.checkedAt) > staleFor(this.intervalMs));
+    return ctx.cfg.audience.filter((a) => {
+      const previous = prior?.accounts[a.id];
+      const checkedAt = previous?.sourceUrl === a.url ? previous.checkedAt : undefined;
+      return latest(a.lastCheckedAt, checkedAt) < Date.parse(ctx.now.toISOString().slice(0,10));
+    });
   },
   async run(units, ctx) {
     const prior = (await ctx.collected<CollectedAudience>("audience")) ?? { at: "", accounts: {}, readings: [] };
@@ -193,12 +219,14 @@ const audienceJob: Job<CollectConfig["audience"][number]> = {
     const byKey = new Map(prior.readings.map((r) => [JSON.stringify([...audienceReadingIdentity(r), r.capturedAt.slice(0, 10)]), r]));
     for (const reading of readings) {
       if (!units.some((a) => a.id === reading.accountId)) continue;
-      const trusted = isTrustedAudienceReading(reading);
-      prior.accounts[reading.accountId] = { checkedAt: reading.capturedAt, trusted, status: reading.status, evidence: reading.evidence, action: reading.action, errorCode: reading.errorCode };
+      const trusted = reading.method === "official-api" && isTrustedAudienceReading(reading);
+      const old = prior.accounts[reading.accountId];
+      prior.accounts[reading.accountId] = { checkedAt: reading.capturedAt, sourceUrl: reading.sourceUrl,
+        success:trusted?reading.capturedAt:old?.sourceUrl===reading.sourceUrl?old?.success:undefined, trusted, status: reading.status, evidence: reading.evidence, action: reading.action, errorCode: reading.errorCode };
       // Like the app: one identity-verified reading per profile identity and UTC day, the latest wins.
       if (trusted) byKey.set(JSON.stringify([...audienceReadingIdentity(reading), reading.capturedAt.slice(0, 10)]), reading);
     }
-    const keepAfter = ctx.now.getTime() - 14 * DAY_MS;
+    const keepAfter = ctx.now.getTime() - 45 * DAY_MS;
     prior.readings = [...byKey.values()].filter((r) => at(r.capturedAt) >= keepAfter).sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
     prior.at = ctx.now.toISOString();
     ctx.save("audience", prior);
@@ -261,7 +289,7 @@ export type JobRun = { job: JobName; units: number; completed: boolean; error: s
  */
 export async function runDueJobs(
   env: BriefingEnv,
-  opts: { now?: Date; budget?: number; deps?: Partial<JobDeps> } = {},
+  opts: { now?: Date; budget?: number; deps?: Partial<JobDeps>; signals?: Bindings } = {},
 ): Promise<{ ran: JobRun[]; skipped: string | null }> {
   const now = opts.now ?? new Date();
   const kv = env.kv;
@@ -300,6 +328,9 @@ export async function runDueJobs(
   }).sort((a, b) => b.overdue - a.overdue || JOB_NAMES.indexOf(a.job.name) - JOB_NAMES.indexOf(b.job.name));
 
   let budget = opts.budget ?? TICK_BUDGET;
+  const signals = opts.signals && (cfg.sites.length || cfg.watches.length || cfg.audience.length) ? opts.signals : undefined;
+  const reserved = signals ? Math.floor(budget * .44) : 0;
+  budget -= reserved;
   let stateChanged = false;
   const ran: JobRun[] = [];
   for (const { job, s, passDue } of order) {
@@ -333,6 +364,25 @@ export async function runDueJobs(
     } else ran.push({ job: job.name, units: chunk.length, completed: true, error });
     state.jobs[job.name] = next;
     stateChanged = true;
+  }
+
+  if (signals) {
+    try {
+      const result = await collectSignals({cfg, env:signals, kv, now, budget:budget+reserved,
+        previous:await ctx.collected<Desk>("signals"), mentions:await ctx.collected<CollectedMentions>("mentions")});
+      if(result.mentionsChanged) ctx.save("mentions",result.mentions);
+      if(result.touched) {
+        ctx.save("signals",result.desk);
+        state.jobs.signals={lastRunAt:now.toISOString(),lastCompletedAt:result.more?state.jobs.signals?.lastCompletedAt:now.toISOString(),lastError:null};
+        stateChanged=true;
+        ran.push({job:"signals",units:result.units,completed:!result.more,error:null});
+      }
+    } catch {
+      const error="Decision sources could not complete this pass. Previous results retained.";
+      state.jobs.signals={...state.jobs.signals,lastRunAt:now.toISOString(),lastError:error};
+      stateChanged=true;
+      ran.push({job:"signals",units:0,completed:false,error});
+    }
   }
 
   // One write per changed result, one for the state: well inside KV's daily write limits.

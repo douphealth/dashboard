@@ -1,3 +1,4 @@
+import { verifiedBody } from "@/lib/__tests__/mentionEvidenceFixture";
 import { describe, expect, it } from "vitest";
 import type { StreamItem } from "../db";
 import { EVIDENCE_LABEL, compareMentionsNewest, evidenceLabel } from "../mentionsVisit";
@@ -66,7 +67,8 @@ describe("unverified search hits stay out of the daily briefing (MN-6)", () => {
           verification: "search-only",
           dateBasis: "published",
         }),
-        row("verified", { confidence: "medium", verification: "exact-brand" }),
+        row("legacy-no-body", { confidence: "high", verification: "exact-brand" }),
+        row("verified", { articleProof: verifiedBody("Example"), confidence: "medium", verification: "exact-brand" }),
       ],
       websites: [],
     });

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { verifiedBody } from "@/lib/__tests__/mentionEvidenceFixture";
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, type Decision, type SEOIssue, type StreamItem } from "../db";
@@ -63,6 +64,7 @@ describe("automatic signal sweep", () => {
       url: "https://blog.example.org/best",
       source: "Blog",
       sourceId: "w",
+      articleProof: verifiedBody("gearuptofit.com"),
       verification: "exact-domain",
       publishedAt: "2026-11-02T09:00:00Z",
       dateBasis: "published",

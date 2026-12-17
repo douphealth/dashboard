@@ -22,7 +22,7 @@ import { canonicalWebUrl, isTrustedAudienceReading } from "../intelligenceQualit
 import { comparableAudienceReadings, readingsForCurrentIdentity, roundingUnit } from "../audienceMeasurements";
 import type { AudienceReading } from "../db";
 import { buildNicheProfiles, compileTopics, effectiveStoryTime, HIGH_PRIORITY, mentionIdentityRelevance, scoreStory } from "../intelligenceScore";
-import { externalMentionFilter } from "../mentionVisibility";
+import { externalMentionFilter, hasMentionProof } from "../mentionVisibility";
 import { isSecretKey } from "../secrets";
 import { failedCheckListed } from "../failedChecks";
 
@@ -570,7 +570,7 @@ export function buildMorningBriefing(
   const identityRelevance = (n: Rec) => mentionIdentityRelevance({ verification: str(n.verification), confidence: str(n.confidence) });
   // Same rule as the Mentions page: own-site pages and muted publishers are not mentions.
   const externalMention = externalMentionFilter({ websites: source.websites, watchTerms: source.watchTerms });
-  const verifiedMention = (n: Rec) => identityRelevance(n) > 0 && externalMention(n);
+  const verifiedMention = (n: Rec) => hasMentionProof(n.articleProof) && identityRelevance(n) > 0 && externalMention(n);
   const storedUrls = new Set(source.streamItems.map((n) => canonicalWebUrl(str(n.url))).filter(Boolean));
   const transient = (opts.extraNews || []).filter((n) => !storedUrls.has(canonicalWebUrl(str(n.url))));
   const seenNews = new Set<string>();

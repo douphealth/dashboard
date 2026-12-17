@@ -89,6 +89,7 @@ export function deduplicateStreamItems(
   }
   return [...groups.values()].map(members => {
     const evidence = (item: StreamItem) =>
+      (item.articleProof?.outcome === "body" ? 16 : item.articleProof ? 8 : 0) +
       (item.evidenceType === "direct-feed" || item.evidenceType === "tracked-feed" ? 4 : 0) +
       (item.dateBasis === "published" ? 2 : 0) + (item.summary ? 1 : 0);
     const ordered = [...members].sort((a, b) => evidence(b) - evidence(a) || a.id.localeCompare(b.id));
